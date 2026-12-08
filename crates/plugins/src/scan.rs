@@ -167,6 +167,11 @@ pub fn candidates(more: &[PathBuf]) -> Vec<PathBuf> {
 /// its own (`exe`), and those unchanged since `cache` last saw them not again. Answers what was
 /// found, sorted by name, and why the files left out were.
 pub fn scan(exe: &Path, more: &[PathBuf], cache: Option<&Path>) -> (Vec<Found>, Vec<String>) {
+    scan_files(exe, candidates(more), cache)
+}
+
+/// [`scan`] of exactly `files`, without the standard folders.
+fn scan_files(exe: &Path, files: Vec<PathBuf>, cache: Option<&Path>) -> (Vec<Found>, Vec<String>) {
     let kept: HashMap<String, Entry> = cache
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
@@ -174,7 +179,7 @@ pub fn scan(exe: &Path, more: &[PathBuf], cache: Option<&Path>) -> (Vec<Found>, 
         .map(|c| c.entries.into_iter().map(|e| (e.path.clone(), e)).collect())
         .unwrap_or_default();
     let mut entries = Vec::new();
-    for path in candidates(more) {
+    for path in files {
         let Some((size, modified)) = stamp(&path) else { continue };
         let text = path.to_string_lossy().into_owned();
         let entry = match kept.get(&text).filter(|e| e.size == size && e.modified == modified) {
@@ -231,12 +236,13 @@ mod tests {
         let text = file.to_string_lossy().into_owned();
         let kept = Cache { version: VERSION, entries: vec![Entry { path: text.clone(), size, modified, found: vec![found("keys")], error: None }] };
         std::fs::write(&cache, serde_json::to_vec(&kept).unwrap()).unwrap();
-        // The executable named does not exist: any file looked at again would be left out.
-        let (got, skipped) = scan(&dir.join("no-such-exe"), std::slice::from_ref(&plugins), Some(&cache));
-        assert!(got.contains(&found("keys")) && skipped.is_empty(), "{got:?} {skipped:?}");
+        // The executable named does not exist: any file looked at again would be left out. Only
+        // this file is scanned, not the machine's standard folders and whatever they hold.
+        let (got, skipped) = scan_files(&dir.join("no-such-exe"), vec![file.clone()], Some(&cache));
+        assert!(got == [found("keys")] && skipped.is_empty(), "{got:?} {skipped:?}");
         // Once it changes it is looked at again, and here that fails and says why.
         std::fs::write(&file, b"a different file now").unwrap();
-        let (got, skipped) = scan(&dir.join("no-such-exe"), std::slice::from_ref(&plugins), Some(&cache));
+        let (got, skipped) = scan_files(&dir.join("no-such-exe"), vec![file.clone()], Some(&cache));
         assert!(!got.contains(&found("keys")) && skipped.iter().any(|why| why.contains("keys.clap")), "{got:?} {skipped:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
