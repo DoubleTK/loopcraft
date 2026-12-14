@@ -4,8 +4,8 @@ use std::io::{BufReader, Write};
 
 use loopcraft_audiofile::{WavFormat, decode, encode_wav};
 use loopcraft_automation::{Backend, Bridge, Headless, serve};
+use loopcraft_engine::Session;
 use loopcraft_engine::package::{Format, Range, RenderOptions, Split, Tail};
-use loopcraft_engine::{COMMANDS, Session};
 use serde_json::{Value, json};
 
 /// Prints a line to stdout. A closed pipe (`loopcraft-cli commands | head`) is not worth a
@@ -16,12 +16,25 @@ macro_rules! say {
     };
 }
 
+mod craft;
+
 const USAGE: &str = "\
 loopcraft-cli: LoopCraft without a window
 
 usage:
-  loopcraft-cli commands [--json]
-      List every command with its parameters.
+  loopcraft-cli help
+  loopcraft-cli commands [filter] [--json]
+      List every command (whose id or label contains the filter) with its parameters.
+  loopcraft-cli describe <command id>
+      One command as JSON, with a JSON-lines example.
+  loopcraft-cli script <file.jsonl | file.loopscript> [--project p] [--bounce out.wav|.ogg|.flac|.mp3]
+                       [--rate hz] [--bits n] [--tail seconds|cut|wrap] [--normalize dBFS] [--pattern] [--save path] [--quiet]
+      Run a script on a new project (or --project) and bounce it with no window, 48 kHz unless --rate.
+      A .jsonl file holds one {id, params} object per line (# comments allowed).
+  loopcraft-cli score --from-tempo <sheet.tempo.json> [--root midi-key] [--emit script.jsonl] [--bounce out.wav] [--save p]
+      Build a score whose sections land on a cue sheet's bars (lrd_movie_writer cue_sheet.py tempo):
+      tempo, signature, drums/bass/pad, one pattern + marker per shot, a final hit. --emit writes the
+      JSON-lines script so it can be edited and re-run with `script`.
   loopcraft-cli info <project | --demo>
       Print a project's state as JSON.
   loopcraft-cli run [project | --demo] [-c '<command> [json params]']... [--script file.loopscript]... [--save [path]]
@@ -78,7 +91,8 @@ impl Args {
             if !arg.starts_with('-') {
                 out.positional.push(arg);
             } else if valued.contains(&arg.as_str()) {
-                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                // A following option is not a value (a negative number, `-1`, is).
+                let value = args.next_if(|next| !next.starts_with("--")).ok_or_else(|| format!("{arg} needs a value"))?;
                 out.options.push((arg, Some(value)));
             } else if arg == "--save" {
                 // Optional value: the next argument unless it is another option.
@@ -101,6 +115,19 @@ impl Args {
 
     fn value(&self, name: &str) -> Option<&str> {
         self.options.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
+    }
+
+    /// Refuses options other than `allowed`, and options given twice.
+    fn only(&self, sub: &str, allowed: &[&str]) -> Result<(), String> {
+        for (i, (name, _)) in self.options.iter().enumerate() {
+            if !allowed.contains(&name.as_str()) {
+                return Err(format!("{sub} does not take {name} (see `loopcraft-cli help`)"));
+            }
+            if self.options[..i].iter().any(|(n, _)| n == name) {
+                return Err(format!("{sub}: {name} is given twice"));
+            }
+        }
+        Ok(())
     }
 
     fn number(&self, name: &str) -> Result<Option<f64>, String> {
@@ -127,12 +154,108 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
     match sub.as_str() {
         "commands" => {
             let args = Args::parse(argv, &[])?;
-            if args.has("--json") {
-                say!("{}", Session::default().control("engine.commands", &Value::Null).and_then(Result::ok).unwrap_or_default());
+            let filter = args.positional.first().map(String::as_str);
+            if !args.has("--json") {
+                craft::list(filter);
             } else {
-                for c in COMMANDS.iter() {
-                    say!("{:<22} {:<28} {}", c.id, c.label, c.params);
+                let all = Session::default().control("engine.commands", &Value::Null).and_then(Result::ok).unwrap_or_default();
+                let f = filter.map(str::to_ascii_lowercase);
+                let hit = |c: &Value, key: &str| f.as_ref().is_none_or(|f| c[key].as_str().unwrap_or_default().to_ascii_lowercase().contains(f));
+                let listed: Vec<&Value> = all.as_array().into_iter().flatten().filter(|c| hit(c, "id") || hit(c, "label")).collect();
+                say!("{}", json!(listed));
+            }
+        }
+        "describe" => {
+            let args = Args::parse(argv, &[])?;
+            craft::describe(args.positional.first().ok_or("describe needs a command id")?)?;
+        }
+        "script" | "score" => {
+            let script = sub == "script";
+            let valued = ["--project", "--bounce", "--rate", "--bits", "--tail", "--normalize", "--from-tempo", "--root", "--emit"];
+            let args = Args::parse(argv, &valued)?;
+            let shared = ["--bounce", "--rate", "--bits", "--tail", "--normalize", "--pattern", "--save", "--quiet"];
+            let own: &[&str] = if script { &["--project"] } else { &["--from-tempo", "--root", "--emit"] };
+            args.only(&sub, &[&shared[..], own].concat())?;
+            // Everything is checked before anything runs or is written.
+            let input = if script {
+                let [file] = &args.positional[..] else { return Err("script needs one file".into()) };
+                file.as_str()
+            } else {
+                match (args.value("--from-tempo"), &args.positional[..]) {
+                    (Some(path), []) => path,
+                    (None, [path]) => path.as_str(),
+                    _ => return Err("score needs one cue sheet: --from-tempo <sheet.tempo.json>".into()),
                 }
+            };
+            let bounce = match args.value("--bounce") {
+                Some(path) => Some(craft::Bounce {
+                    path,
+                    rate: match args.number("--rate")? {
+                        None => 48000,
+                        Some(r) if r.fract() == 0.0 && (8000.0..=384_000.0).contains(&r) => r as u32,
+                        Some(r) => return Err(format!("--rate is a whole number of Hz, 8000–384000, not {r}")),
+                    },
+                    bits: match args.number("--bits")? {
+                        None => None,
+                        Some(b) if [16.0, 24.0, 32.0].contains(&b) => Some(b as u8),
+                        Some(b) => return Err(format!("--bits is 16, 24 or 32, not {b}")),
+                    },
+                    tail: craft::Tail::parse(args.value("--tail"))?,
+                    normalize: match args.number("--normalize")? {
+                        Some(n) if !(n.is_finite() && n <= 0.0) => return Err(format!("--normalize is a level of 0 dBFS or below, not {n}")),
+                        n => n,
+                    },
+                    pattern: args.has("--pattern"),
+                }),
+                None => match ["--rate", "--bits", "--tail", "--normalize", "--pattern"].into_iter().find(|o| args.has(o)) {
+                    Some(o) => return Err(format!("{o} goes with --bounce")),
+                    None => None,
+                },
+            };
+            let root = match args.number("--root")? {
+                None => 45,
+                Some(r) if r.fract() == 0.0 && (0.0..=127.0).contains(&r) => r as u8,
+                Some(r) => return Err(format!("--root is a MIDI key, 0–127, not {r}")),
+            };
+            // No output may replace an input or another output.
+            let project = args.value("--project");
+            let inputs: Vec<(&str, &str)> = [Some(("input", input)), project.map(|p| ("--project", p))].into_iter().flatten().collect();
+            let outputs: Vec<(&str, &str)> =
+                [args.value("--emit").map(|p| ("--emit", p)), bounce.as_ref().map(|b| ("--bounce", b.path)), args.value("--save").map(|p| ("--save", p))]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            for (i, (name, out)) in outputs.iter().enumerate() {
+                for (other, path) in inputs.iter().chain(&outputs[..i]) {
+                    if same_file(out, path) {
+                        return Err(format!("{name} '{out}' is the same file as {other}: pick another path"));
+                    }
+                }
+            }
+            let mut session = Session::default();
+            if let Some(p) = project {
+                session.execute("file.open", &json!({"path": p})).map_err(|e| e.to_string())?;
+            }
+            let quiet = args.has("--quiet");
+            if script {
+                craft::run_file(&mut session, input, quiet)?;
+            } else {
+                let text = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
+                let tempo: Value = serde_json::from_str(&text).map_err(|e| format!("{input}: {e}"))?;
+                let steps = craft::score_from_tempo(&tempo, root)?;
+                if let Some(out) = args.value("--emit") {
+                    let body: Vec<String> = steps.iter().map(craft::Step::to_line).collect();
+                    std::fs::write(out, body.join("\n") + "\n").map_err(|e| format!("{out}: {e}"))?;
+                }
+                let numbered: Vec<_> = steps.into_iter().enumerate().map(|(i, s)| (i + 1, s)).collect();
+                craft::run_steps(&mut session, &numbered, "score", quiet || bounce.is_some())?;
+            }
+            if let Some(b) = &bounce {
+                say!("{}", json!({"id": "file.export", "result": craft::bounce(&mut session, b)?}));
+            }
+            if args.has("--save") {
+                let saved = session.execute("file.save", &json!({"path": args.value("--save")})).map_err(|e| e.to_string())?;
+                say!("{}", json!({"id": "file.save", "result": saved}));
             }
         }
         "info" => say!("{:#}", open(&Args::parse(argv, &[])?)?.inspect()),
@@ -275,10 +398,59 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether two paths name one file: the same absolute path (case ignored on Windows), or the
+/// same file once both exist.
+fn same_file(a: &str, b: &str) -> bool {
+    let key = |p: &str| {
+        let path = std::path::Path::new(p);
+        let full = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf());
+        let text = full.to_string_lossy().into_owned();
+        if cfg!(windows) { text.to_lowercase() } else { text }
+    };
+    key(a) == key(b)
+}
+
 fn main() {
     if let Err(e) = run(std::env::args().skip(1)) {
         // A closed stdout (piping into `head`) is not worth a second error.
         let _ = writeln!(std::io::stderr(), "loopcraft-cli: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(line: &str) -> Result<(), String> {
+        run(line.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn outputs_never_replace_inputs_or_each_other() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-cli-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sheet = dir.join("s.tempo.json");
+        let text = r#"{"bpm":120,"beats_per_bar":4,"shots":[{"name":"a","bars":1}]}"#;
+        std::fs::write(&sheet, text).unwrap();
+        let sheet = sheet.to_string_lossy();
+        let err = call(&format!("score --from-tempo {sheet} --emit {sheet}")).unwrap_err();
+        assert!(err.contains("same file"), "{err}");
+        assert_eq!(std::fs::read_to_string(sheet.as_ref()).unwrap(), text, "the sheet is untouched");
+        let out = dir.join("o.wav").to_string_lossy().into_owned();
+        assert!(call(&format!("score {sheet} --bounce {out} --save {out}")).unwrap_err().contains("same file"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn options_are_checked_before_running() {
+        assert!(call("script x.jsonl --bounce --save").unwrap_err().contains("needs a value"));
+        assert!(call("script x.jsonl --frobnicate").unwrap_err().contains("does not take"));
+        assert!(call("script x.jsonl --emit e.jsonl").unwrap_err().contains("does not take"));
+        assert!(call("script x.jsonl --bounce o.wav --bits 12").unwrap_err().contains("--bits"));
+        assert!(call("script x.jsonl --bounce o.wav --tail soon").unwrap_err().contains("--tail"));
+        assert!(call("script x.jsonl --rate 44100").unwrap_err().contains("goes with --bounce"));
+        assert!(call("script a.jsonl b.jsonl").unwrap_err().contains("one file"));
+        assert!(call("score --root 200 --from-tempo s.json").unwrap_err().contains("--root"));
     }
 }
