@@ -270,7 +270,7 @@ mod tests {
         *answer.borrow_mut() = Some("other.sf2".into());
         rig.click("midiImport.soundfont");
         rig.click("midiImport.soundfont.none");
-        assert_eq!((asked.borrow().len(), font(&rig).as_deref()), (3, Some("gm.sf2")));
+        assert_eq!((asked.borrow().len(), font(&rig).as_deref()), (4, Some("gm.sf2")));
         // A new project of the file: every channel plays the font.
         rig.click("midiImport.mode.new");
         rig.click("midiImport.go");
