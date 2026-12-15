@@ -93,7 +93,8 @@ take away without writing a file.
 - **Arm a track:** the small red light on a playlist track's header. One track at a time. Takes
   land on it and are named after it ("Vocals take 1"); when everything else on that track plays
   through one mixer track, the take's channel does too. A track locked to its content cannot be
-  armed.
+  armed. The light follows its track when tracks are inserted, deleted or moved, and goes out when
+  the armed track is deleted or such a step is undone or redone.
 - **Punch:** with **Options ▸ Punch in and out** on, only what falls inside the time selection (or,
   with none, the loop region) is kept, placed at its start. Start the song before it to hear a
   run-up: that part is not kept.

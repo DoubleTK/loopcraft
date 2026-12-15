@@ -631,6 +631,11 @@ impl Session {
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
+        // The armed track is an index too, but a step that put tracks elsewhere does not say where:
+        // a take must not land on a track that was not armed.
+        if arrange::renumbers_tracks(label) {
+            self.view.arrange.armed = None;
+        }
         to.push((std::mem::replace(&mut self.project, p), label));
         self.dirty = true;
         midiio::forget_places(self);
