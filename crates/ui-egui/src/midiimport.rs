@@ -27,18 +27,27 @@ fn window_id() -> egui::Id {
     egui::Id::unique("midiImport")
 }
 
+/// Drops a MIDI import waiting for renders to end (Wait in "Still rendering") unless the dialog it
+/// was asked from is still open on its file, `path`: once that dialog is closed or has given way
+/// to another file's, the import must not run later behind the user's back.
+fn drop_waiting(app: &mut LoopcraftApp, path: Option<&str>) {
+    if app.jobs.after.as_ref().is_some_and(|(id, params)| id == "file.importMidi" && params["path"].as_str() != path) {
+        app.jobs.after = None;
+    }
+}
+
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
-    let Some(mut dialog) = app.session.view.midi_import.take() else { return };
+    let Some(mut dialog) = app.session.view.midi_import.take() else {
+        drop_waiting(app, None);
+        return;
+    };
+    drop_waiting(app, Some(dialog.path.as_str()));
     let split = dialog.options.split;
     let mut done = false;
     let at = workspace.center() - SIZE / 2.0;
     let open = widgets::window(app, ctx, window_id(), "Import MIDI file", at, workspace, frame, |app, ui| done = body(app, ui, &mut dialog));
     if !open || done {
-        // A closed dialog takes its import with it, also one that waits for renders to end
-        // (Wait in "Still rendering"): it must not run later behind the user's back.
-        if app.jobs.after.as_ref().is_some_and(|(id, params)| id == "file.importMidi" && params["path"] == dialog.path.as_str()) {
-            app.jobs.after = None;
-        }
+        drop_waiting(app, None);
         return;
     }
     let resplit = (dialog.options.split != split).then(|| json!({"split": dialog.options.split}));
@@ -274,6 +283,23 @@ mod tests {
         assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_some() && rig.app().session.jobs.busy(), "the dialog waits with the import");
         rig.click("midiImport.cancel");
         assert!(!rig.has("midiImport.go") && rig.app().jobs.after.is_none());
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());
+        // So it does when another file's dialog takes the place of its own (a second file dropped
+        // on the window): cancelled or left open, that one has nothing waiting.
+        let other = dir.join("other.mid").to_str().unwrap().to_string();
+        std::fs::copy(&path, &other).unwrap();
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        assert!(rig.app().jobs.after.is_some());
+        open(rig.h.state_mut(), &other);
+        rig.frames(2);
+        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_none() && rig.app().session.jobs.busy());
+        rig.click("midiImport.cancel");
         finish(&mut rig);
         assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());
         // Left to wait, the import runs once the render is done and closes the dialog.
