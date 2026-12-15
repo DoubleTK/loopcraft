@@ -7,12 +7,12 @@ use egui::{Rect, Sense, Ui, pos2, vec2};
 use loopcraft_engine::midiio::{Dialog, Mode, Patterns, Split};
 use serde_json::json;
 
-use crate::LoopcraftApp;
 use crate::export::Rows;
 use crate::theme as t;
 use crate::widgets;
+use crate::{FileDialog, LoopcraftApp};
 
-const SIZE: egui::Vec2 = vec2(500.0, 284.0);
+const SIZE: egui::Vec2 = vec2(500.0, 314.0);
 const PAD: f32 = 12.0;
 
 /// Opens the dialog on the MIDI file at `path`: set to make a project of it when the open one is
@@ -126,6 +126,32 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
     let grids = [(0, "off", "Off"), (6, "64", "1/64"), (12, "32", "1/32"), (24, "16", "1/16"), (48, "8", "1/8")];
     rows.pick(app, ui, "quantize", "Quantize", &mut o.quantize, &grids, "Moves the start of every note to the nearest line of this grid");
 
+    // What every channel plays: the built-in synths, or the presets of a SoundFont for the file's
+    // programs. Into a pattern adds notes only, and a host with no file dialog has no file to give.
+    let fonts = arranged && app.picker.is_some();
+    let at = rows.next(when(fonts), "SoundFont");
+    let (choose, back) = at.split_left_right_at_x(at.right() - 100.0);
+    let name = std::path::Path::new(&o.soundfont).file_name().map(|name| name.to_string_lossy().into_owned());
+    let hint = "What every channel plays: the built-in synths, or the presets of a SoundFont (.sf2) for the file's programs. Click to choose one";
+    let caption = name.unwrap_or_else(|| "Built-in synths".into());
+    if widgets::text_button(app, when(fonts), "midiImport.soundfont", choose.shrink2(vec2(2.0, 0.0)), &caption, false, hint)
+        && let Some(path) = app.pick(FileDialog::OpenSoundFont)
+    {
+        o.soundfont = path;
+    }
+    let chosen = !o.soundfont.is_empty();
+    if widgets::text_button(
+        app,
+        when(fonts && chosen),
+        "midiImport.soundfont.none",
+        back.shrink2(vec2(2.0, 0.0)),
+        "Built-in",
+        false,
+        "Back to the built-in synths",
+    ) {
+        o.soundfont.clear();
+    }
+
     // Into a pattern: the whole file, or one part of it. One button that goes round them.
     let choosing = !arranged && parts.len() > 1;
     let at = rows.next(when(choosing), "Take");
@@ -178,6 +204,59 @@ mod tests {
         run("marker.add", json!({"tick": 384, "name": "Verse"}));
         run("file.exportMidi", json!({"path": path}));
         path
+    }
+
+    #[test]
+    fn a_soundfont_is_chosen_with_the_hosts_file_dialog_and_every_channel_plays_it() {
+        let dir = sandbox("midifont");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        let mut session = Session::default();
+        let preset = loopcraft_dsp::Preset { name: "Piano".into(), bank: 0, program: 0, regions: Vec::new() };
+        session.add_soundfont("gm.sf2", loopcraft_dsp::SoundFont { name: "GM".into(), presets: vec![preset], ..Default::default() });
+        // The host's file dialog: records what it was asked for and answers with what `answer` holds.
+        let (asked, answer) = (std::rc::Rc::new(std::cell::RefCell::new(Vec::new())), std::rc::Rc::new(std::cell::RefCell::new(None::<String>)));
+        let (log, reply) = (asked.clone(), answer.clone());
+        let mut rig = Rig::hosted(session, 0.05, move |app| {
+            app.with_file_picker(Box::new(move |dialog| {
+                log.borrow_mut().push(dialog);
+                reply.borrow().clone()
+            }))
+        });
+        let font = |rig: &Rig| rig.app().session.view.midi_import.as_ref().map(|d| d.options.soundfont.clone());
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        assert_eq!(font(&rig).as_deref(), Some(""));
+        // A cancelled file dialog chooses nothing; one answered sets the file, named on the button.
+        rig.click("midiImport.soundfont");
+        assert_eq!((asked.borrow().clone(), font(&rig).as_deref()), (vec![FileDialog::OpenSoundFont], Some("")));
+        *answer.borrow_mut() = Some("gm.sf2".into());
+        rig.click("midiImport.soundfont");
+        assert_eq!(font(&rig).as_deref(), Some("gm.sf2"));
+        // Built-in goes back to the synths, and the file is chosen again.
+        rig.click("midiImport.soundfont.none");
+        assert_eq!(font(&rig).as_deref(), Some(""));
+        rig.click("midiImport.soundfont");
+        // Into a pattern adds notes only: out of reach there.
+        rig.click("midiImport.mode.pattern");
+        *answer.borrow_mut() = Some("other.sf2".into());
+        rig.click("midiImport.soundfont");
+        rig.click("midiImport.soundfont.none");
+        assert_eq!((asked.borrow().len(), font(&rig).as_deref()), (3, Some("gm.sf2")));
+        // A new project of the file: every channel plays the font.
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        let kinds: Vec<_> = rig.app().session.project.channels.iter().map(|c| (c.plugin.kind, c.plugin.sample.clone())).collect();
+        assert!(!kinds.is_empty() && kinds.iter().all(|(kind, file)| *kind == loopcraft_project::PluginKind::SoundFont && file == "gm.sf2"), "{kinds:?}");
+        assert!(rig.app().session.view.midi_import.is_none());
+        // A file that is no SoundFont is refused as the command refuses it: the dialog stays open, and says why.
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        *answer.borrow_mut() = Some(dir.join("none.sf2").to_string_lossy().into_owned());
+        rig.click("midiImport.soundfont");
+        rig.click("midiImport.go");
+        assert!(rig.app().session.view.midi_import.is_some() && rig.app().status.contains("none.sf2"), "{}", rig.app().status);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

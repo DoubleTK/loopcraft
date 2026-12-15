@@ -134,6 +134,7 @@ click on a MIDI file in the browser shows the same line in the hint bar.)
 | Patterns | One, 4 bars, 8 bars, 16 bars, Markers | One pattern for the whole file; or one every so many bars, where stretches that hold the same notes share a pattern; or one from each marker of the file to the next. Either way clips are laid on a free playlist track so that the song plays as the file does |
 | Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does. A file with no tempo at all leaves a project it is added to at its own tempo; a new project for it is at 120 BPM, as the file plays on its own |
 | Quantize | Off, 1/64, 1/32, 1/16, 1/8 | Moves the start of every note to the nearest line of that grid |
+| SoundFont | Built-in synths, or an `.sf2` file | Click for the file dialog: every channel then plays the SoundFont's preset for its track's bank and program (drums on the percussion bank) instead of a built-in synth. **Built-in** goes back to the synths. Not for Into pattern, and not in the web app |
 | Take | All parts, or one of them | Into pattern only, for a file of more than one import part (tracks or channels, as Channels splits it): click to go round them |
 
 From the browser a MIDI file can also be dragged: onto the **channel rack** or the **playlist** it
@@ -167,9 +168,9 @@ of it, with warnings; one that is no MIDI file at all is an error. The hint bar 
 wrong, and the command's answer lists every warning and everything dropped. Very large files are
 held to bounds: 64 MB, 500,000 notes, 256 channels.
 
-By command (`file.importMidi`, see [Agents](agents.md)) there is one more option: `soundfont`, the
-path of an `.sf2` file. Every channel then gets a SoundFont Player on the font's preset for the
-track's bank and program (drums on the percussion bank) instead of a built-in synth.
+By command (`file.importMidi`, see [Agents](agents.md)) the dialog's SoundFont is `soundfont`, the
+path of an `.sf2` file. A file that cannot be read as a SoundFont is refused: the hint bar says why,
+and the dialog stays open.
 
 ## Export
 
@@ -300,9 +301,8 @@ longer have any.
 - After an import that left something of the file out or has warnings, the hint bar says so (each
   count of what was dropped, then the warnings) until the next command; the command's answer has
   the same.
-- A SoundFont for a MIDI import is an option of the command, not of the dialog. A MIDI file dropped
-  on the window from the file manager opens the dialog wherever it is dropped; only a drag out of
-  the browser lands on the panel under the pointer.
+- A MIDI file dropped on the window from the file manager opens the dialog wherever it is dropped;
+  only a drag out of the browser lands on the panel under the pointer.
 - A tempo that ramps is written to a MIDI file as small steps, and comes back as steps.
 - A project refers to samples by path: move the files and the Sampler shows "not found — click to
   replace".

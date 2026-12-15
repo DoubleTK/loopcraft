@@ -155,6 +155,8 @@ pub enum FileDialog {
     /// A channel state (`.loopchan`) to write, and one to read.
     SaveChannelState,
     OpenChannelState,
+    /// A SoundFont (`.sf2`) to read.
+    OpenSoundFont,
 }
 
 impl FileDialog {
