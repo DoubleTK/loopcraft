@@ -122,7 +122,7 @@ after it, ending `_unpacked`) and opens the project unsaved: save it where you w
   MIDI file opened from the [browser](browser.md) or dropped on the window. Nothing is imported
   until **Import** (or <kbd>Enter</kbd>).
 
-![The MIDI import dialog on a file of nine tracks, set to add them to the project in patterns of four bars](images/midi-import-dialog.png)
+![The MIDI import dialog on a file of nine tracks, set to add them to the project in patterns of four bars, played by a SoundFont](images/midi-import-dialog.png)
 
 The line at the top says what the file holds: tracks, notes, length, tempo and time signature. (A
 click on a MIDI file in the browser shows the same line in the hint bar.)

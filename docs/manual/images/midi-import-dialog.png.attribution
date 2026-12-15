@@ -4,4 +4,4 @@ author:       LoopCraft contributors
 source:       original work (headless render of LoopCraft's own UI: cargo run -p loopcraft-ui-egui --example snapshot)
 license:      MIT OR Apache-2.0
 added:        2026-10-14 by Claude (agent) for the ArtCraft Team; re-rendered 2026-11-01
-notes:        Shows only LoopCraft. The file named in it is the built-in demo song (crates/engine/src/demo.rs), an original composition, written to a MIDI file by LoopCraft itself. Cropped and reduced to a 256-colour palette. Re-rendered on 2026-11-01 with the interface lettering in the regular weight.
+notes:        Shows only LoopCraft. The file named in it is the built-in demo song (crates/engine/src/demo.rs), an original composition, written to a MIDI file by LoopCraft itself. Cropped and reduced to a 256-colour palette. Re-rendered on 2026-11-01 with the interface lettering in the regular weight. Re-rendered on 2026-12-15 with the SoundFont row, a SoundFont named in it by the snapshot example's --pick (no file of that name is used or shipped).
