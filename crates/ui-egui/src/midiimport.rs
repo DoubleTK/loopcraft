@@ -237,8 +237,11 @@ mod tests {
         let path = file(&dir);
         let mut session = Session::default();
         session.execute("file.openDemo", &json!({})).unwrap();
-        // The frames and `harness.advance` are the clock of the render.
+        // A frame is the clock of the render, a slice a frame: a clip far out makes the song long
+        // enough for the render to outlast the clicks. The project is a saved one.
         session.jobs.sliced = true;
+        session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+        session.dirty = false;
         let (folder, mut asked) = (dir.clone(), 0);
         let mut rig = Rig::hosted(session, 0.25, move |app| {
             app.with_file_picker(Box::new(move |_| {
@@ -253,13 +256,9 @@ mod tests {
             rig.click("export.go");
             assert!(rig.app().session.jobs.busy());
         };
+        // (The render ends: what waits for it goes on, as when it is done.)
         let finish = |rig: &mut Rig| {
-            for _ in 0..40 {
-                if !rig.app().session.jobs.busy() {
-                    break;
-                }
-                rig.send("harness.advance", json!({"seconds": 5}));
-            }
+            assert!(rig.h.state_mut().session.cancel_jobs(None).is_ok());
             rig.frames(3);
         };
         let demo = rig.app().session.project.clone();
@@ -272,7 +271,7 @@ mod tests {
         rig.click("midiImport.mode.new");
         rig.click("midiImport.go");
         rig.click("confirm.wait");
-        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_some(), "the dialog waits with the import");
+        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_some() && rig.app().session.jobs.busy(), "the dialog waits with the import");
         rig.click("midiImport.cancel");
         assert!(!rig.has("midiImport.go") && rig.app().jobs.after.is_none());
         finish(&mut rig);
