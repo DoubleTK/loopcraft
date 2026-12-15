@@ -1259,14 +1259,54 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(armed(&s), Some(7));
         run(&mut s, "edit.undo", json!({}));
-        assert_eq!(armed(&s), None);
+        assert_eq!((armed(&s), s.history().1.first().copied()), (None, Some("Move track")));
         run(&mut s, "playlist.armTrack", json!({"track": 2, "on": true}));
         run(&mut s, "edit.redo", json!({}));
-        assert_eq!(armed(&s), None);
+        assert_eq!((armed(&s), s.history().0.last().copied()), (None, Some("Move track")));
         // Deleting the armed track disarms.
         run(&mut s, "playlist.armTrack", json!({"track": 2, "on": true}));
         run(&mut s, "playlist.deleteTrack", json!({"track": 2}));
         assert_eq!(armed(&s), None);
+    }
+
+    #[test]
+    fn moving_the_armed_track_among_tracks_like_it_is_a_step_its_undo_disarms() {
+        let mut s = Session::default();
+        let empty = |s: &Session, t: usize| s.project.tracks.get(t).cloned() == Some(Track::default()) && s.project.clips.iter().all(|c| c.track != t);
+        assert!(empty(&s, 20) && empty(&s, 22));
+        run(&mut s, "playlist.armTrack", json!({"track": 20, "on": true}));
+        let project = s.project.clone();
+        run(&mut s, "playlist.moveTrack", json!({"track": 20, "to": 22}));
+        // The project is as it was, but the arm went along: Move track is a step.
+        assert_eq!((*s.project == *project, s.view.arrange.armed, s.history().0.last().copied()), (true, Some(22), Some("Move track")));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.view.arrange.armed, s.history().1.first().copied()), (None, Some("Move track")));
+        run(&mut s, "playlist.armTrack", json!({"track": 20, "on": true}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.view.arrange.armed, None);
+    }
+
+    #[test]
+    fn a_scripts_track_edits_keep_the_arm_on_its_track_and_its_undo_or_failure_too() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.track", json!({"track": 3, "name": "Vox"}));
+        run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
+        let vox = |s: &Session| s.view.arrange.armed.and_then(|t| s.project.tracks.get(t)).map(|t| t.name.clone());
+        run(&mut s, "script.run", json!({"text": "playlist.insertTrack {\"track\": 0}"}));
+        assert_eq!((vox(&s), s.view.arrange.armed, s.history().0.last().copied()), (Some("Vox".into()), Some(4), Some(crate::scripts::LABEL)));
+        // The script's step undone or redone disarms.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.view.arrange.armed, None);
+        run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.view.arrange.armed, None);
+        // A script that fails after a track edit leaves the tracks and the arm as they were.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
+        let project = s.project.clone();
+        let failing = "playlist.insertTrack {\"track\": 0}\nplaylist.moveTrack {\"track\": 9999, \"to\": 0}";
+        assert!(s.execute("script.run", &json!({"text": failing})).is_err());
+        assert_eq!((*s.project == *project, s.view.arrange.armed, vox(&s)), (true, Some(3), Some("Vox".into())));
     }
 
     #[test]

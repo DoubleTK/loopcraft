@@ -631,9 +631,9 @@ impl Session {
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
-        // The armed track is an index too, but a step that put tracks elsewhere does not say where:
-        // a take must not land on a track that was not armed.
-        if arrange::renumbers_tracks(label) {
+        // The armed track is an index too, but a step that put tracks elsewhere (or a script's,
+        // which may have) does not say where: a take must not land on a track that was not armed.
+        if arrange::renumbers_tracks(label) || label == scripts::LABEL {
             self.view.arrange.armed = None;
         }
         to.push((std::mem::replace(&mut self.project, p), label));
@@ -686,11 +686,12 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
-        let (before, selected) = (self.project.clone(), (self.pattern, self.channel, self.insert));
+        let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         let result = (cmd.run)(self, params);
         if result.is_err() {
-            // The selection goes back with the project: it may name what the command made before it failed.
-            (self.project, (self.pattern, self.channel, self.insert)) = (before, selected);
+            // The selection and the armed track go back with the project: they may name what the
+            // command made or moved before it failed.
+            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
             return result;
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
@@ -703,8 +704,13 @@ impl Session {
         // undo step, no unsaved work. (The whole project is compared, but only after the copy the
         // edit made of it anyway, and only as far as the first difference.) Effects that are the
         // same but not the same ones (a paste over its like, a copy moved past its original) are
-        // a change: the renderer tells them apart.
-        if !Arc::ptr_eq(&before, &self.project) && *before == *self.project && loopcraft_project::same_effects(&before, &self.project) {
+        // a change: the renderer tells them apart. So is a track that took the armed one elsewhere
+        // among tracks like it: an undo of the step disarms.
+        if !Arc::ptr_eq(&before, &self.project)
+            && *before == *self.project
+            && loopcraft_project::same_effects(&before, &self.project)
+            && self.view.arrange.armed == armed
+        {
             self.project = before.clone();
         }
         if !Arc::ptr_eq(&before, &self.project) {
