@@ -52,7 +52,19 @@ fn import(app: &mut LoopcraftApp, dialog: &Dialog) -> bool {
     app.status.clear();
     // (A new project asks about unsaved work first, as File ▸ Open does.)
     app.invoke_with("file.importMidi", params);
-    app.status.is_empty()
+    // Asked first, the dialog stays open behind the question: the import closes it once it runs,
+    // and a cancelled question or a refused import leaves it open.
+    app.confirm.is_none() && app.status.is_empty()
+}
+
+/// `name` as it fits a caption `width` points wide: cut short, with dots, when it is longer.
+fn fitted(ctx: &egui::Context, name: &str, width: f32) -> String {
+    let wide = |text: &str| ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), t::font(12.0), egui::Color32::WHITE).size().x);
+    if wide(name) <= width {
+        return name.to_string();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    (0..chars.len()).rev().map(|n| format!("{}...", chars.iter().take(n).collect::<String>())).find(|cut| wide(cut) <= width).unwrap_or_default()
 }
 
 /// What the hint bar says after an import (`file.importMidi`'s answer `out`) when something of
@@ -132,9 +144,14 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
     let at = rows.next(when(fonts), "SoundFont");
     let (choose, back) = at.split_left_right_at_x(at.right() - 100.0);
     let name = std::path::Path::new(&o.soundfont).file_name().map(|name| name.to_string_lossy().into_owned());
-    let hint = "What every channel plays: the built-in synths, or the presets of a SoundFont (.sf2) for the file's programs. Click to choose one";
-    let caption = name.unwrap_or_else(|| "Built-in synths".into());
-    if widgets::text_button(app, when(fonts), "midiImport.soundfont", choose.shrink2(vec2(2.0, 0.0)), &caption, false, hint)
+    let hint = match &name {
+        Some(name) => format!("Every channel plays the presets of {name} for the file's programs. Click to choose another SoundFont (.sf2)"),
+        None => "What every channel plays: the built-in synths, or the presets of a SoundFont (.sf2) for the file's programs. Click to choose one".into(),
+    };
+    let button = choose.shrink2(vec2(2.0, 0.0));
+    // (A long file name is cut short to fit the button; the hint names it whole.)
+    let caption = fitted(ui.ctx(), name.as_deref().unwrap_or("Built-in synths"), button.width() - 12.0);
+    if widgets::text_button(app, when(fonts), "midiImport.soundfont", button, &caption, false, &hint)
         && let Some(path) = app.pick(FileDialog::OpenSoundFont)
     {
         o.soundfont = path;
@@ -188,6 +205,8 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
 mod tests {
     use loopcraft_engine::Session;
 
+    use egui_kittest::kittest::Queryable;
+
     use super::*;
     use crate::rig::{Rig, sandbox};
 
@@ -233,9 +252,18 @@ mod tests {
         *answer.borrow_mut() = Some("gm.sf2".into());
         rig.click("midiImport.soundfont");
         assert_eq!(font(&rig).as_deref(), Some("gm.sf2"));
-        // Built-in goes back to the synths, and the file is chosen again.
+        // Built-in goes back to the synths. A long file name is cut short to fit its button.
         rig.click("midiImport.soundfont.none");
         assert_eq!(font(&rig).as_deref(), Some(""));
+        let long = format!("{}.sf2", "A very long SoundFont name ".repeat(6));
+        *answer.borrow_mut() = Some(long.clone());
+        rig.click("midiImport.soundfont");
+        let width = rig.rect("midiImport.soundfont").width() - 12.0;
+        let shown = fitted(&rig.h.ctx, &long, width);
+        let wide = rig.h.ctx.fonts_mut(|f| f.layout_no_wrap(shown.clone(), t::font(12.0), egui::Color32::WHITE).size().x);
+        assert!(shown.ends_with("...") && wide <= width && rig.h.query_by_label(&shown).is_some(), "{shown}");
+        // And the file is chosen again.
+        *answer.borrow_mut() = Some("gm.sf2".into());
         rig.click("midiImport.soundfont");
         // Into a pattern adds notes only: out of reach there.
         rig.click("midiImport.mode.pattern");
@@ -256,6 +284,20 @@ mod tests {
         rig.click("midiImport.soundfont");
         rig.click("midiImport.go");
         assert!(rig.app().session.view.midi_import.is_some() && rig.app().status.contains("none.sf2"), "{}", rig.app().status);
+
+        // With unsaved work a new project asks first, and the dialog waits behind the question: a
+        // refusal once it is answered leaves the dialog open, and an import that runs closes it.
+        rig.run("note.add", json!({"channel": 0, "start": 0, "key": 60}));
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        assert!(rig.has("confirm.dontsave") && rig.app().session.view.midi_import.is_some());
+        rig.click("confirm.dontsave");
+        assert!(rig.app().session.view.midi_import.is_some() && rig.app().status.contains("none.sf2"), "{}", rig.app().status);
+        *answer.borrow_mut() = Some("gm.sf2".into());
+        rig.click("midiImport.soundfont");
+        rig.click("midiImport.go");
+        rig.click("confirm.dontsave");
+        assert!(rig.app().session.view.midi_import.is_none() && rig.app().session.project.channels.iter().all(|c| c.plugin.sample == "gm.sf2"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

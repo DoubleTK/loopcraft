@@ -1302,7 +1302,14 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
 }
 
 pub(crate) fn import_midi(s: &mut Session, p: &Value) -> Result<Value> {
-    import(s, path_of(p)?, &ImportOptions::default().with(p)?)
+    let path = path_of(p)?;
+    let done = import(s, path, &ImportOptions::default().with(p)?)?;
+    // An import dialog left open on the file is done with: its import ran apart from it, once
+    // the question about unsaved work was answered.
+    if s.view.midi_import.as_ref().is_some_and(|dialog| dialog.path == path) {
+        s.view.midi_import = None;
+    }
+    Ok(done)
 }
 
 fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
