@@ -478,7 +478,7 @@ impl Session {
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
-        let lead_in = self.lead_in();
+        let (lead_in, recording) = (self.lead_in(), self.live.armed);
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
@@ -493,7 +493,7 @@ impl Session {
                 let staged = staged.take_if(|staged| r.current(staged))?;
                 r.metronome = metronome;
                 r.set_monitor(monitor);
-                r.lead_in = lead_in;
+                (r.lead_in, r.recording) = (lead_in, recording);
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);

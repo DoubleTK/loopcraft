@@ -59,7 +59,13 @@ A click on the piano roll's ruler places the cursor. Nothing has to be playing.
 3. Stop. The take is one undo step. **Tools ▸ Macros ▸ Cancel recording** throws the take away
    instead.
 
-Recording writes into a pattern: in song mode the hint bar asks you to switch.
+### Recording into the song
+
+In song mode the notes go into the selected pattern, and the pattern goes into the playlist where
+playback began, on the first free track. To choose the track, place an empty clip of the pattern
+there first: the take records into it and the clip grows to fit what you play, with no second clip.
+While **Record** is armed the song plays on past its end. Stop ends the take, and one undo removes
+its notes and the clip it placed or grew.
 
 Options that change how a take is made, all in the Options menu:
 

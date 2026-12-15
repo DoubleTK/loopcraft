@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 pub use loopcraft_audio::LeadIn;
 use loopcraft_audio::{Renderer, ticks_to_secs};
-use loopcraft_project::{MAX_TICK, Note, Project, ROOT_KEY, STEP, Tick};
+use loopcraft_project::{ClipSource, MAX_TICK, Note, Project, ROOT_KEY, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, index, no_history, notes_mut, num, pattern_mut, tick};
+use crate::commands::{Command, cmd, flag, free_track, index, no_history, notes_mut, num, pattern_mut, tick};
 use crate::recording::core;
 use crate::{Error, Result, Session};
 
@@ -75,7 +75,7 @@ pub const COMMANDS: &[Command] = &[
         "Record notes",
         "",
         "",
-        "channel?, any of: from (the pass starts at this tick), key + start + len? + vel? (a note played in it), to (it has got to this tick: with from, it wrapped)",
+        "channel?, any of: from (the pass starts at this tick) + song? (the ticks are the song's), key + start + len? + vel? (a note played in it), to (it has got to this tick: with from, it wrapped)",
         pass,
     ),
 ];
@@ -146,6 +146,8 @@ struct Pass {
     kept: Vec<Note>,
     /// The project before the take's first change: what cancelling goes back to.
     before: Option<Arc<Project>>,
+    /// A take over the song: the song tick it began at, where the clip it records into lies.
+    song: Option<Tick>,
 }
 
 /// A note in the score log.
@@ -250,8 +252,25 @@ fn pass(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// One event of a recording pass. A frontend marks every `record.pass` of a take with the same
-/// `drag`, so the take is one undo step.
+/// `drag`, so the take is one undo step. A take over the song (`song` with its `from`) reports
+/// song ticks: it records into the pattern where the clip of it at the take's start plays it from,
+/// and that clip grows to what the pattern holds. With no such clip, one is placed there.
 fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> {
+    let song = match open.as_ref() {
+        Some(pass) => pass.song,
+        None => tick(p, "from").filter(|_| flag(p, "song") == Some(true)),
+    };
+    let pattern = index(p, "pattern", s.pattern)?;
+    let shifted;
+    let p = match song {
+        Some(at) => {
+            // shortcut: a song loop that wraps to before the take's clip records what it plays there at the clip's start.
+            let origin = clip_at(&s.project, pattern, at).map_or(at, |(_, origin)| origin);
+            shifted = shift(p, origin);
+            &shifted
+        }
+        None => p,
+    };
     let (from, to, before) = (tick(p, "from"), tick(p, "to"), s.project.clone());
     match (to, open.as_mut()) {
         (Some(to), Some(pass)) => {
@@ -276,7 +295,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
             if let Some(from) = from.filter(|_| s.live.armed) {
                 // A new take is a new undo step, even straight after the last one.
                 s.last_drag = None;
-                *open = Some(Pass { from, kept: Vec::new(), before: None });
+                *open = Some(Pass { from, kept: Vec::new(), before: None, song });
             }
         }
         (None, Some(_)) => {}
@@ -286,11 +305,48 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         if let (Some(pass), Some(note)) = (open.as_mut(), notes_of(s, p).last()) {
             pass.kept.push(note.clone());
         }
+        if let Some(at) = song {
+            place(s, pattern, at)?;
+        }
     }
     if let Some(pass) = open.as_mut().filter(|_| !Arc::ptr_eq(&before, &s.project)) {
         pass.before.get_or_insert(before);
     }
     Ok(json!({"recording": open.is_some()}))
+}
+
+/// The ticks of a pass event (`from`, `to`, a note's `start`) counted from `origin` on.
+fn shift(p: &Value, origin: Tick) -> Value {
+    let mut p = p.clone();
+    for name in ["from", "to", "start"] {
+        if let Some(at) = tick(&p, name) {
+            p[name] = json!(at.saturating_sub(origin));
+        }
+    }
+    p
+}
+
+/// The clip of `pattern` the playlist plays at song tick `at`, and the song tick it plays the
+/// pattern's start at.
+fn clip_at(project: &Project, pattern: usize, at: Tick) -> Option<(usize, Tick)> {
+    let source = ClipSource::Pattern { index: pattern };
+    let (i, clip) = project.clips.iter().enumerate().find(|(_, c)| c.source == source && (c.start..c.end()).contains(&at))?;
+    Some((i, clip.start.saturating_sub(clip.offset)))
+}
+
+/// Makes the clip of `pattern` at `at` as long as what the pattern now holds; with none there,
+/// places one at `at` on the first free track.
+fn place(s: &mut Session, pattern: usize, at: Tick) -> Result<()> {
+    let len = s.project.pattern_len(pattern);
+    match clip_at(&s.project, pattern, at) {
+        Some((i, _)) => {
+            if let Some(clip) = s.edit().clips.get_mut(i) {
+                clip.len = clip.len.max(len.saturating_sub(clip.offset));
+            }
+        }
+        None => drop(core(s, "playlist.addClip", &json!({"track": free_track(&s.project), "start": at, "pattern": pattern}))?),
+    }
+    Ok(())
 }
 
 /// Stops, and takes back what the take in progress recorded: its notes by undoing its one step
@@ -540,6 +596,39 @@ mod tests {
         }
         take(&mut s, json!({"from": 0}));
         take(&mut s, json!({"to": 384}));
+    }
+
+    #[test]
+    fn a_take_over_the_song_places_its_pattern_where_it_began_or_grows_the_clip_there() {
+        let mut s = armed(&[]);
+        let bar = s.project.bar_ticks();
+        let clips = |s: &Session| s.project.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect::<Vec<_>>();
+        let steps = s.history().0.len();
+        take(&mut s, json!({"from": 2 * bar, "song": true}));
+        take(&mut s, json!({"key": 64, "start": 2 * bar}));
+        take(&mut s, json!({"key": 65, "start": 3 * bar + 96, "len": 48}));
+        take(&mut s, json!({"to": 4 * bar}));
+        assert_eq!(notes(&s), [(0, 64, STEP), (bar + 96, 65, 48)], "at their places in the pattern");
+        assert_eq!(clips(&s), [(0, 2 * bar, 2 * bar, ClipSource::Pattern { index: 0 })], "placed where the take began, as long as what it holds");
+        assert_eq!(s.history().0.len(), steps + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(notes(&s).is_empty() && s.project.clips.is_empty(), "one undo takes the whole take back");
+
+        // An empty clip placed in advance on a chosen track is recorded into and grows: no second clip.
+        run(&mut s, "playlist.addClip", json!({"track": 3, "start": 2 * bar}));
+        take(&mut s, json!({"from": 2 * bar + 10, "song": true}));
+        take(&mut s, json!({"key": 64, "start": 2 * bar + 24}));
+        take(&mut s, json!({"key": 65, "start": 3 * bar + 24}));
+        take(&mut s, json!({"to": 4 * bar}));
+        assert_eq!(notes(&s), [(24, 64, STEP), (bar + 24, 65, STEP)]);
+        assert_eq!(clips(&s), [(3, 2 * bar, 2 * bar, ClipSource::Pattern { index: 0 })]);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(notes(&s).is_empty() && clips(&s) == [(3, 2 * bar, bar, ClipSource::Pattern { index: 0 })]);
+
+        // A take that plays nothing places nothing.
+        take(&mut s, json!({"from": 5 * bar, "song": true}));
+        take(&mut s, json!({"to": 6 * bar}));
+        assert_eq!(s.project.clips.len(), 1);
     }
 
     #[test]

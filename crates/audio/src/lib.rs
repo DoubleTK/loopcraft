@@ -526,6 +526,8 @@ pub struct Renderer {
     clicks: Vec<(usize, f32, f32)>,
     /// The lead-in [`Renderer::play`] starts with.
     pub lead_in: LeadIn,
+    /// Record is armed: the song plays on past its end, for a take to grow it.
+    pub recording: bool,
     /// The lead-in in progress: the ticks of the count bar still to come, infinite while waiting
     /// for [`Renderer::go`].
     lead: Option<f64>,
@@ -728,6 +730,7 @@ impl Renderer {
             metronome: false,
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
+            recording: false,
             lead: None,
             preview: None,
             load: Load::default(),
@@ -1115,11 +1118,11 @@ impl Renderer {
         f64::from(tempo) * f64::from(PPQ) / (60.0 * f64::from(self.sample_rate))
     }
 
-    /// Where playback wraps or ends; `None` plays on (an empty song).
+    /// Where playback wraps or ends; `None` plays on (an empty song, or one being recorded into).
     fn end_tick(&self) -> Option<f64> {
         match self.mode {
             PlayMode::Pattern(i) => Some(f64::from(self.project.pattern_len(i))),
-            PlayMode::Song => Some(f64::from(self.project.song_len())).filter(|&l| l > 0.0),
+            PlayMode::Song => Some(f64::from(self.project.song_len())).filter(|&l| l > 0.0 && !self.recording),
         }
     }
 

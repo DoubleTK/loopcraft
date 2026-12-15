@@ -664,8 +664,9 @@ pub struct LoopcraftApp {
     recording: bool,
     /// The lead-in the transport was in when the frame began: playing, but counting in or waiting.
     lead: LeadIn,
-    /// The note-recording pass as the last frame saw it: whether one ran, and where the playhead was.
-    pass: (bool, f64),
+    /// The note-recording pass as the last frame saw it: whether one ran (over the song or the
+    /// pattern), and where the playhead was.
+    pass: (Option<bool>, f64),
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
     /// went down and how hard (see [`LoopcraftApp::play`]).
     held: Vec<(u8, usize, f64, Option<f32>)>,
@@ -770,7 +771,7 @@ impl LoopcraftApp {
             quit: false,
             recording: false,
             lead: LeadIn::None,
-            pass: (false, 0.0),
+            pass: (None, 0.0),
             held: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
@@ -1550,18 +1551,24 @@ impl LoopcraftApp {
         self.exec("record.pass", event);
     }
 
-    /// Follows the pass of note recording over the playing pattern, so the session knows where
-    /// it begins, wraps and ends: what Blend and Loop record make of that is its business. A
-    /// playhead that went back is taken for a wrap.
+    /// Follows the pass of note recording over the playing pattern or song, so the session knows
+    /// where it begins, wraps and ends: what Blend and Loop record make of that, and where in the
+    /// playlist a take over the song goes, is its business. A playhead that went back is taken for
+    /// a wrap; switching between pattern and song ends the take and starts another.
     fn record_pass(&mut self) {
-        let (tick, on) = (self.transport.tick, self.recording && self.rolling() && !self.session.song_mode);
+        let tick = self.transport.tick;
+        let on = (self.recording && self.rolling()).then_some(self.session.song_mode);
         let (was, last) = std::mem::replace(&mut self.pass, (on, tick));
-        self.record(match (was, on) {
-            (false, true) => json!({"from": tick}),
-            (true, true) if tick < last => json!({"to": self.session.project.pattern_len(self.session.pattern), "from": 0}),
-            (true, false) => json!({"to": last}),
-            _ => return,
-        });
+        if was.is_some() && was != on {
+            self.record(json!({"to": last}));
+        }
+        match on {
+            Some(song) if was != on => self.record(json!({"from": tick, "song": song})),
+            // A song wraps where its loop took it, a pattern at its start.
+            Some(true) if tick < last => self.record(json!({"to": last, "from": tick})),
+            Some(false) if tick < last => self.record(json!({"to": self.session.project.pattern_len(self.session.pattern), "from": 0})),
+            _ => {}
+        }
     }
 
     /// A key of the typing keyboard or of a MIDI keyboard going down (`on`) or coming up, on the
@@ -1593,7 +1600,8 @@ impl LoopcraftApp {
     }
 
     /// A key going down or up as [`Self::play`] has it, the pedal aside. With Record armed and a
-    /// pattern playing, what is played is written into that pattern, snapped to the grid; what
+    /// pattern or the song playing, what is played is written into the selected pattern (over
+    /// the song, through its clip where the take began: [`Self::record_pass`]), snapped to the grid; what
     /// else a key does while recording (starting a song that waits for input, step edit) is the
     /// engine's `record.key`.
     fn sound(&mut self, note: u8, on: bool, vel: Option<f32>) {
@@ -1610,12 +1618,12 @@ impl LoopcraftApp {
                 let (note, channel, start, vel) = self.held.remove(at);
                 self.exec("record.key", key(channel));
                 if self.recording && rolling {
-                    if self.session.song_mode {
-                        self.status = "Recording writes into a pattern: switch to pattern mode (L)".into();
-                        return;
-                    }
-                    // A note held across the loop point ends at the pattern's end.
-                    let end = if tick < start { f64::from(self.session.project.pattern_len(self.session.pattern)) } else { tick };
+                    // A note held across the loop point ends at the pattern's end; across a song loop, a grid step long.
+                    let end = match (tick < start, self.session.song_mode) {
+                        (false, _) => tick,
+                        (true, true) => start,
+                        (true, false) => f64::from(self.session.project.pattern_len(self.session.pattern)),
+                    };
                     let begin = snap(start as f32 + grid as f32 / 2.0, grid);
                     let len = (snap((end - start) as f32 + grid as f32 / 2.0, grid)).max(grid);
                     self.record(json!({"channel": channel, "start": begin, "key": note, "len": len, "vel": vel}));
@@ -3313,6 +3321,62 @@ mod tests {
         app.record_audio();
         let files = std::fs::read_dir(dir.join("recordings")).map_or(0, Iterator::count);
         assert!(app.take.is_none() && app.session.project.channels.len() == channels && app.session.project.clips.is_empty() && files == 0);
+    }
+
+    #[test]
+    fn a_take_over_the_song_lands_where_playback_began_and_grows_a_clip_placed_there() {
+        let (mut app, _) = app("song-take");
+        let bar = app.session.project.bar_ticks();
+        let clips = |app: &LoopcraftApp| app.session.project.clips.iter().map(|c| (c.track, c.start, c.len)).collect::<Vec<_>>();
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({}));
+        let steps = app.session.history().0.len();
+        // One bar is 96000 frames: from bar 3, a note at its start and one at the start of bar 4.
+        let perform = |app: &mut LoopcraftApp| {
+            app.exec("transport.seek", json!({"tick": 2 * bar}));
+            app.exec("transport.play", json!({}));
+            advance(app, 0);
+            app.play(60, true, None);
+            advance(app, 12000);
+            app.play(60, false, None);
+            advance(app, 84000);
+            app.play(62, true, None);
+            advance(app, 24000);
+            app.play(62, false, None);
+            advance(app, 84000);
+            assert!(app.transport.playing && app.transport.tick > f64::from(4 * bar), "the song plays on past its end while recording");
+            app.exec("transport.stop", json!({}));
+            advance(app, 0);
+        };
+        perform(&mut app);
+        assert_eq!(notes(&app), [(0, 60, 48), (bar, 62, BEAT)], "at their places from where playback began");
+        assert_eq!(clips(&app), [(0, 2 * bar, 2 * bar)]);
+        assert_eq!(app.session.history().0.len(), steps + 1);
+
+        // Replayed, the song sounds from bar 3 on and not before.
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.seek", json!({"tick": 0}));
+        app.exec("transport.play", json!({}));
+        let peak = |app: &mut LoopcraftApp, frames: usize| {
+            app.session.with_renderer(|r| {
+                let mut out = vec![0.0; frames * 2];
+                r.render(&mut out);
+                out.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+            })
+        };
+        assert_eq!(peak(&mut app, 2 * 96000 - 4800), 0.0);
+        assert!(peak(&mut app, 24000) > 0.01, "the first note sounds at bar 3");
+        app.exec("transport.stop", json!({}));
+
+        app.exec("edit.undo", json!({}));
+        assert!(notes(&app).is_empty() && clips(&app).is_empty(), "one undo takes the take back");
+
+        // An empty clip prepared on a chosen track is recorded into and grows, with no second clip.
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("playlist.addClip", json!({"track": 4, "start": 2 * bar}));
+        perform(&mut app);
+        assert_eq!(notes(&app), [(0, 60, 48), (bar, 62, BEAT)]);
+        assert_eq!(clips(&app), [(4, 2 * bar, 2 * bar)]);
     }
 
     /// Record armed, the option on, and the transport as given: one frame of the recording logic.
