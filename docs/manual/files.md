@@ -245,6 +245,7 @@ folder is never half filled.
 
 New, Open and the other items that replace the project, and Exit, ask first while a render runs:
 **Wait** (go ahead when it is done), **Cancel job** (stop it and go ahead) or **Keep working**. A
+MIDI import that waits stays in its dialog until then: **Cancel** there drops it. A
 pattern render or a consolidation that is still running when its project is closed is stopped: its
 audio has nowhere to go. An export has what it needs and carries on.
 

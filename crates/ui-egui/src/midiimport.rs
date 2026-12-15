@@ -34,6 +34,11 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     let at = workspace.center() - SIZE / 2.0;
     let open = widgets::window(app, ctx, window_id(), "Import MIDI file", at, workspace, frame, |app, ui| done = body(app, ui, &mut dialog));
     if !open || done {
+        // A closed dialog takes its import with it, also one that waits for renders to end
+        // (Wait in "Still rendering"): it must not run later behind the user's back.
+        if app.jobs.after.as_ref().is_some_and(|(id, params)| id == "file.importMidi" && params["path"] == dialog.path.as_str()) {
+            app.jobs.after = None;
+        }
         return;
     }
     let resplit = (dialog.options.split != split).then(|| json!({"split": dialog.options.split}));
@@ -223,6 +228,64 @@ mod tests {
         run("marker.add", json!({"tick": 384, "name": "Verse"}));
         run("file.exportMidi", json!({"path": path}));
         path
+    }
+
+    #[test]
+    fn an_import_waiting_for_a_render_goes_with_its_dialog() {
+        let dir = sandbox("midiwait");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        let mut session = Session::default();
+        session.execute("file.openDemo", &json!({})).unwrap();
+        // The frames and `harness.advance` are the clock of the render.
+        session.jobs.sliced = true;
+        let (folder, mut asked) = (dir.clone(), 0);
+        let mut rig = Rig::hosted(session, 0.25, move |app| {
+            app.with_file_picker(Box::new(move |_| {
+                asked += 1;
+                Some(folder.join(format!("song {asked}.wav")).to_str().unwrap().to_string())
+            }))
+        });
+        let render = |rig: &mut Rig| {
+            rig.click("menu.file");
+            rig.click("menu.file.sub.export");
+            rig.click("menu.file.export");
+            rig.click("export.go");
+            assert!(rig.app().session.jobs.busy());
+        };
+        let finish = |rig: &mut Rig| {
+            for _ in 0..40 {
+                if !rig.app().session.jobs.busy() {
+                    break;
+                }
+                rig.send("harness.advance", json!({"seconds": 5}));
+            }
+            rig.frames(3);
+        };
+        let demo = rig.app().session.project.clone();
+        assert!(!rig.app().session.dirty);
+        // A new project of the file under a render: Wait, then Cancel in the dialog. Once the
+        // render ends, the project is still the one that was open.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_some(), "the dialog waits with the import");
+        rig.click("midiImport.cancel");
+        assert!(!rig.has("midiImport.go") && rig.app().jobs.after.is_none());
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());
+        // Left to wait, the import runs once the render is done and closes the dialog.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        finish(&mut rig);
+        assert!(rig.app().session.project != demo && rig.app().session.view.midi_import.is_none());
     }
 
     #[test]
