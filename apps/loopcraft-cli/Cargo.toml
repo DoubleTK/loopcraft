@@ -13,3 +13,6 @@ loopcraft-engine = { workspace = true }
 loopcraft-automation = { workspace = true }
 loopcraft-audiofile = { workspace = true }
 serde_json = { workspace = true }
+craft-atomic = { workspace = true }
+# Whether two paths are one file, hard links included.
+same-file = "1.0.6"

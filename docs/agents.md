@@ -42,13 +42,14 @@ as a script of its own, in order, and prints a JSON line per line it ran: `{"lin
 
 ```bash
 loopcraft-cli commands tempo --json           # the commands whose id or label holds "tempo"
-loopcraft-cli describe transport.tempo        # one command, its required parameters, a JSON line
+loopcraft-cli describe transport.tempo        # one command, with a JSON line to fill in
 loopcraft-cli script song.jsonl --bounce song.wav --save song.loopproj
 loopcraft-cli score --from-tempo intro.tempo.json --emit intro.jsonl --bounce intro.wav
 ```
 
 `script` runs a `.loopscript` or a [JSON-lines script](manual/scripts.md#json-lines-scripts) on
-a new project (or `--project`) and can bounce it (48 kHz unless `--rate`) and save it. `score`
+a new project (or `--project`) and can bounce it (48 kHz unless `--rate`; the selected pattern when
+there is no arrangement) and save it under another path. `score`
 builds a JSON-lines score whose sections land on a cue sheet's bars; `--emit` keeps the script to
 edit and run again. Both check every option before anything runs and refuse an output path that
 is an input or another output.

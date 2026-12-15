@@ -2333,9 +2333,11 @@ dependencies = [
 name = "loopcraft-cli"
 version = "0.1.1"
 dependencies = [
+ "craft-atomic",
  "loopcraft-audiofile",
  "loopcraft-automation",
  "loopcraft-engine",
+ "same-file",
  "serde_json",
 ]
 

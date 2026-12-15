@@ -10,4 +10,5 @@ Ticks are 96 per quarter note: a 4/4 bar is 384 ticks. The drums are a Drum Mach
 a piece per key: 60 kick, 61 snare, 62 closed hat, 63 open hat, 70 cymbal.
 
 `score` refuses a cue sheet it cannot follow exactly: a shot without a whole number of bars (1 or
-more), a `beats_per_bar` outside 1–32, a bpm outside 10–522, or more than 1024 bars in all.
+more), a `beats_per_bar` outside 1–32, a bpm outside 10–522, more than 1024 bars in all,
+or a score of more commands than a script holds (10,000, or 1 MiB: some 800 bars of 4/4).

@@ -26,12 +26,14 @@ usage:
   loopcraft-cli commands [filter] [--json]
       List every command (whose id or label contains the filter) with its parameters.
   loopcraft-cli describe <command id>
-      One command as JSON, with a JSON-lines example.
+      One command as JSON, with a JSON line to fill in.
   loopcraft-cli script <file.jsonl | file.loopscript> [--project p] [--bounce out.wav|.ogg|.flac|.mp3]
                        [--rate hz] [--bits n] [--tail seconds|cut|wrap] [--normalize dBFS] [--pattern] [--save path] [--quiet]
       Run a script on a new project (or --project) and bounce it with no window, 48 kHz unless --rate.
       A .jsonl file holds one {id, params} object per line (# comments allowed).
-  loopcraft-cli score --from-tempo <sheet.tempo.json> [--root midi-key] [--emit script.jsonl] [--bounce out.wav] [--save p]
+      The song is bounced when there is an arrangement, else (or with --pattern) the selected pattern.
+      --save needs a path other than --project's: `run <project> --save` is what saves in place.
+  loopcraft-cli score --from-tempo <sheet.tempo.json> [--root midi-key] [--emit script.jsonl] [--bounce out.wav] [--save path]
       Build a score whose sections land on a cue sheet's bars (lrd_movie_writer cue_sheet.py tempo):
       tempo, signature, drums/bass/pad, one pattern + marker per shot, a final hit. --emit writes the
       JSON-lines script so it can be edited and re-run with `script`.
@@ -171,7 +173,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
         }
         "script" | "score" => {
             let script = sub == "script";
-            let valued = ["--project", "--bounce", "--rate", "--bits", "--tail", "--normalize", "--from-tempo", "--root", "--emit"];
+            let valued = ["--project", "--bounce", "--rate", "--bits", "--tail", "--normalize", "--from-tempo", "--root", "--emit", "--save"];
             let args = Args::parse(argv, &valued)?;
             let shared = ["--bounce", "--rate", "--bits", "--tail", "--normalize", "--pattern", "--save", "--quiet"];
             let own: &[&str] = if script { &["--project"] } else { &["--from-tempo", "--root", "--emit"] };
@@ -188,30 +190,20 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
                 }
             };
             let bounce = match args.value("--bounce") {
-                Some(path) => Some(craft::Bounce {
-                    path,
-                    rate: match args.number("--rate")? {
-                        None => 48000,
-                        Some(r) if r.fract() == 0.0 && (8000.0..=384_000.0).contains(&r) => r as u32,
-                        Some(r) => return Err(format!("--rate is a whole number of Hz, 8000–384000, not {r}")),
-                    },
-                    bits: match args.number("--bits")? {
-                        None => None,
-                        Some(b) if [16.0, 24.0, 32.0].contains(&b) => Some(b as u8),
-                        Some(b) => return Err(format!("--bits is 16, 24 or 32, not {b}")),
-                    },
-                    tail: craft::Tail::parse(args.value("--tail"))?,
-                    normalize: match args.number("--normalize")? {
-                        Some(n) if !(n.is_finite() && n <= 0.0) => return Err(format!("--normalize is a level of 0 dBFS or below, not {n}")),
-                        n => n,
-                    },
-                    pattern: args.has("--pattern"),
-                }),
+                Some(path) => {
+                    let (rate, bits, normalize) = (args.number("--rate")?, args.number("--bits")?, args.number("--normalize")?);
+                    Some(craft::Bounce { path, rate, bits, tail: args.value("--tail"), normalize, pattern: args.has("--pattern") }.params()?)
+                }
                 None => match ["--rate", "--bits", "--tail", "--normalize", "--pattern"].into_iter().find(|o| args.has(o)) {
                     Some(o) => return Err(format!("{o} goes with --bounce")),
                     None => None,
                 },
             };
+            // Where `file.save` will write: it adds the extension to a path that has none.
+            let save = args.value("--save").map(|path| match std::path::Path::new(path).extension() {
+                Some(_) => path.to_string(),
+                None => format!("{path}.{}", loopcraft_engine::PROJECT_EXTENSION),
+            });
             let root = match args.number("--root")? {
                 None => 45,
                 Some(r) if r.fract() == 0.0 && (0.0..=127.0).contains(&r) => r as u8,
@@ -220,11 +212,10 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             // No output may replace an input or another output.
             let project = args.value("--project");
             let inputs: Vec<(&str, &str)> = [Some(("input", input)), project.map(|p| ("--project", p))].into_iter().flatten().collect();
-            let outputs: Vec<(&str, &str)> =
-                [args.value("--emit").map(|p| ("--emit", p)), bounce.as_ref().map(|b| ("--bounce", b.path)), args.value("--save").map(|p| ("--save", p))]
-                    .into_iter()
-                    .flatten()
-                    .collect();
+            let outputs: Vec<(&str, &str)> = [("--emit", args.value("--emit")), ("--bounce", args.value("--bounce")), ("--save", save.as_deref())]
+                .into_iter()
+                .filter_map(|(name, path)| path.map(|path| (name, path)))
+                .collect();
             for (i, (name, out)) in outputs.iter().enumerate() {
                 for (other, path) in inputs.iter().chain(&outputs[..i]) {
                     if same_file(out, path) {
@@ -240,21 +231,22 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             if script {
                 craft::run_file(&mut session, input, quiet)?;
             } else {
-                let text = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
+                let text = craft::read_text(input, loopcraft_engine::scripts::MAX_BYTES)?;
                 let tempo: Value = serde_json::from_str(&text).map_err(|e| format!("{input}: {e}"))?;
                 let steps = craft::score_from_tempo(&tempo, root)?;
+                let text = craft::script_text(&steps)?;
                 if let Some(out) = args.value("--emit") {
-                    let body: Vec<String> = steps.iter().map(craft::Step::to_line).collect();
-                    std::fs::write(out, body.join("\n") + "\n").map_err(|e| format!("{out}: {e}"))?;
+                    craft_atomic::atomic_write(std::path::Path::new(out), text.as_bytes()).map_err(|e| format!("{out}: {e}"))?;
                 }
                 let numbered: Vec<_> = steps.into_iter().enumerate().map(|(i, s)| (i + 1, s)).collect();
                 craft::run_steps(&mut session, &numbered, "score", quiet || bounce.is_some())?;
             }
-            if let Some(b) = &bounce {
-                say!("{}", json!({"id": "file.export", "result": craft::bounce(&mut session, b)?}));
+            if let Some(params) = &bounce {
+                let made = session.execute("file.export", params).map_err(|e| e.to_string())?;
+                say!("{}", json!({"id": "file.export", "result": made}));
             }
-            if args.has("--save") {
-                let saved = session.execute("file.save", &json!({"path": args.value("--save")})).map_err(|e| e.to_string())?;
+            if let Some(path) = &save {
+                let saved = session.execute("file.save", &json!({"path": path})).map_err(|e| e.to_string())?;
                 say!("{}", json!({"id": "file.save", "result": saved}));
             }
         }
@@ -398,14 +390,20 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether two paths name one file: the same absolute path (case ignored on Windows), or the
-/// same file once both exist.
+/// Whether two paths name one file: for files that exist, by what they are on disk (links of either
+/// kind included); else by path, with the folder's links resolved and case ignored where file
+/// systems usually do.
 fn same_file(a: &str, b: &str) -> bool {
+    // (Only regular files are opened to compare: opening a pipe waits for its other end.)
+    let is_file = |p: &str| std::fs::metadata(p).is_ok_and(|meta| meta.is_file());
+    if is_file(a) && is_file(b) && same_file::is_same_file(a, b).unwrap_or(false) {
+        return true;
+    }
     let key = |p: &str| {
-        let path = std::path::Path::new(p);
-        let full = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf());
-        let text = full.to_string_lossy().into_owned();
-        if cfg!(windows) { text.to_lowercase() } else { text }
+        let full = std::path::absolute(p).unwrap_or_else(|_| p.into());
+        let resolved = std::fs::canonicalize(&full).ok().or_else(|| Some(std::fs::canonicalize(full.parent()?).ok()?.join(full.file_name()?)));
+        let text = resolved.unwrap_or(full).to_string_lossy().into_owned();
+        if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text }
     };
     key(a) == key(b)
 }
@@ -439,6 +437,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sheet.as_ref()).unwrap(), text, "the sheet is untouched");
         let out = dir.join("o.wav").to_string_lossy().into_owned();
         assert!(call(&format!("score {sheet} --bounce {out} --save {out}")).unwrap_err().contains("same file"));
+        // `file.save` adds the extension, and a hard link is another name of the same file.
+        let project = dir.join("song.loopproj");
+        std::fs::write(&project, "{}").unwrap();
+        let (project, bare) = (project.to_string_lossy(), dir.join("song").to_string_lossy().into_owned());
+        assert!(call(&format!("script x.jsonl --project {project} --save {bare}")).unwrap_err().contains("same file"));
+        assert!(call(&format!("script x.jsonl --project {project} --save")).unwrap_err().contains("needs a value"));
+        let link = dir.join("link.jsonl");
+        std::fs::hard_link(sheet.as_ref(), &link).unwrap();
+        assert!(call(&format!("score {sheet} --emit {}", link.to_string_lossy())).unwrap_err().contains("same file"));
+        assert_eq!(std::fs::read_to_string(sheet.as_ref()).unwrap(), text, "the sheet is untouched");
         drop(std::fs::remove_dir_all(dir));
     }
 

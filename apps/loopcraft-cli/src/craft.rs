@@ -2,17 +2,18 @@
 //! `script <file> --bounce`, and `score --from-tempo`, which builds a score whose sections land
 //! on the bars of a cue sheet's `<sheet>.tempo.json` (lrd_movie_writer `cue_sheet.py tempo`).
 
+use loopcraft_engine::package::RenderOptions;
 use loopcraft_engine::scripts::{MAX_BYTES, MAX_LINES};
 use loopcraft_engine::{COMMANDS, Session};
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{Read, Write};
 
 /// Ticks per quarter note in a project.
 const PPQ: u64 = 96;
 /// The last tick a project holds (`loopcraft_project::MAX_TICK`): the engine clamps beyond it.
 const MAX_TICK: u64 = (u32::MAX / 2) as u64;
-/// The most bars a score is built of, all shots together: well past any cue sheet, and short of
-/// a script the engine would refuse ([`MAX_LINES`] steps run in a few seconds).
+/// The most bars a score is built of, all shots together: checked before any bar is expanded.
+/// What the bars come to is then held to a script's limits ([`script_text`]).
 pub const MAX_SCORE_BARS: u64 = 1024;
 /// The tempo range a project holds (`loopcraft_project::TEMPO_RANGE`).
 const TEMPO_RANGE: (f64, f64) = (10.0, 522.0);
@@ -67,17 +68,45 @@ pub fn run_steps(session: &mut Session, steps: &[(usize, Step)], source: &str, q
     Ok(())
 }
 
+/// Reads a text file of at most `limit` bytes. The limit holds while reading, whatever the file
+/// says its size is, and what is not a regular file (a pipe, a device) is refused unopened.
+pub fn read_text(path: &str, limit: usize) -> Result<String, String> {
+    let fail = |e: std::io::Error| format!("{path}: {e}");
+    if !std::fs::metadata(path).map_err(fail)?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    let file = std::fs::File::open(path).map_err(fail)?;
+    read_bounded(file, limit).map_err(|e| format!("{path}: {e}"))
+}
+
+fn read_bounded(from: impl Read, limit: usize) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    from.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("holds more than {limit} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| "not UTF-8 text".into())
+}
+
 /// Reads a JSON-lines script, held to the limits of a LoopCraft script (bytes and lines).
 pub fn read_jsonl(path: &str) -> Result<Vec<(usize, Step)>, String> {
-    let size = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
-    if size > MAX_BYTES as u64 {
-        return Err(format!("{path}: {size} bytes; a script holds at most {MAX_BYTES}"));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let text = read_text(path, MAX_BYTES)?;
     if text.lines().count() > MAX_LINES {
         return Err(format!("{path}: a script holds at most {MAX_LINES} lines"));
     }
     parse_jsonl(&text, path)
+}
+
+/// The steps as a JSON-lines script, refused when it is more than [`read_jsonl`] takes back.
+pub fn script_text(steps: &[Step]) -> Result<String, String> {
+    if steps.len() > MAX_LINES {
+        return Err(format!("the score comes to {} commands; a script holds at most {MAX_LINES}: use fewer bars", steps.len()));
+    }
+    let text: String = steps.iter().map(|step| step.to_line() + "\n").collect();
+    if text.len() > MAX_BYTES {
+        return Err(format!("the score comes to {} bytes; a script holds at most {MAX_BYTES}: use fewer bars or shorter names", text.len()));
+    }
+    Ok(text)
 }
 
 /// Whether a script file is JSON lines (by its extension) rather than a LoopCraft script.
@@ -103,64 +132,62 @@ pub fn run_file(session: &mut Session, path: &str, quiet: bool) -> Result<(), St
     }
 }
 
-/// Bounce options shared by `script` and `score`, checked before anything runs.
+/// Bounce options shared by `script` and `score`, as given.
+#[derive(Clone, Copy, Default)]
 pub struct Bounce<'a> {
     pub path: &'a str,
-    pub rate: u32,
-    pub bits: Option<u8>,
-    pub tail: Tail,
+    pub rate: Option<f64>,
+    pub bits: Option<f64>,
+    pub tail: Option<&'a str>,
     pub normalize: Option<f64>,
     pub pattern: bool,
 }
 
-/// What follows the last bar of a bounce.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Tail {
-    Default,
-    Cut,
-    Wrap,
-    Seconds(f64),
-}
-
-impl Tail {
-    pub fn parse(text: Option<&str>) -> Result<Self, String> {
-        Ok(match text {
-            None => Tail::Default,
-            Some("cut") => Tail::Cut,
-            Some("wrap") => Tail::Wrap,
-            Some(secs) => match secs.parse::<f64>() {
-                Ok(s) if s.is_finite() && s >= 0.0 => Tail::Seconds(s),
-                _ => return Err(format!("--tail is seconds (0 or more), cut or wrap, not '{secs}'")),
-            },
-        })
-    }
-}
-
-/// Renders the session to WAV, FLAC, MP3 or Ogg Vorbis (by the path's extension), 48 kHz unless
-/// told otherwise, and returns `file.export`'s answer.
-pub fn bounce(session: &mut Session, b: &Bounce) -> Result<Value, String> {
-    let ext = b.path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
-    let format = match ext.as_str() {
-        "flac" | "mp3" | "ogg" => ext.as_str(),
-        _ => "wav",
-    };
-    let mut p = json!({"path": b.path, "format": format, "sample_rate": b.rate, "mode": if b.pattern { "pattern" } else { "song" }});
-    if let Some(bits) = b.bits {
-        p["bits"] = json!(bits);
-    }
-    match b.tail {
-        Tail::Cut => p["tail_mode"] = json!("cut"),
-        Tail::Wrap => p["tail_mode"] = json!("wrap"),
-        Tail::Seconds(secs) => {
-            p["tail_mode"] = json!("leave");
-            p["tail"] = json!(secs);
+impl Bounce<'_> {
+    /// The parameters of the `file.export` this bounce is: the format is the path's extension, the
+    /// rate 48 kHz unless told otherwise, the range the song or, without an arrangement, the
+    /// selected pattern. The engine's own check of them runs here, before there is work to lose,
+    /// and what the engine would bring into range without a word is refused.
+    pub fn params(&self) -> Result<Value, String> {
+        let extension = std::path::Path::new(self.path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if !["wav", "flac", "mp3", "ogg"].contains(&extension.as_str()) {
+            return Err(format!("--bounce writes .wav, .flac, .mp3 or .ogg, not '{}'", self.path));
         }
-        Tail::Default => {}
+        let rate = self.rate.unwrap_or(48000.0);
+        if rate.fract() != 0.0 || !(8000.0..=384_000.0).contains(&rate) {
+            return Err(format!("--rate is a whole number of Hz, 8000–384000, not {rate}"));
+        }
+        // The Vorbis encoder has no higher rate, which the engine only finds out when it encodes.
+        if extension == "ogg" && rate > 192_000.0 {
+            return Err(format!("--rate is at most 192000 for .ogg, not {rate}"));
+        }
+        let mut p = json!({"path": self.path, "format": extension, "sample_rate": rate, "mode": if self.pattern { "pattern" } else { "auto" }});
+        if let Some(bits) = self.bits {
+            if matches!(extension.as_str(), "mp3" | "ogg") {
+                return Err(format!("--bits does not apply to .{extension}"));
+            }
+            if ![16.0, 24.0, 32.0].contains(&bits) {
+                return Err(format!("--bits is 16, 24 or 32, not {bits}"));
+            }
+            p["bits"] = json!(bits);
+        }
+        match self.tail {
+            None => {}
+            Some(mode @ ("cut" | "wrap")) => p["tail_mode"] = json!(mode),
+            Some(text) => {
+                let secs = text.parse::<f64>().ok().filter(|secs| (0.0..=60.0).contains(secs));
+                p["tail"] = json!(secs.ok_or_else(|| format!("--tail is 0–60 seconds, cut or wrap, not '{text}'"))?);
+            }
+        }
+        if let Some(level) = self.normalize {
+            if !(-60.0..=0.0).contains(&level) {
+                return Err(format!("--normalize is -60 to 0 dBFS, not {level}"));
+            }
+            p["normalize"] = json!(level);
+        }
+        RenderOptions::default().with(&p).map_err(|e| format!("--bounce {}: {e}", self.path))?;
+        Ok(p)
     }
-    if let Some(n) = b.normalize {
-        p["normalize"] = json!(n);
-    }
-    session.execute("file.export", &p).map_err(|e| e.to_string())
 }
 
 /// `commands [filter]`: commands whose id or label contains the filter (case ignored).
@@ -179,16 +206,16 @@ pub fn describe(id: &str) -> Result<(), String> {
         .iter()
         .find(|c| c.id == id)
         .ok_or_else(|| format!("unknown command '{id}' (see `loopcraft-cli commands {}`)", id.split('.').next().unwrap_or(id)))?;
-    let required = required_params(c.params);
-    let params: serde_json::Map<String, Value> = required.iter().map(|name| (name.clone(), json!(format!("<{name}>")))).collect();
+    // A template: `params` is prose, and it, not what is read off it here, says what is required.
+    let params: serde_json::Map<String, Value> = template_params(c.params).iter().map(|name| (name.clone(), json!(format!("<{name}>")))).collect();
     let example = json!({"id": c.id, "params": params}).to_string();
-    say!("{:#}", json!({"id": c.id, "label": c.label, "menu": c.menu, "params": c.params, "required": required, "undoable": c.history, "jsonl": example}));
+    say!("{:#}", json!({"id": c.id, "label": c.label, "menu": c.menu, "params": c.params, "undoable": c.history, "jsonl": example}));
     Ok(())
 }
 
-/// The parameters a command's description names without a `?`: `"channel?, param (id or index),
+/// The parameters to show in a command's example, the ones its description names without a `?`: `"channel?, param (id or index),
 /// value"` gives `param` and `value`. Commas inside brackets belong to a parameter's note.
-pub fn required_params(described: &str) -> Vec<String> {
+pub fn template_params(described: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let (mut depth, mut start) = (0i32, 0);
     for (i, ch) in described.char_indices() {
@@ -373,8 +400,8 @@ mod tests {
         }
         let out = std::env::temp_dir().join(format!("loopcraft-cli-score-{}.wav", std::process::id()));
         let path = out.to_string_lossy().into_owned();
-        let b = Bounce { path: &path, rate: 48000, bits: None, tail: Tail::Seconds(1.0), normalize: Some(-1.0), pattern: false };
-        let done = bounce(&mut session, &b).unwrap();
+        let b = Bounce { path: &path, tail: Some("1"), normalize: Some(-1.0), ..Bounce::default() };
+        let done = session.execute("file.export", &b.params().unwrap()).unwrap();
         // 6 bars + one beat at 120 bpm = 12.5 s, plus the 1 s tail.
         let secs = done["seconds"].as_f64().unwrap();
         assert!((12.4..=13.6).contains(&secs), "{done}");
@@ -421,10 +448,10 @@ mod tests {
     }
 
     #[test]
-    fn required_params_skip_optional_and_bracketed() {
-        assert_eq!(required_params("channel?, param (id or index), value"), ["param", "value"]);
-        assert_eq!(required_params("tick? or bar? (1 = the first, as the ruler counts), numerator (1–32), denominator? (1, 2, 4)"), ["numerator"]);
-        assert!(required_params("").is_empty());
+    fn template_params_skip_optional_and_bracketed() {
+        assert_eq!(template_params("channel?, param (id or index), value"), ["param", "value"]);
+        assert_eq!(template_params("tick? or bar? (1 = the first, as the ruler counts), numerator (1–32), denominator? (1, 2, 4)"), ["numerator"]);
+        assert!(template_params("").is_empty());
     }
 
     #[test]
@@ -433,5 +460,61 @@ mod tests {
         std::fs::write(&path, "#\n".repeat(MAX_LINES + 1)).unwrap();
         assert!(read_jsonl(&path.to_string_lossy()).unwrap_err().contains("lines"));
         drop(std::fs::remove_file(path));
+    }
+
+    #[test]
+    fn reading_stops_at_the_limit_whatever_the_source() {
+        // A source without an end, as a pipe or a device may be.
+        assert!(read_bounded(std::io::repeat(b'#'), 64).is_err());
+        assert_eq!(read_bounded(&b"abcd"[..], 4).unwrap(), "abcd");
+        assert!(read_text(&std::env::temp_dir().to_string_lossy(), 64).unwrap_err().contains("not a file"));
+    }
+
+    #[test]
+    fn a_score_is_never_more_than_a_script_holds() {
+        let sheet = |bars: [u64; 3]| json!({"bpm": 120, "beats_per_bar": 4, "shots": bars.map(|b| json!({"bars": b}))});
+        let long = score_from_tempo(&sheet([1, 1022, 1]), 45).unwrap();
+        assert!(script_text(&long).is_err());
+        let text = script_text(&score_from_tempo(&sheet([1, 600, 1]), 45).unwrap()).unwrap();
+        assert!(text.len() <= MAX_BYTES && text.lines().count() <= MAX_LINES);
+        let mut named = sheet([1, 1, 1]);
+        named["shots"][0]["name"] = json!("x".repeat(MAX_BYTES));
+        assert!(script_text(&score_from_tempo(&named, 45).unwrap()).is_err());
+    }
+
+    #[test]
+    fn bounce_options_the_exporter_would_refuse_or_change_are_refused_first() {
+        let wav = Bounce { path: "o.wav", ..Bounce::default() };
+        assert!(wav.params().is_ok());
+        for (bad, why) in [
+            (Bounce { path: "o.mp3", rate: Some(96000.0), ..wav }, "MP3 rate"),
+            (Bounce { path: "o.ogg", rate: Some(384_000.0), ..wav }, "Ogg rate"),
+            (Bounce { path: "o.flac", bits: Some(32.0), ..wav }, "FLAC depth"),
+            (Bounce { path: "o.mp3", bits: Some(16.0), ..wav }, "depth of a lossy file"),
+            (Bounce { normalize: Some(-61.0), ..wav }, "level"),
+            (Bounce { tail: Some("61"), ..wav }, "tail"),
+            (Bounce { tail: Some("NaN"), ..wav }, "tail that is no number"),
+            (Bounce { path: "o.aiff", ..wav }, "extension"),
+            (Bounce { path: "o", ..wav }, "no extension"),
+        ] {
+            assert!(bad.params().is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn without_an_arrangement_the_selected_pattern_is_bounced() {
+        let mut session = Session::default();
+        let steps = parse_jsonl(
+            r#"{"id":"file.newFromTemplate","params":{"template":"empty"}}
+{"id":"channel.add","params":{"kind":"drum-machine"}}
+{"id":"note.add","params":{"channel":0,"pattern":0,"start":0,"key":60,"len":48}}"#,
+            "t",
+        );
+        run_steps(&mut session, &steps.unwrap(), "t", true).unwrap();
+        let out = std::env::temp_dir().join(format!("loopcraft-cli-pattern-{}.wav", std::process::id()));
+        let path = out.to_string_lossy().into_owned();
+        let done = session.execute("file.export", &Bounce { path: &path, ..Bounce::default() }.params().unwrap()).unwrap();
+        drop(std::fs::remove_file(out));
+        assert!(done["frames"].as_u64().unwrap() > 0 && done["peak"].as_f64().unwrap() > 0.0, "{done}");
     }
 }
