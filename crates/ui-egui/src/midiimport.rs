@@ -5,12 +5,12 @@
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
 use loopcraft_engine::midiio::{Dialog, Mode, Patterns, Split};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::export::Rows;
 use crate::theme as t;
 use crate::widgets;
-use crate::{FileDialog, LoopcraftApp};
+use crate::{Confirm, FileDialog, LoopcraftApp};
 
 const SIZE: egui::Vec2 = vec2(500.0, 314.0);
 const PAD: f32 = 12.0;
@@ -27,27 +27,41 @@ fn window_id() -> egui::Id {
     egui::Id::unique("midiImport")
 }
 
-/// Drops a MIDI import waiting for renders to end (Wait in "Still rendering") unless the dialog it
-/// was asked from is still open on its file, `path`: once that dialog is closed or has given way
-/// to another file's, the import must not run later behind the user's back.
-fn drop_waiting(app: &mut LoopcraftApp, path: Option<&str>) {
-    if app.jobs.after.as_ref().is_some_and(|(id, params)| id == "file.importMidi" && params["path"].as_str() != path) {
+/// What the dialog's Import runs `file.importMidi` with.
+fn params_of(dialog: &Dialog) -> Value {
+    let mut params = json!(dialog.options);
+    params["path"] = json!(dialog.path);
+    params
+}
+
+/// Drops a MIDI import that the dialog asked for and that has not run yet, one waiting for renders
+/// to end (Wait in "Still rendering") or behind a question still open, unless the dialog still
+/// shows it: `shown` is what its Import would run now, none once it has closed. An import whose
+/// dialog has closed, changed or given way to another must not run later behind the user's back.
+pub(crate) fn drop_asked(app: &mut LoopcraftApp, shown: Option<&Value>) {
+    let stale = |id: &str, params: &Value| id == "file.importMidi" && Some(params) != shown;
+    if app.jobs.after.as_ref().is_some_and(|(id, params)| stale(id.as_str(), params)) {
         app.jobs.after = None;
+    }
+    if let Some(Confirm::Jobs(id, params) | Confirm::Unsaved(id, params)) = &app.confirm
+        && stale(id.as_str(), params)
+    {
+        app.confirm = None;
     }
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     let Some(mut dialog) = app.session.view.midi_import.take() else {
-        drop_waiting(app, None);
+        drop_asked(app, None);
         return;
     };
-    drop_waiting(app, Some(dialog.path.as_str()));
+    drop_asked(app, Some(&params_of(&dialog)));
     let split = dialog.options.split;
     let mut done = false;
     let at = workspace.center() - SIZE / 2.0;
     let open = widgets::window(app, ctx, window_id(), "Import MIDI file", at, workspace, frame, |app, ui| done = body(app, ui, &mut dialog));
     if !open || done {
-        drop_waiting(app, None);
+        drop_asked(app, None);
         return;
     }
     let resplit = (dialog.options.split != split).then(|| json!({"split": dialog.options.split}));
@@ -61,8 +75,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
 /// Runs the import. Returns whether the dialog is done with: an import that is refused (its
 /// reason is in the hint bar) keeps it open.
 fn import(app: &mut LoopcraftApp, dialog: &Dialog) -> bool {
-    let mut params = json!(dialog.options);
-    params["path"] = json!(dialog.path);
+    let params = params_of(dialog);
     app.status.clear();
     // (A new project asks about unsaved work first, as File ▸ Open does.)
     app.invoke_with("file.importMidi", params);
@@ -299,6 +312,34 @@ mod tests {
         open(rig.h.state_mut(), &other);
         rig.frames(2);
         assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_none() && rig.app().session.jobs.busy());
+        rig.click("midiImport.cancel");
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());
+        // The same file opened again starts afresh (here set to add to the project): the new
+        // project it was asked to make no longer waits.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_none() && rig.app().session.jobs.busy());
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.has("midiImport.go"));
+        rig.click("midiImport.cancel");
+        // Another file opened while "Still rendering" is still asked takes the question with it:
+        // nothing is left to answer that would run the first import.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        assert!(rig.has("confirm.canceljob"));
+        open(rig.h.state_mut(), &other);
+        rig.frames(2);
+        assert!(!rig.has("confirm.canceljob") && rig.has("midiImport.go") && rig.app().jobs.after.is_none());
         rig.click("midiImport.cancel");
         finish(&mut rig);
         assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());

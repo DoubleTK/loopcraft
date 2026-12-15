@@ -1103,6 +1103,11 @@ impl LoopcraftApp {
     /// Runs a command; an error lands in the hint bar instead of interrupting the user.
     pub(crate) fn exec(&mut self, id: &str, params: Value) -> Option<Value> {
         self.notice.clear();
+        // A MIDI import dialog opened on a file, the same one or another, starts afresh: what the
+        // dialog it replaces asked for and has not run is dropped.
+        if id == "view.midiImport" && params.get("path").is_some() {
+            midiimport::drop_asked(self, None);
+        }
         match self.session.execute(id, &params) {
             Ok(v) => {
                 // A copy or cut that took something leaves text on the system clipboard, for the
