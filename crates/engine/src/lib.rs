@@ -493,6 +493,9 @@ impl Session {
                 let staged = staged.take_if(|staged| r.current(staged))?;
                 r.metronome = metronome;
                 r.set_monitor(monitor);
+                if recording != r.recording || mode != r.mode {
+                    r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
+                }
                 (r.lead_in, r.recording) = (lead_in, recording);
                 r.set_loop(loop_range);
                 r.mode = mode;

@@ -528,6 +528,10 @@ pub struct Renderer {
     pub lead_in: LeadIn,
     /// Record is armed: the song plays on past its end, for a take to grow it.
     pub recording: bool,
+    /// Position where armed playback began, before the first UI frame or lead-in.
+    pub recording_start: Option<f64>,
+    /// Last playing position before Stop rewound the transport.
+    pub stopped_at: Option<f64>,
     /// The lead-in in progress: the ticks of the count bar still to come, infinite while waiting
     /// for [`Renderer::go`].
     lead: Option<f64>,
@@ -731,6 +735,8 @@ impl Renderer {
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
             recording: false,
+            recording_start: None,
+            stopped_at: None,
             lead: None,
             preview: None,
             load: Load::default(),
@@ -935,6 +941,8 @@ impl Renderer {
     }
 
     pub fn play(&mut self) {
+        self.recording_start = self.recording.then_some(self.pos);
+        self.stopped_at = None;
         self.playing = true;
         self.seeked = true;
         self.jumped = 0;
@@ -965,6 +973,9 @@ impl Renderer {
     /// Stops and rewinds: to the start, or while performing, to where the performance began
     /// (every lane stops).
     pub fn stop(&mut self) {
+        if self.playing {
+            self.stopped_at = Some(self.pos);
+        }
         self.playing = false;
         let home = if self.perform.on {
             self.stop_lanes(self.pos);
@@ -1122,7 +1133,10 @@ impl Renderer {
     fn end_tick(&self) -> Option<f64> {
         match self.mode {
             PlayMode::Pattern(i) => Some(f64::from(self.project.pattern_len(i))),
-            PlayMode::Song => Some(f64::from(self.project.song_len())).filter(|&l| l > 0.0 && !self.recording),
+            PlayMode::Song if self.recording => {
+                self.project.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min().map(f64::from)
+            }
+            PlayMode::Song => Some(f64::from(self.project.song_len())).filter(|&l| l > 0.0),
         }
     }
 

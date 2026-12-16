@@ -146,8 +146,56 @@ struct Pass {
     kept: Vec<Note>,
     /// The project before the take's first change: what cancelling goes back to.
     before: Option<Arc<Project>>,
-    /// A take over the song: the song tick it began at, where the clip it records into lies.
-    song: Option<Tick>,
+    /// Playlist positions and pattern offsets used by a take over the song.
+    song: Option<SongTake>,
+}
+
+/// A loop can return to song positions before the original clip. Its prefix gets a
+/// separate clip reading the next unused stretch of the same pattern.
+struct SongTake {
+    main: Target,
+    prefix: Option<Target>,
+}
+
+impl SongTake {
+    /// The clip for a note and how far it can grow without playing the other part of the loop.
+    fn target(&self, start: Tick) -> (Target, Tick) {
+        match self.prefix {
+            Some(prefix) if start < self.main.start => (prefix, self.main.start - prefix.start),
+            Some(prefix) => (self.main, prefix.offset.saturating_sub(self.main.offset)),
+            None => (self.main, MAX_TICK),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    start: Tick,
+    offset: Tick,
+}
+
+impl Target {
+    fn at(self, song: Tick) -> Tick {
+        song.saturating_add(self.offset).saturating_sub(self.start).min(MAX_TICK)
+    }
+
+    fn clip(self, project: &Project, pattern: usize) -> Option<usize> {
+        project.clips.iter().position(|c| c.source == ClipSource::Pattern { index: pattern } && c.start == self.start && c.offset == self.offset)
+    }
+
+    fn place(self, s: &mut Session, pattern: usize, note_end: Tick, limit: Tick) -> Result<()> {
+        let len = s.project.pattern_len(pattern).max(note_end).saturating_sub(self.offset).min(limit).max(1);
+        if let Some(i) = self.clip(&s.project, pattern) {
+            let clip = &mut s.edit().clips[i];
+            clip.len = clip.len.max(len);
+        } else {
+            core(s, "playlist.addClip", &json!({"track": free_track(&s.project), "start": self.start, "pattern": pattern, "len": len}))?;
+            if let Some(clip) = s.edit().clips.last_mut() {
+                clip.offset = self.offset;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A note in the score log.
@@ -167,6 +215,11 @@ const LOG_SECS: f64 = 300.0;
 const LOG_NOTES: usize = 4096;
 
 impl Live {
+    /// Whether a note take is still open (cancelling discards it immediately).
+    pub fn recording_pass(&self) -> bool {
+        self.pass.is_some()
+    }
+
     fn advance(&mut self, grid: Tick) {
         self.step = self.step.saturating_add(grid).min(MAX_TICK);
     }
@@ -256,97 +309,75 @@ fn pass(s: &mut Session, p: &Value) -> Result<Value> {
 /// song ticks: it records into the pattern where the clip of it at the take's start plays it from,
 /// and that clip grows to what the pattern holds. With no such clip, one is placed there.
 fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> {
-    let song = match open.as_ref() {
-        Some(pass) => pass.song,
-        None => tick(p, "from").filter(|_| flag(p, "song") == Some(true)),
-    };
-    let pattern = index(p, "pattern", s.pattern)?;
-    let shifted;
-    let p = match song {
-        Some(at) => {
-            // shortcut: a song loop that wraps to before the take's clip records what it plays there at the clip's start.
-            let origin = clip_at(&s.project, pattern, at).map_or(at, |(_, origin)| origin);
-            shifted = shift(p, origin);
-            &shifted
-        }
-        None => p,
-    };
     let (from, to, before) = (tick(p, "from"), tick(p, "to"), s.project.clone());
-    match (to, open.as_mut()) {
-        (Some(to), Some(pass)) => {
-            if !s.record.blend_notes {
-                let replaced = |n: &Note| (pass.from..to).contains(&n.start) && !pass.kept.contains(n);
-                // Only a pass with something to replace touches the project.
-                if notes_of(s, p).iter().any(replaced) {
-                    notes_mut(s, p)?.retain(|n| !replaced(n));
+    let pattern = index(p, "pattern", s.pattern)?;
+    if let (Some(to), Some(pass)) = (to, open.as_mut()) {
+        if !s.record.blend_notes {
+            let mut ranges = Vec::new();
+            if let Some(song) = &pass.song {
+                for (target, start, end) in [(song.prefix, pass.from, to.min(song.main.start)), (Some(song.main), pass.from.max(song.main.start), to)] {
+                    if let Some(target) = target
+                        && let Some(i) = target.clip(&before, pattern)
+                    {
+                        ranges.push(target.at(start)..target.at(end.min(before.clips[i].end())));
+                    }
                 }
+            } else {
+                ranges.push(pass.from..to);
             }
-            pass.kept.clear();
-            match from.filter(|_| s.record.loop_record) {
-                Some(from) => pass.from = from,
-                // The end of the take: Stop, or the wrap when loop recording is off.
-                None => {
-                    s.live.armed &= from.is_none();
-                    *open = None;
-                }
+            let replaced = |n: &Note| ranges.iter().any(|r| r.contains(&n.start)) && !pass.kept.contains(n);
+            if notes_of(s, p).iter().any(replaced) {
+                notes_mut(s, p)?.retain(|n| !replaced(n));
             }
         }
-        (_, None) => {
-            if let Some(from) = from.filter(|_| s.live.armed) {
-                // A new take is a new undo step, even straight after the last one.
-                s.last_drag = None;
-                *open = Some(Pass { from, kept: Vec::new(), before: None, song });
+        pass.kept.clear();
+        if let Some(from) = from.filter(|_| s.record.loop_record) {
+            pass.from = from;
+            if let Some(song) = &mut pass.song
+                && from < song.main.start
+                && song.prefix.is_none()
+            {
+                // Reserve enough source time for the whole remainder of the loop and any existing clip.
+                let end = song.main.clip(&before, pattern).map_or(to, |i| before.clips[i].end().max(to));
+                let offset = song.main.at(end).max(before.pattern_len(pattern)).max(before.patterns.get(pattern).map_or(0, |p| p.end()));
+                song.prefix = Some(Target { start: from, offset });
             }
+        } else {
+            s.live.armed &= from.is_none();
+            *open = None;
         }
-        (None, Some(_)) => {}
+    } else if open.is_none()
+        && let Some(from) = from.filter(|_| s.live.armed)
+    {
+        s.last_drag = None;
+        let song = flag(p, "song").unwrap_or(false).then(|| {
+            let clip = before.clips.iter().find(|c| c.source == ClipSource::Pattern { index: pattern } && (c.start..c.end()).contains(&from));
+            let main = clip.map_or(Target { start: from, offset: 0 }, |c| Target { start: c.start, offset: c.offset });
+            SongTake { main, prefix: None }
+        });
+        *open = Some(Pass { from, kept: Vec::new(), before: None, song });
     }
     if p.get("key").is_some() {
-        core(s, "note.add", p)?;
+        let song = open.as_ref().and_then(|pass| pass.song.as_ref());
+        let mut event = p.clone();
+        let target = song.zip(tick(p, "start")).map(|(song, start)| {
+            let (target, limit) = song.target(start);
+            event["start"] = json!(target.at(start.max(target.start)));
+            (target, limit)
+        });
+        core(s, "note.add", &event)?;
         if let (Some(pass), Some(note)) = (open.as_mut(), notes_of(s, p).last()) {
-            pass.kept.push(note.clone());
-        }
-        if let Some(at) = song {
-            place(s, pattern, at)?;
+            let note = note.clone();
+            if let Some((target, limit)) = target {
+                target.place(s, pattern, note.start.saturating_add(note.len), limit)?;
+            }
+            pass.kept.push(note);
         }
     }
     if let Some(pass) = open.as_mut().filter(|_| !Arc::ptr_eq(&before, &s.project)) {
         pass.before.get_or_insert(before);
     }
     Ok(json!({"recording": open.is_some()}))
-}
-
-/// The ticks of a pass event (`from`, `to`, a note's `start`) counted from `origin` on.
-fn shift(p: &Value, origin: Tick) -> Value {
-    let mut p = p.clone();
-    for name in ["from", "to", "start"] {
-        if let Some(at) = tick(&p, name) {
-            p[name] = json!(at.saturating_sub(origin));
-        }
-    }
-    p
-}
-
-/// The clip of `pattern` the playlist plays at song tick `at`, and the song tick it plays the
-/// pattern's start at.
-fn clip_at(project: &Project, pattern: usize, at: Tick) -> Option<(usize, Tick)> {
-    let source = ClipSource::Pattern { index: pattern };
-    let (i, clip) = project.clips.iter().enumerate().find(|(_, c)| c.source == source && (c.start..c.end()).contains(&at))?;
-    Some((i, clip.start.saturating_sub(clip.offset)))
-}
-
-/// Makes the clip of `pattern` at `at` as long as what the pattern now holds; with none there,
-/// places one at `at` on the first free track.
-fn place(s: &mut Session, pattern: usize, at: Tick) -> Result<()> {
-    let len = s.project.pattern_len(pattern);
-    match clip_at(&s.project, pattern, at) {
-        Some((i, _)) => {
-            if let Some(clip) = s.edit().clips.get_mut(i) {
-                clip.len = clip.len.max(len.saturating_sub(clip.offset));
-            }
-        }
-        None => drop(core(s, "playlist.addClip", &json!({"track": free_track(&s.project), "start": at, "pattern": pattern}))?),
-    }
-    Ok(())
 }
 
 /// Stops, and takes back what the take in progress recorded: its notes by undoing its one step
@@ -629,6 +660,47 @@ mod tests {
         take(&mut s, json!({"from": 5 * bar, "song": true}));
         take(&mut s, json!({"to": 6 * bar}));
         assert_eq!(s.project.clips.len(), 1);
+    }
+
+    #[test]
+    fn a_silent_song_pass_only_replaces_notes_under_its_target() {
+        let mut s = armed(&[(0, 60), (96, 62), (144, 64)]);
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        let steps = s.history().0.len();
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"to": 1152}));
+        assert_eq!(s.history().0.len(), steps);
+        assert_eq!(notes(&s), [(0, 60, STEP), (96, 62, STEP), (144, 64, STEP)]);
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 96}));
+        take(&mut s, json!({"from": 0, "song": true}));
+        take(&mut s, json!({"start": 0, "key": 67}));
+        take(&mut s, json!({"to": 48}));
+        assert_eq!(notes(&s), [(0, 60, STEP), (96, 67, STEP), (144, 64, STEP)]);
+    }
+
+    #[test]
+    fn wrapped_song_notes_replay_at_their_song_positions() {
+        let mut s = armed(&[]);
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"key": 60, "start": 768}));
+        take(&mut s, json!({"to": 1536, "from": 0}));
+        for (key, start) in [(62, 0), (64, 384), (65, 960)] {
+            take(&mut s, json!({"key": key, "start": start}));
+        }
+        take(&mut s, json!({"to": 1152}));
+        let mut playback = Vec::new();
+        for c in &s.project.clips {
+            for (start, key, _) in notes(&s) {
+                if (c.offset..c.offset + c.len).contains(&start) {
+                    playback.push((c.start + (start - c.offset), key));
+                }
+            }
+        }
+        playback.sort_unstable();
+        assert_eq!(playback, [(0, 62), (384, 64), (768, 60), (960, 65)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(notes(&s).is_empty() && s.project.clips.is_empty());
     }
 
     #[test]

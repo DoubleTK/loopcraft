@@ -64,8 +64,10 @@ A click on the piano roll's ruler places the cursor. Nothing has to be playing.
 In song mode the notes go into the selected pattern, and the pattern goes into the playlist where
 playback began, on the first free track. To choose the track, place an empty clip of the pattern
 there first: the take records into it and the clip grows to fit what you play, with no second clip.
-While **Record** is armed the song plays on past its end. Stop ends the take, and one undo removes
-its notes and the clip it placed or grew.
+While **Record** is armed, playback can continue past the last clip. An End marker still sets the
+song boundary. Stop finishes held and sustained notes. If the song loops back before the take’s
+clip, notes played there go in a clip covering that earlier part of the loop. One undo restores
+the notes and clips to their state before the take.
 
 Options that change how a take is made, all in the Options menu:
 
