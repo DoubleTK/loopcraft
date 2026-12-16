@@ -929,17 +929,32 @@ fn journey_6_the_keyboard_alone() {
     rig.text("Other");
     rig.key("Escape");
     assert_eq!((name(&rig).as_str(), rig.has("prompt.text")), ("Verse", false));
-    // F4 finds the next empty pattern (past the last one: a new one) and asks its name; Ctrl+F4
-    // only finds it.
+    // Find next empty takes the empty pattern after the selected one, not the one before it, and
+    // asks its name: from the selector's list, and by F4. Ctrl+F4 does not ask. With no empty
+    // pattern after it, it makes one.
     let count = rig.app().session.project.patterns.len();
-    rig.run("pattern.select", json!({"pattern": count - 1}));
-    rig.key("F4");
-    assert!(rig.has("prompt.text"));
+    for _ in 0..3 {
+        rig.run("pattern.add", json!({}));
+    }
+    let full = count + 1;
+    rig.run("note.add", json!({"pattern": full, "channel": 0, "start": 0, "key": 60}));
+    let state = |rig: &Rig| (rig.has("prompt.text"), rig.app().session.pattern, rig.app().session.project.patterns.len());
+    rig.run("pattern.select", json!({"pattern": full}));
+    rig.click("pattern.picker");
+    rig.click("pattern.picker.findNextEmpty");
+    assert_eq!(state(&rig), (true, full + 1, count + 3));
     rig.text("Chorus");
     rig.key("Enter");
-    assert_eq!((name(&rig).as_str(), rig.has("prompt.text"), rig.app().session.pattern), ("Chorus", false, count));
+    assert_eq!((name(&rig).as_str(), state(&rig)), ("Chorus", (false, full + 1, count + 3)));
+    rig.run("pattern.select", json!({"pattern": full}));
+    rig.key("F4");
+    assert_eq!(state(&rig), (true, full + 1, count + 3));
+    rig.key("Escape");
+    rig.run("pattern.select", json!({"pattern": full}));
     chord(&mut rig, "ctrl", "F4");
-    assert_eq!((rig.has("prompt.text"), rig.app().session.pattern, rig.app().session.project.patterns.len()), (false, count + 1, count + 2));
+    assert_eq!(state(&rig), (false, full + 1, count + 3));
+    chord(&mut rig, "ctrl", "F4");
+    assert_eq!(state(&rig), (false, full + 2, count + 4));
 
     // Save by Ctrl+S (the host's dialog names the file), New by Ctrl+N; the question about
     // unsaved work is answered by Escape (cancel).

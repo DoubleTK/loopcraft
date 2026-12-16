@@ -1,6 +1,7 @@
 //! The pattern selector's list: a line per pattern (`pattern.picker.<n>`) with its colour. A click
 //! selects, a drag puts the pattern in another place, and a right-click opens the line's menu
 //! (`pattern.picker.menu.<item>`, as `mergeWithNext`): rename, colour, clone, move, merge, split and delete.
+//! Under the lines, Find next empty and its no-naming variant.
 
 use egui::{Rect, Sense, Stroke, vec2};
 use serde_json::{Value, json};
@@ -19,6 +20,8 @@ const ITEMS: [(&str, &str); 6] = [
     ("Split by channel", "pattern.splitByChannel"),
     ("Delete", "pattern.remove"),
 ];
+/// The entries under the list (`pattern.picker.findNextEmpty`, …), which run as their shortcuts do.
+const FIND: [(&str, &str); 2] = [("Find next empty", "pattern.nextEmpty"), ("Find next empty (no naming)", "pattern.nextEmptyNoName")];
 
 /// The list that drops down from the selector's button, and the menu of the line right-clicked in it.
 pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
@@ -26,6 +29,7 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
     let menu = button.id.with(MENU);
     let mut act: Option<(&str, Value)> = None;
     let mut asked = None;
+    let mut find = None;
     egui::Popup::menu(button).show(|ui| {
         let mut lines = Vec::with_capacity(project.patterns.len());
         let (mut dragged, mut dropped) = (None, false);
@@ -46,6 +50,13 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
                 (dragged, dropped) = (Some(i), item.drag_stopped());
             }
             lines.push(item.rect);
+        }
+        ui.separator();
+        for (label, command) in FIND {
+            if widgets::menu_item(app, ui, "pattern.picker", &widgets::menu_id(label), label, true) {
+                find = Some(command);
+                ui.close();
+            }
         }
         // A dragged line lands in the place of the one it is let go over: a bar shows where.
         let Some((from, at)) = dragged.zip(ui.input(|i| i.pointer.interact_pos())) else { return };
@@ -94,5 +105,9 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
     }
     if let Some((command, params)) = act {
         app.exec(command, params);
+    }
+    // As by their keys: Find next empty asks for the name.
+    if let Some(command) = find {
+        app.invoke(command);
     }
 }
