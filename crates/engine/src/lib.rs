@@ -328,8 +328,8 @@ pub struct Session {
     /// How many times commands have put playlist tracks elsewhere (insert, delete, move), so a
     /// script can tell whether it did.
     pub(crate) track_edits: u64,
-    /// The states, in the history, of the script steps that put tracks elsewhere: their undo or
-    /// redo disarms, as their label does not say so. The ones that left the history are dead.
+    /// For each script step that put tracks elsewhere, the state its history entry holds: its
+    /// undo or redo disarms, as its label does not say so. The ones that left the history are dead.
     pub(crate) retracked: Vec<std::sync::Weak<Project>>,
     /// Shared with the audio callback.
     pub renderer: Arc<Mutex<Renderer>>,
@@ -646,10 +646,11 @@ impl Session {
         if arrange::renumbers_tracks(label) || retracked {
             self.view.arrange.armed = None;
         }
-        // The state the step leaves goes to the other side of the history: stepped over again,
-        // it disarms too.
+        // The mark goes with the step to the other side of the history, on the state its entry
+        // holds there: stepped over again, it disarms too. (A state is marked as the entry of one
+        // step, not as the end of every step that starts or ends at it.)
         if retracked {
-            self.retracked.retain(|state| state.strong_count() > 0);
+            self.retracked.retain(|state| state.upgrade().is_some_and(|state| !Arc::ptr_eq(&state, &p)));
             self.retracked.push(Arc::downgrade(&self.project));
         }
         to.push((std::mem::replace(&mut self.project, p), label));
