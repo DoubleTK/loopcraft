@@ -705,7 +705,7 @@ fn journey_5_recording_from_the_typing_keyboard() {
     // Free playing with Record off is remembered: Tools > Dump score log writes it into a new pattern.
     rig.click("transport.record");
     assert!(!rig.app().recording);
-    rig.key("F4");
+    chord(&mut rig, "ctrl", "F4");
     assert!(rig.app().session.pattern == 1 && taken(&rig).is_empty());
     for key in ["Z", "C", "B"] {
         hold(&mut rig, key, 0.5);
@@ -837,7 +837,7 @@ fn journey_6_the_keyboard_alone() {
     assert!(!rig.has("menu.view.mixer"));
 
     // Transport by keys: Space plays and stops (once Escape has taken the keys back from the
-    // step that had them), L is pattern/song, F4 a new pattern, Ctrl+Z undoes it.
+    // step that had them), L is pattern/song, Ctrl+F4 a new pattern, Ctrl+Z undoes it.
     rig.key("Escape");
     rig.key("Space");
     assert!(rig.app().transport.playing);
@@ -846,7 +846,7 @@ fn journey_6_the_keyboard_alone() {
     rig.key("L");
     assert!(rig.app().session.song_mode);
     rig.key("L");
-    rig.key("F4");
+    chord(&mut rig, "ctrl", "F4");
     assert_eq!(rig.app().session.project.patterns.len(), 2);
     chord(&mut rig, "ctrl", "Z");
     assert_eq!(rig.app().session.project.patterns.len(), 1);
@@ -929,16 +929,28 @@ fn journey_6_the_keyboard_alone() {
     rig.text("Other");
     rig.key("Escape");
     assert_eq!((name(&rig).as_str(), rig.has("prompt.text")), ("Verse", false));
+    // F4 finds the next empty pattern (past the last one: a new one) and asks its name; Ctrl+F4
+    // only finds it.
+    let count = rig.app().session.project.patterns.len();
+    rig.run("pattern.select", json!({"pattern": count - 1}));
+    rig.key("F4");
+    assert!(rig.has("prompt.text"));
+    rig.text("Chorus");
+    rig.key("Enter");
+    assert_eq!((name(&rig).as_str(), rig.has("prompt.text"), rig.app().session.pattern), ("Chorus", false, count));
+    chord(&mut rig, "ctrl", "F4");
+    assert_eq!((rig.has("prompt.text"), rig.app().session.pattern, rig.app().session.project.patterns.len()), (false, count + 1, count + 2));
 
     // Save by Ctrl+S (the host's dialog names the file), New by Ctrl+N; the question about
     // unsaved work is answered by Escape (cancel).
     chord(&mut rig, "ctrl", "S");
     assert!(dir.join("picked 1.loopproj").is_file() && !rig.app().session.dirty, "{}", rig.app().status);
-    rig.key("F4");
+    let count = rig.app().session.project.patterns.len();
+    chord(&mut rig, "ctrl", "F4");
     chord(&mut rig, "ctrl", "N");
     assert!(rig.has("confirm.dontsave"));
     rig.key("Escape");
-    assert!(!rig.has("confirm.dontsave") && rig.app().session.project.patterns.len() == 3);
+    assert!(!rig.has("confirm.dontsave") && rig.app().session.project.patterns.len() == count + 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 

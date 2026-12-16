@@ -155,8 +155,11 @@ pub const CORE: &[Command] = &[
         s.with_renderer(|r| r.press(ch, key, amount));
         Ok(Value::Null)
     }),
-    cmd("pattern.add", "New pattern", "Patterns/New pattern", "F4", "name?", pattern_add),
-    cmd("pattern.firstEmpty", "Find first empty", "Patterns/Find first empty", "Shift+F4", "", pattern_first_empty),
+    cmd("pattern.add", "New pattern", "Patterns/New pattern", "", "name?", pattern_add),
+    cmd("pattern.firstEmpty", "Find first empty", "Patterns/Find first empty", "Shift+F4", "", |s, p| pattern_empty(s, p, false)),
+    // The app asks for a name after this one; the no-naming variant only selects.
+    cmd("pattern.nextEmpty", "Find next empty", "Patterns/Find next empty", "F4", "", |s, p| pattern_empty(s, p, true)),
+    cmd("pattern.nextEmptyNoName", "Find next empty (no naming)", "Patterns/Find next empty (no naming)", "Ctrl+F4", "", |s, p| pattern_empty(s, p, true)),
     cmd("pattern.insert", "Insert one", "Patterns/Insert one", "", "pattern?", pattern_insert),
     cmd("pattern.moveUp", "Move up", "Patterns/Move up", "", "pattern?", |s, p| pattern_move(s, p, true)),
     cmd("pattern.moveDown", "Move down", "Patterns/Move down", "", "pattern?", |s, p| pattern_move(s, p, false)),
@@ -1125,9 +1128,12 @@ fn remap_clips(project: &mut Project, map: impl Fn(usize) -> usize) {
     }
 }
 
-fn pattern_first_empty(s: &mut Session, p: &Value) -> Result<Value> {
-    match s.project.patterns.iter().position(|pat| pat.notes.values().all(Vec::is_empty)) {
-        Some(i) => {
+/// Selects the first pattern without notes (`next`: after the selected one), or makes a new one when there is none.
+fn pattern_empty(s: &mut Session, p: &Value, next: bool) -> Result<Value> {
+    let from = if next { s.pattern + 1 } else { 0 };
+    match s.project.patterns.iter().skip(from).position(|pat| pat.notes.values().all(Vec::is_empty)) {
+        Some(found) => {
+            let i = from + found;
             s.pattern = i;
             Ok(json!({"pattern": i}))
         }

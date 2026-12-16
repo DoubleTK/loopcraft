@@ -100,8 +100,8 @@ between taps. Taps more than two seconds apart start again.
 
 ## Patterns menu
 
-**New pattern** (<kbd>F4</kbd>), **Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>), **Insert
-one**, **Move up**, **Move down**, **Random color**, **Split by channel** (one new pattern per
+**New pattern**, **Find next empty** (<kbd>F4</kbd>; <kbd>Ctrl</kbd>+<kbd>F4</kbd> without naming),
+**Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>), **Insert one**, **Move up**, **Move down**, **Random color**, **Split by channel** (one new pattern per
 channel that plays in it), **Clone** (<kbd>Ctrl</kbd>+<kbd>B</kbd>), **Delete**, **Clear**, the
 [render commands](files.md#export), **Set time signature** (typed as "3/4"), **Select in playlist**
 and **Open in project browser**.
