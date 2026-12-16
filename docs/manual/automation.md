@@ -58,8 +58,9 @@ first clip's parameter. Where two clips meet at the same level the new curve has
 The curves of the clips you merged stay as they were, so their other placements in the playlist play
 on unchanged. Undo brings the clips back. Clips with a gap between them, overlapping clips, clips of
 different parameters, a muted clip next to one that is not, and a clip with its LFO on are not merged.
-Where a clip starts or ends inside a curved or stepped stretch, the merged curve continues that
-stretch from the clip's edge, so its shape there can differ slightly.
+Neither is a clip that starts or ends inside a curved or stepped stretch of its curve (move that edge
+onto a point first), nor clips that another clip of the same parameter on another track plays over
+in one place and under in another, which one clip cannot reproduce.
 
 ## The automation editor
 
