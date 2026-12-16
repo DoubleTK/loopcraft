@@ -69,6 +69,10 @@ song boundary. Stop finishes held and sustained notes. If the song loops back be
 clip, notes played there go in a clip covering that earlier part of the loop. One undo restores
 the notes and clips to their state before the take.
 
+The take stays in the pattern selected when recording began. A note that snaps to the end of a
+loop lands at the start of the next lap if recording continues there. At an End marker, or if you
+stop before the loop repeats, it lands on the last playable grid position.
+
 Options that change how a take is made, all in the Options menu:
 
 | Option | What it does |

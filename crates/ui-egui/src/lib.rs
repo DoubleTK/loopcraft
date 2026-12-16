@@ -667,6 +667,8 @@ pub struct LoopcraftApp {
     /// The note-recording pass as the last frame saw it: whether one ran (over the song or the
     /// pattern), and where the playhead was.
     pass: (Option<bool>, f64),
+    /// Notes rounded to the next lap. Their last playable grid position is used if the take stops first.
+    next_lap: Vec<Value>,
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
     /// went down and how hard (see [`LoopcraftApp::play`]).
     held: Vec<(u8, usize, Option<f64>, Option<f32>)>,
@@ -772,6 +774,7 @@ impl LoopcraftApp {
             recording: false,
             lead: LeadIn::None,
             pass: (None, 0.0),
+            next_lap: Vec::new(),
             held: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
@@ -1568,6 +1571,7 @@ impl LoopcraftApp {
                 last
             };
             self.finish_held(end);
+            self.write_next_lap(None);
             self.record(json!({"to": end}));
         }
         match on {
@@ -1578,12 +1582,16 @@ impl LoopcraftApp {
             // A song wraps where its loop took it, a pattern at its start.
             Some(song) if tick < last => {
                 let (from, to) = if song {
-                    self.session.looped(last).map_or((tick, last), |(a, b)| (f64::from(a), f64::from(b)))
+                    self.session.with_renderer(|r| r.song_recording_boundary()).map_or((tick, last), |(a, b)| (f64::from(a.unwrap_or(0)), f64::from(b)))
                 } else {
                     (0.0, f64::from(self.session.project.pattern_len(self.session.pattern)))
                 };
                 self.finish_held(to);
+                if !self.session.record.loop_record {
+                    self.write_next_lap(None);
+                }
                 self.record(json!({"to": to, "from": from}));
+                self.write_next_lap(Some(from));
             }
             _ => {}
         }
@@ -1602,11 +1610,37 @@ impl LoopcraftApp {
         }
     }
 
+    fn write_next_lap(&mut self, from: Option<f64>) {
+        if !self.session.live.recording_pass() {
+            self.next_lap.clear();
+            return;
+        }
+        for mut note in std::mem::take(&mut self.next_lap) {
+            if let Some(from) = from {
+                note["start"] = json!(from);
+            }
+            self.record(note);
+        }
+    }
+
     fn record_note(&mut self, key: u8, channel: usize, start: f64, end: f64, vel: Option<f32>) {
         let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
         let begin = snap(start as f32 + grid as f32 / 2.0, grid);
         let len = snap((end - start) as f32 + grid as f32 / 2.0, grid).max(grid);
-        self.record(json!({"channel": channel, "start": begin, "key": key, "len": len, "vel": vel}));
+        let mut note = json!({"channel": channel, "start": begin, "key": key, "len": len, "vel": vel});
+        if self.session.song_mode
+            && let Some((next, boundary)) = self.session.with_renderer(|r| r.song_recording_boundary())
+            && start < f64::from(boundary)
+            && begin >= boundary
+        {
+            let last = (boundary - 1) / grid * grid;
+            note["start"] = json!(last.max(next.unwrap_or(0)));
+            if next.is_some() && self.session.record.loop_record {
+                self.next_lap.push(note);
+                return;
+            }
+        }
+        self.record(note);
     }
 
     /// A key of the typing keyboard or of a MIDI keyboard going down (`on`) or coming up, on the
@@ -3471,6 +3505,46 @@ mod tests {
         let mut out = vec![0.0; 12000];
         app.session.with_renderer(|r| r.render(&mut out));
         assert!(out.iter().any(|s| s.abs() > 0.01));
+    }
+
+    #[test]
+    fn notes_snapped_to_a_song_boundary_sound_on_replay() {
+        for (looping, cross_boundary) in [(true, true), (false, true), (true, false)] {
+            let (mut app, _) = app("boundary-note");
+            app.exec("transport.mode", json!({"mode": "song"}));
+            if looping {
+                app.exec("transport.loop", json!({"start": 96, "end": 1536}));
+            } else {
+                app.exec("marker.add", json!({"tick": 1536, "kind": "end"}));
+                app.session.with_renderer(|r| r.looping = false);
+            }
+            app.exec("options.blendNotes", json!({"on": false}));
+            app.exec("transport.record", json!({}));
+            app.exec("transport.seek", json!({"tick": 768}));
+            app.exec("transport.play", json!({}));
+            advance(&mut app, (1532 - 768) * 250);
+            // One key released before the boundary, the other still held when it is crossed.
+            app.play(60, true, None);
+            app.play(60, false, None);
+            app.play(64, true, None);
+            if cross_boundary {
+                advance(&mut app, 32 * 250);
+            }
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            app.play(64, false, None);
+            app.exec("transport.record", json!({"on": false}));
+            app.exec("transport.clearLoop", json!({}));
+            let at = if looping && cross_boundary { 96 } else { 1536 - STEP };
+            let clip = app.session.project.clips.iter().find(|c| (c.start..c.end()).contains(&at)).unwrap();
+            let start = at - clip.start + clip.offset;
+            assert_eq!(notes(&app), [(start, 60, STEP), (start, 64, STEP)]);
+            app.exec("transport.seek", json!({"tick": at}));
+            app.exec("transport.play", json!({}));
+            let mut out = vec![0.0; 2 * 250 * STEP as usize];
+            app.session.with_renderer(|r| r.render(&mut out));
+            assert!(out.iter().any(|s| s.abs() > 0.01));
+        }
     }
 
     #[test]

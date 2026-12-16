@@ -1133,9 +1133,7 @@ impl Renderer {
     fn end_tick(&self) -> Option<f64> {
         match self.mode {
             PlayMode::Pattern(i) => Some(f64::from(self.project.pattern_len(i))),
-            PlayMode::Song if self.recording => {
-                self.project.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min().map(f64::from)
-            }
+            PlayMode::Song if self.recording => self.song_end_marker().map(f64::from),
             PlayMode::Song => Some(f64::from(self.project.song_len())).filter(|&l| l > 0.0),
         }
     }
@@ -1151,6 +1149,22 @@ impl Renderer {
             Some((start, end)) => (start, Some(end)),
             None => (0.0, self.end_tick()),
         }
+    }
+
+    /// Exclusive song recording boundary, with a destination for notes snapped into the next loop lap.
+    pub fn song_recording_boundary(&self) -> Option<(Option<Tick>, Tick)> {
+        if self.mode != PlayMode::Song || self.performing() {
+            return None;
+        }
+        if let Some((from, to)) = self.loop_range.filter(|_| self.looping) {
+            Some((Some(from as Tick), to as Tick))
+        } else {
+            self.song_end_marker().map(|end| (None, end))
+        }
+    }
+
+    fn song_end_marker(&self) -> Option<Tick> {
+        self.project.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min()
     }
 
     /// What cuts song playback short next: a jump waiting for its line, or the first marker after
