@@ -237,7 +237,7 @@ struct Later {
     clip: Option<(usize, f64)>,
 }
 
-/// A written note scheduled on an instrument through the end of an arrangement clip.
+/// A written note scheduled on an instrument from one placement of a pattern.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Carried {
     pattern: u32,
@@ -246,7 +246,31 @@ struct Carried {
     start: Tick,
     key: Option<u8>,
     origin: i64,
-    boundary: Tick,
+}
+
+/// The placement as it was when the note was scheduled.
+struct Placement {
+    index: usize,
+    track: usize,
+    start: Tick,
+    end: Tick,
+}
+
+impl Placement {
+    fn meets(&self, clip: &Clip, clips: &[Clip]) -> bool {
+        if self.end == clip.start {
+            return true;
+        }
+        if self.start >= clip.start || self.end <= clip.start {
+            return false;
+        }
+        // A live slice shortens the original placement in place. If the clips were
+        // reordered as well, find the original by its track, start and pattern offset.
+        let same = |c: &&Clip| {
+            c.track == self.track && c.start == self.start && c.source == clip.source && c.offset.checked_add(clip.start - self.start) == Some(clip.offset)
+        };
+        clips.get(self.index).filter(same).or_else(|| clips.iter().find(same)).is_some_and(|c| c.end() == clip.start)
+    }
 }
 
 impl Later {
@@ -482,8 +506,9 @@ pub struct Renderer {
     tps: f64,
     /// The playhead jumped: audio clips under it must start mid-way.
     seeked: bool,
-    /// Notes crossing a clip boundary, with their original local note-off ticks.
-    carried: Vec<(Carried, f64)>,
+    /// Scheduled notes with their placement's song range and original local note-off.
+    /// Bounded like the notes waiting to play, so even dense layers never grow it in the callback.
+    carried: Vec<(Carried, Placement, f64)>,
     /// The song-mode loop region (start, end) in ticks.
     loop_range: Option<(f64, f64)>,
     /// Whether song playback does what its markers say (a render of a stretch of the song does
@@ -722,7 +747,7 @@ impl Renderer {
             pos: 0.0,
             tps: 0.0,
             seeked: true,
-            carried: Vec::with_capacity(2 * MAX_VOICES),
+            carried: Vec::with_capacity(MAX_LATER),
             loop_range: None,
             markers: true,
             jumped: 0,
@@ -1366,7 +1391,7 @@ impl Renderer {
             seed: n.start.wrapping_mul(131).wrapping_add(written.id),
             porta: n.porta,
         };
-        let clip = written.clip.and_then(|(i, onset)| Some((self.project.clips.get(i)?, onset)));
+        let clip = written.clip.and_then(|(i, onset)| Some((i, self.project.clips.get(i)?, onset)));
         self.events.clear();
         channel::layers(channels, channel, |index, instrument| {
             let gate = f64::from(instrument.settings.gate());
@@ -1395,7 +1420,7 @@ impl Renderer {
                 channel::own(instrument, index, &note, &self.chord, remaining, &mut self.events);
                 self.events.len() > before
             };
-            let Some((clip, onset)) = clip else {
+            let Some((index, clip, onset)) = clip else {
                 emit();
                 return;
             };
@@ -1406,21 +1431,21 @@ impl Renderer {
                 start: n.start,
                 key: (!grouped).then_some(n.key),
                 origin: i64::from(clip.start) - i64::from(clip.offset),
-                boundary: clip.start,
             };
             // Each scheduled note can continue into one matching piece. Keep its note-off
             // through further cuts, including several boundaries in the same block.
             let off = if written.into > 0.0
-                && let Some(i) = self.carried.iter().position(|(old, _)| *old == key)
+                && let Some(i) =
+                    self.carried.iter().position(|(old, span, off)| *old == key && *off > f64::from(clip.offset) && span.meets(clip, &self.project.clips))
             {
-                self.carried.swap_remove(i).1
+                self.carried.swap_remove(i).2
             } else if emit() {
                 onset + duration
             } else {
                 return;
             };
-            if off > f64::from(clip.offset) + f64::from(clip.len) {
-                self.carried.push((Carried { boundary: clip.end(), ..key }, off));
+            if self.carried.len() < MAX_LATER {
+                self.carried.push((key, Placement { index, track: clip.track, start: clip.start, end: clip.end() }, off));
             }
         });
         self.play_events(channels, note.seed, written.at, tps, None);
@@ -1735,7 +1760,7 @@ impl Renderer {
         if self.seeked {
             self.carried.clear();
         }
-        self.carried.retain(|(note, _)| f64::from(note.boundary) >= t0);
+        self.carried.retain(|(note, span, off)| f64::from(span.end) >= t0 && note.origin as f64 + off > t0);
         match self.mode {
             PlayMode::Pattern(i) => spans.push((i, t0, t1, 0.0, 0, false, None)),
             PlayMode::Song if self.performing() => self.launched(&project, channels, (t0, t1), delay, tps, &mut spans),

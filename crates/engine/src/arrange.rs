@@ -1069,6 +1069,64 @@ mod tests {
     }
 
     #[test]
+    fn slicing_a_playing_clip_keeps_the_original_voice() {
+        use loopcraft_audio::{PlayMode, Renderer, ticks_to_secs};
+        use loopcraft_project::PPQ;
+        let mut s = Session::default();
+        let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+        run(&mut s, "note.add", json!({"channel": ch, "key": 60, "start": 0, "len": 2 * PPQ}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        let beat = (ticks_to_secs(&s.project, PPQ) * 8000.0) as usize;
+        let start = || {
+            let mut r = Renderer::new(s.project.clone(), s.bank(), 8000.0);
+            r.mode = PlayMode::Song;
+            r.play();
+            r.render(&mut vec![0.0; 2 * (beat / 2)]);
+            r
+        };
+        let (mut whole, mut sliced, mut reordered) = (start(), start(), start());
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+        sliced.set_project(s.project.clone());
+        s.edit().clips.reverse();
+        reordered.set_project(s.project.clone());
+        let (mut expected, mut actual) = (vec![0.0; 3 * beat], vec![0.0; 3 * beat]);
+        whole.render(&mut expected);
+        sliced.render(&mut actual);
+        assert!(expected[2 * beat..].iter().any(|v| v.abs() > 0.01));
+        assert!(actual == expected, "inserting the cut after the onset preserves every sample");
+        reordered.render(&mut actual);
+        assert!(actual == expected, "the slice follows the placement when its index changes");
+    }
+
+    #[test]
+    fn dense_layered_clip_notes_use_preallocated_continuations() {
+        use loopcraft_audio::{PlayMode, Renderer};
+        use loopcraft_project::{Note, PPQ};
+        let mut s = Session::default();
+        let mut synth = || run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+        let (parent, child) = (synth(), synth());
+        run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        let id = s.project.channels[parent].id;
+        // Three hundred notes on two instruments all extend past the clip's end.
+        s.edit().patterns[0].notes.insert(id, vec![Note { start: PPQ, len: 2 * PPQ, key: 60, ..Note::default() }; 300]);
+        for on in [false, true] {
+            run(&mut s, "options.playCutNotes", json!({"on": on}));
+            let mut r = Renderer::new(s.project.clone(), s.bank(), 8000.0);
+            r.mode = PlayMode::Song;
+            r.play();
+            let mut block = [0.0; 256];
+            r.render(&mut block);
+            let warm = r.load.allocations;
+            r.seek(f64::from(PPQ));
+            r.render(&mut block);
+            assert!(block.iter().any(|v| v.abs() > 0.01));
+            assert_eq!(r.load.allocations, warm, "cut notes enabled = {on}");
+        }
+    }
+
+    #[test]
     fn adjacent_slices_in_one_block_carry_the_scheduled_note_in_time_order() {
         use loopcraft_audio::{PlayMode, render_span};
         use loopcraft_project::PPQ;
