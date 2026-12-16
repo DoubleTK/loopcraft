@@ -1,7 +1,7 @@
 //! The channel functions every instrument shares ([`loopcraft_project::ChannelSettings`]): one
-//! note a channel is given becomes the notes its instrument plays. [`expand`] is the one place
-//! that happens, for the song, for offline renders and for notes played live, so they all sound
-//! alike. Which sounding notes a new one ends (mono, cut groups, the polyphony limit) is decided
+//! note a channel is given becomes the notes its instrument plays. Written and live notes use
+//! the same layer traversal and instrument expansion. Which sounding notes a new one ends
+//! (mono, cut groups, the polyphony limit) is decided
 //! as its voice starts ([`cuts`]).
 
 use loopcraft_project::{Channel, STEP, Tick, division};
@@ -114,10 +114,15 @@ pub fn cuts(channels: &[Channel], by: usize, of: usize) -> bool {
 /// shifts of the note written on it; empty for the note alone) and echoed as the channel's settings say, and the same again on every channel layered
 /// under it. Nothing is allocated while `out` has room for [`MAX_EVENTS`].
 pub fn expand(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>) {
-    walk(channels, channel, note, chord, out, &mut [usize::MAX; MAX_DEPTH], 0);
+    layers(channels, channel, |index, ch| own(ch, index, note, chord, note.len * f64::from(ch.settings.gate()), out));
 }
 
-fn walk(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>, path: &mut [usize; MAX_DEPTH], depth: usize) {
+/// Visits the channel itself, then the instruments layered under it in playback order.
+pub(super) fn layers(channels: &[Channel], channel: usize, mut visit: impl FnMut(usize, &Channel)) {
+    walk(channels, channel, &mut visit, &mut [usize::MAX; MAX_DEPTH], 0);
+}
+
+fn walk(channels: &[Channel], channel: usize, visit: &mut impl FnMut(usize, &Channel), path: &mut [usize; MAX_DEPTH], depth: usize) {
     let Some(ch) = channels.get(channel) else { return };
     // A channel layered under itself (only a hand-edited file has one) plays once.
     if path.iter().take(depth).any(|c| *c == channel) {
@@ -125,11 +130,11 @@ fn walk(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], out
     }
     let Some(slot) = path.get_mut(depth) else { return };
     *slot = channel;
-    own(ch, channel, note, chord, out);
+    visit(channel, ch);
     for id in &ch.settings.layer {
         // A muted child stays silent; solo is the parent's business.
         if let Some(child) = channels.iter().position(|c| c.id == *id && !c.muted) {
-            walk(channels, child, note, chord, out, path, depth + 1);
+            walk(channels, child, visit, path, depth + 1);
         }
     }
 }
@@ -143,8 +148,8 @@ fn hash(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
-/// What the channel's own instrument plays of `note`.
-fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>) {
+/// What the channel's own instrument plays of `note` for the given effective length in ticks.
+pub(super) fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], len: f64, out: &mut Vec<Event>) {
     let s = &ch.settings;
     if note.key < s.key_low() || note.key > s.key_high() {
         return;
@@ -152,7 +157,6 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], out: &mut Ve
     let vel = if s.fixed_vel() > 0.0 { s.fixed_vel() } else { note.vel };
     let vel = 1.0 - s.vel_amount() + s.vel_amount() * vel;
     let fine = note.fine + s.fine() / 100.0;
-    let len = note.len * f64::from(s.gate());
     let (echoes, echo_time) = (i32::from(s.echoes()), f64::from(division(s.echo_time())));
     // The note at `at` and its echoes, each softer, further up or down and on the other side.
     let mut emit = |at: f64, key: i32, len: f64, (cutoff, resonance, release): (f32, f32, f32), porta: bool| {

@@ -1029,6 +1029,20 @@ mod tests {
         let midway = render(&s, PPQ / 2, 2 * PPQ);
         assert!(sum(&midway.channels[0][..beat / 2]) < 1e-6 && sum(&midway.channels[0][beat..]) > 1.0, "the first piece missed the onset");
 
+        // The clip is audible at the boundary, but was muted when its note was due.
+        run(&mut s, "playlist.muteClips", json!({"clips": [0], "muted": true}));
+        let mut live = loopcraft_audio::Renderer::new(s.project.clone(), s.bank(), 8000.0);
+        live.mode = PlayMode::Song;
+        live.play();
+        let mut before = vec![0.0; 2 * (beat / 2)];
+        live.render(&mut before);
+        assert!(sum(&before) < 1e-6);
+        run(&mut s, "playlist.muteClips", json!({"clips": [0], "muted": false}));
+        live.set_project(s.project.clone());
+        let mut after = vec![0.0; 3 * beat];
+        live.render(&mut after);
+        assert!(sum(&after[..beat - 2]) < 1e-6 && sum(&after[11 * beat / 4..]) > 1.0, "unmuting after the onset lets the next slice resume it");
+
         // The second piece alone sounds its beat with the option on, from where it starts.
         run(&mut s, "playlist.removeClip", json!({"clip": 0}));
         let rest = energy(&s);
@@ -1052,6 +1066,58 @@ mod tests {
         let extended = render(&s, PPQ, 4 * PPQ);
         let x = &extended.channels[0];
         assert!(sum(&x[15 * beat / 8..2 * beat]) > 1.0 && sum(&x[11 * beat / 4..]) < 1e-6, "the scaled note has two beats left");
+    }
+
+    #[test]
+    fn adjacent_slices_in_one_block_carry_the_scheduled_note_in_time_order() {
+        use loopcraft_audio::{PlayMode, render_span};
+        use loopcraft_project::PPQ;
+        let mut s = Session::default();
+        let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+        run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": PPQ}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": PPQ}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 4}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 2}));
+        s.edit().clips.reverse();
+        let render = |s: &Session| render_span(s.project.clone(), s.bank(), 8000, PlayMode::Song, Some((0, PPQ)), 0.0).0;
+        for mono in [false, true] {
+            run(&mut s, "channel.settings", json!({"channel": ch, "mono": mono, "porta": 40}));
+            run(&mut s, "options.playCutNotes", json!({"on": false}));
+            let once = render(&s);
+            assert!(once.peak() > 0.01);
+            run(&mut s, "options.playCutNotes", json!({"on": true}));
+            assert!(render(&s).channels == once.channels, "only one onset through both cuts");
+        }
+    }
+
+    #[test]
+    fn sliced_layers_end_at_each_instruments_note_off() {
+        use loopcraft_audio::{PlayMode, render_span, ticks_to_secs};
+        use loopcraft_project::PPQ;
+        let mut s = Session::default();
+        let mut synth = || run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+        let (parent, child) = (synth(), synth());
+        s.edit().channels[parent].pan = -1.0;
+        s.edit().channels[child].pan = 1.0;
+        run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+        run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 2 * PPQ}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+        run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        let beat = (ticks_to_secs(&s.project, PPQ) * 8000.0) as usize;
+        let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        for scale in [0.25, 1.5] {
+            run(&mut s, "channel.settings", json!({"channel": parent, "gate": scale}));
+            let out = render_span(s.project.clone(), s.bank(), 8000, PlayMode::Song, Some((PPQ, 4 * PPQ)), 0.0).0;
+            let (left, right) = (&out.channels[0], &out.channels[1]);
+            assert!(energy(&right[7 * beat / 8..beat]) > 1.0 && energy(&right[7 * beat / 4..]) < 1e-6, "the child has one beat left");
+            if scale == 0.25 {
+                assert!(energy(left) < 1e-6, "the parent ended before the cut");
+            } else {
+                assert!(energy(&left[15 * beat / 8..2 * beat]) > 1.0 && energy(&left[11 * beat / 4..]) < 1e-6, "the parent has two beats left");
+            }
+        }
     }
 
     #[test]

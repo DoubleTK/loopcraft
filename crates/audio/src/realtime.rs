@@ -42,9 +42,9 @@ const FADE: usize = 64;
 const SPINS: usize = 2000;
 
 /// (pattern, local range start and end, local→song shift, performance lane from 1, or 0 for the
-/// song's, exclusive local onset limit for resuming cut notes): a stretch of a pattern a
+/// song's, whether to resume cut notes, arrangement clip index): a stretch of a pattern a
 /// block plays.
-pub(crate) type Span = (usize, f64, f64, f64, usize, Option<f64>);
+pub(crate) type Span = (usize, f64, f64, f64, usize, bool, Option<usize>);
 /// (channel, block frame, key to reach, frames it takes): a slide note a block starts.
 pub(crate) type Slide = (usize, usize, f32, f64);
 
@@ -491,6 +491,7 @@ impl Renderer {
             self.sample_rate = *rate;
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
+            self.carried.clear();
             // What waited to start was timed at the old rate: it goes with them.
             self.waiting.clear();
             self.handoffs.clear();
@@ -596,6 +597,7 @@ impl Renderer {
             + mix.slides.capacity()
             + mix.defers.capacity();
         let notes = self.voices.capacity()
+            + self.carried.capacity()
             + self.events.capacity()
             + self.chord.capacity()
             + self.clicks.capacity()
