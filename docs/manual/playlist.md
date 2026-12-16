@@ -61,9 +61,9 @@ With any tool:
 
 A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
 that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
-left of a note it starts inside, from the clip's start. A sliced clip whose first piece is still
-right before it does not start the note again: it rings on from that piece. The choice is kept
-with the project.
+left of a note it starts inside, from the clip's start. When playback runs through both pieces
+of a slice, the note rings across the cut. Starting playback or a range export at the cut plays
+the remaining part of the note. The choice is kept with the project.
 
 ## The clip menu
 

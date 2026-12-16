@@ -468,6 +468,8 @@ pub struct Renderer {
     tps: f64,
     /// The playhead jumped: audio clips under it must start mid-way.
     seeked: bool,
+    /// First tick played continuously since the last seek, jump or wrap.
+    played_from: f64,
     /// The song-mode loop region (start, end) in ticks.
     loop_range: Option<(f64, f64)>,
     /// Whether song playback does what its markers say (a render of a stretch of the song does
@@ -706,6 +708,7 @@ impl Renderer {
             pos: 0.0,
             tps: 0.0,
             seeked: true,
+            played_from: 0.0,
             loop_range: None,
             markers: true,
             jumped: 0,
@@ -1344,11 +1347,13 @@ impl Renderer {
         at: usize,
         tps: f64,
     ) {
-        let Some(n) = notes.get(index) else { return };
+        let (Some(n), Some(ch)) = (notes.get(index), channels.get(channel)) else { return };
+        // Expansion applies the channel's length scale to the written ticks it receives.
+        let elapsed = into / f64::from(ch.settings.gate());
         self.chord.clear();
-        if channels.get(channel).is_some_and(|ch| ch.settings.arp() != 0) {
+        if ch.settings.arp() != 0 {
             // A chord is one arpeggio: its first note plays it, over the keys that start with it.
-            let mut chord = notes.iter().filter(|m| !m.muted && !m.slide && m.start == n.start);
+            let mut chord = notes.iter().filter(|m| !m.muted && !m.slide && m.start == n.start && f64::from(m.len.max(1)) > elapsed);
             if chord.next().is_some_and(|first| !std::ptr::eq(first, n)) {
                 return;
             }
@@ -1370,7 +1375,7 @@ impl Renderer {
             cutoff: n.cutoff,
             resonance: n.resonance,
             release: n.release,
-            len: (f64::from(n.len.max(1)) - into).max(1.0),
+            len: f64::from(n.len.max(1)) - elapsed,
             seed: n.start.wrapping_mul(131).wrapping_add(id),
             porta: n.porta,
         };
@@ -1604,8 +1609,17 @@ impl Renderer {
                             && c.end() == clip.start
                             && c.offset.saturating_add(c.len) == clip.offset
                     };
-                    let head = start >= t0 && project.play_cut_notes && !project.clips.iter().any(continued);
-                    spans.push((index, a - start + offset, b - start + offset, start - offset, self.lane, head));
+                    let resume_before = if start < t0 || !project.play_cut_notes || offset == 0.0 {
+                        None
+                    } else if self.played_from < start
+                        && let Some(previous) = project.clips.iter().filter(|c| continued(c)).max_by_key(|c| c.start)
+                    {
+                        // Starting midway through the previous clip missed its earlier onsets.
+                        (self.played_from > f64::from(previous.start)).then_some(offset - (start - self.played_from))
+                    } else {
+                        Some(offset)
+                    };
+                    spans.push((index, a - start + offset, b - start + offset, start - offset, self.lane, resume_before));
                 }
             }
             ClipSource::Automation { .. } => {}
@@ -1693,8 +1707,11 @@ impl Renderer {
         let (mut spans, mut slides) = (std::mem::take(&mut self.mix.spans), std::mem::take(&mut self.mix.slides));
         spans.clear();
         slides.clear();
+        if self.seeked {
+            self.played_from = t0;
+        }
         match self.mode {
-            PlayMode::Pattern(i) => spans.push((i, t0, t1, 0.0, 0, false)),
+            PlayMode::Pattern(i) => spans.push((i, t0, t1, 0.0, 0, None)),
             PlayMode::Song if self.performing() => self.launched(&project, channels, (t0, t1), delay, tps, &mut spans),
             PlayMode::Song => {
                 for clip in project.clips.iter().filter(|c| !c.muted && project.track_audible(c.track)) {
@@ -1706,7 +1723,7 @@ impl Renderer {
         let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(loopcraft_project::STEP) / 3.0;
         let ms = tps * f64::from(self.sample_rate) / 1000.0;
         let mut found = 0u32;
-        for &(pattern, a, b, shift, lane, head) in &spans {
+        for &(pattern, a, b, shift, lane, resume_before) in &spans {
             // Its notes ring as long as they are written, as in the arrangement; what an Envelope
             // Controller hears of them ends where their lane is cut.
             self.note_lane = lane;
@@ -1720,7 +1737,10 @@ impl Renderer {
                 let due = |n: &loopcraft_project::Note| near.contains(&n.start) && !n.muted && swung(n) >= a && swung(n) < b;
                 // Where its clip starts inside a note, the note plays the ticks it has left from there.
                 let into = |n: &loopcraft_project::Note| (a - swung(n)).max(0.0);
-                let cut = |n: &loopcraft_project::Note| head && !n.muted && !n.slide && swung(n) < a && swung(n) + f64::from(n.len.max(1)) > a;
+                let gate = f64::from(live.settings.gate());
+                let cut = |n: &loopcraft_project::Note| {
+                    resume_before.is_some_and(|before| swung(n) < before) && !n.muted && !n.slide && f64::from(n.len.max(1)) > into(n) / gate
+                };
                 let plays = |n: &loopcraft_project::Note| due(n) || cut(n);
                 if !notes.iter().any(plays) || !project.channel_audible(ch) {
                     continue;

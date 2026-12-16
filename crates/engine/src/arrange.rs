@@ -1000,7 +1000,7 @@ mod tests {
 
     #[test]
     fn a_clip_sliced_inside_a_note_plays_the_rest_of_it_only_when_asked() {
-        use loopcraft_audio::{PlayMode, render_offline, ticks_to_secs};
+        use loopcraft_audio::{PlayMode, render_span, ticks_to_secs};
         use loopcraft_project::PPQ;
         let dir = std::env::temp_dir().join(format!("loopcraft-cut-notes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1011,23 +1011,28 @@ mod tests {
         run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 2 * PPQ}));
         run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
         run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+        let beat = (ticks_to_secs(&s.project, PPQ) * 8000.0) as usize;
+        let sum = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        let render = |s: &Session, start, end| render_span(s.project.clone(), s.bank(), 8000, PlayMode::Song, Some((start, end)), 0.0).0;
         let energy = |s: &Session| {
-            let out = render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Song, 0.0);
-            let beat = (ticks_to_secs(&s.project, PPQ) * 8000.0) as usize;
-            let sum = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+            let out = render(s, 0, 3 * PPQ);
             let x = &out.channels[0];
-            (sum(&x[..beat.min(x.len())]), sum(&x[beat.min(x.len())..]))
+            (sum(&x[..beat]), sum(&x[beat..2 * beat]), sum(&x[15 * beat / 8..2 * beat]), sum(&x[11 * beat / 4..3 * beat]))
         };
         // Both pieces: the note rings on through the slice, played once either way.
         let whole = energy(&s);
         assert!(whole.0 > 1.0 && whole.1 > 1.0, "{whole:?}");
         assert_eq!(run(&mut s, "options.playCutNotes", json!({}))["on"], true);
         assert_eq!(energy(&s), whole, "a sliced clip does not start its note again");
+        let range = render(&s, PPQ, 2 * PPQ);
+        assert!(sum(&range.channels[0][7 * beat / 8..beat]) > 1.0, "export starting at the slice sustains the note");
+        let midway = render(&s, PPQ / 2, 2 * PPQ);
+        assert!(sum(&midway.channels[0][..beat / 2]) < 1e-6 && sum(&midway.channels[0][beat..]) > 1.0, "the first piece missed the onset");
 
         // The second piece alone sounds its beat with the option on, from where it starts.
         run(&mut s, "playlist.removeClip", json!({"clip": 0}));
         let rest = energy(&s);
-        assert!(rest.0 < 1e-6 && rest.1 > 1.0, "{rest:?}");
+        assert!(rest.0 < 1e-6 && rest.2 > 1.0 && rest.3 < 1e-6, "{rest:?}");
         assert_eq!(run(&mut s, "options.playCutNotes", json!({"on": false}))["on"], false);
         assert!(energy(&s).1 < 1e-6, "off, the piece is silent");
         run(&mut s, "edit.undo", json!({}));
@@ -1040,6 +1045,38 @@ mod tests {
         assert_eq!(opened.checked("options.playCutNotes"), Some(true));
         assert_eq!(energy(&opened), rest);
         std::fs::remove_dir_all(dir).unwrap();
+
+        run(&mut s, "channel.settings", json!({"channel": ch, "gate": 0.25}));
+        assert!(energy(&s).1 < 1e-6, "the shortened note ended before the cut");
+        run(&mut s, "channel.settings", json!({"channel": ch, "gate": 1.5}));
+        let extended = render(&s, PPQ, 4 * PPQ);
+        let x = &extended.channels[0];
+        assert!(sum(&x[15 * beat / 8..2 * beat]) > 1.0 && sum(&x[11 * beat / 4..]) < 1e-6, "the scaled note has two beats left");
+    }
+
+    #[test]
+    fn sliced_arpeggio_uses_only_the_keys_still_held() {
+        use loopcraft_audio::{PlayMode, render_span};
+        use loopcraft_project::PPQ;
+        let render = |keys: &[(u8, u32)]| {
+            let mut s = Session::default();
+            let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+            run(&mut s, "channel.settings", json!({"channel": ch, "arp": "up", "arp_rate": 4}));
+            for &(key, len) in keys {
+                run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": key, "len": len}));
+            }
+            run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+            run(&mut s, "options.playCutNotes", json!({"on": true}));
+            run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+            run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+            render_span(s.project.clone(), s.bank(), 8000, PlayMode::Song, Some((PPQ, 2 * PPQ)), 0.0).0.channels
+        };
+        let held = (64, 2 * PPQ);
+        let expected = render(&[held]);
+        assert!(expected[0].iter().any(|v| v.abs() > 0.01));
+        for chord in [[(60, PPQ), held], [held, (67, PPQ)]] {
+            assert!(render(&chord) == expected, "only the surviving key plays for {chord:?}");
+        }
     }
 
     #[test]
