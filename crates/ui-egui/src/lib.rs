@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use loopcraft_engine::views::{self, Layout, Snap};
-use loopcraft_engine::{COMMANDS, Held, LINKS, Session, Snapshot, prefs, recopts::LeadIn};
+use loopcraft_engine::{
+    COMMANDS, Held, LINKS, Session, Snapshot, prefs,
+    recopts::{HeldChannel, LeadIn},
+};
 use loopcraft_project::{PluginKind, STEP};
 use serde_json::{Value, json};
 
@@ -676,10 +679,10 @@ pub struct LoopcraftApp {
     pass: (Option<bool>, f64),
     recording_move: Option<loopcraft_audio::RecordingMove>,
     /// Notes rounded to the next lap. Their last playable grid position is used if the take stops first.
-    next_lap: Vec<Value>,
+    next_lap: Vec<(HeldChannel, Value)>,
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
     /// went down and how hard (see [`LoopcraftApp::play`]).
-    held: Vec<(u8, usize, Option<f64>, Option<f32>)>,
+    held: Vec<(u8, HeldChannel, Option<f64>, Option<f32>)>,
     /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
     /// sounding.
     pedal: Vec<u8>,
@@ -1684,7 +1687,7 @@ impl LoopcraftApp {
         for i in 0..self.held.len() {
             let (key, channel, start, vel) = &mut self.held[i];
             if let Some(start) = start.take() {
-                let (key, channel, vel) = (*key, *channel, *vel);
+                let (key, channel, vel) = (*key, channel.clone(), *vel);
                 if self.session.live.recording_pass() {
                     self.record_note(key, channel, start, end, vel);
                 }
@@ -1697,19 +1700,26 @@ impl LoopcraftApp {
             self.next_lap.clear();
             return;
         }
-        for mut note in std::mem::take(&mut self.next_lap) {
+        for (channel, mut note) in std::mem::take(&mut self.next_lap) {
             if let Some(from) = from {
                 note["start"] = json!(from);
             }
+            self.record_on_channel(&channel, note);
+        }
+    }
+
+    fn record_on_channel(&mut self, channel: &HeldChannel, mut note: Value) {
+        if let Some(index) = channel.index(&self.session.project) {
+            note["channel"] = json!(index);
             self.record(note);
         }
     }
 
-    fn record_note(&mut self, key: u8, channel: usize, start: f64, end: f64, vel: Option<f32>) {
+    fn record_note(&mut self, key: u8, channel: HeldChannel, start: f64, end: f64, vel: Option<f32>) {
         let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
         let begin = snap(start as f32 + grid as f32 / 2.0, grid);
         let len = snap((end - start) as f32 + grid as f32 / 2.0, grid).max(grid);
-        let mut note = json!({"channel": channel, "start": begin, "key": key, "len": len, "vel": vel});
+        let mut note = json!({"start": begin, "key": key, "len": len, "vel": vel});
         if self.session.song_mode
             && let Some((next, boundary)) = self.session.with_renderer(|r| r.song_recording_boundary())
             && start < f64::from(boundary)
@@ -1718,11 +1728,11 @@ impl LoopcraftApp {
             let last = (boundary - 1) / grid * grid;
             note["start"] = json!(last.max(next.unwrap_or(0)));
             if next.is_some() && self.session.record.loop_record {
-                self.next_lap.push(note);
+                self.next_lap.push((channel, note));
                 return;
             }
         }
-        self.record(note);
+        self.record_on_channel(&channel, note);
     }
 
     /// A key of the typing keyboard or of a MIDI keyboard going down (`on`) or coming up, on the
@@ -1765,13 +1775,19 @@ impl LoopcraftApp {
         match (on, self.held.iter().position(|h| h.0 == note)) {
             (true, None) => {
                 let channel = self.session.channel;
+                let Some(ch) = self.session.project.channels.get(channel) else { return };
+                let held = self.session.live.hold_channel(ch.id);
                 self.exec("record.key", key(channel));
                 let start = (self.recording && (rolling || self.lead == LeadIn::Input)).then_some(tick);
-                self.held.push((note, channel, start, vel));
+                self.held.push((note, held, start, vel));
             }
             (false, Some(at)) => {
                 let (note, channel, start, vel) = self.held.remove(at);
-                self.exec("record.key", key(channel));
+                let Some(index) = channel.index(&self.session.project) else {
+                    self.session.live.release_key();
+                    return;
+                };
+                self.exec("record.key", key(index));
                 if self.recording
                     && rolling
                     && let Some(start) = start
@@ -3634,6 +3650,77 @@ mod tests {
         app.play(64, false, None);
         app.exec("edit.undo", json!({}));
         assert!(notes(&app).is_empty() && app.session.project.clips.is_empty());
+    }
+
+    #[test]
+    fn held_keys_follow_their_channel_through_a_rack_move() {
+        let (mut app, _) = app("held-rack-move");
+        let id = app.session.project.channels[0].id;
+        app.exec("note.add", json!({"channel": 1, "key": 70, "start": 0}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        app.play(64, true, None);
+        app.exec("channel.moveDown", json!({"channel": 0}));
+        advance(&mut app, 6000);
+        app.play(60, false, None);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        app.play(64, false, None);
+        assert_eq!(app.session.project.channels[1].id, id);
+        assert_eq!(app.session.project.patterns[0].notes[&id].iter().map(|n| n.key).collect::<Vec<_>>(), [60, 64]);
+        assert_eq!(notes(&app), [(0, 70, STEP)]);
+    }
+
+    #[test]
+    fn a_removed_held_channel_cannot_record_into_its_replacement() {
+        let (mut app, _) = app("held-channel-removed");
+        let last = app.session.project.channels.len() - 1;
+        app.exec("channel.select", json!({"channel": last}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        app.exec("channel.remove", json!({"channel": last})).unwrap();
+        app.exec("channel.add", json!({})).unwrap();
+        app.exec("note.add", json!({"channel": last, "key": 70, "start": 0})).unwrap();
+        advance(&mut app, 6000);
+        app.play(60, false, None);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        let id = app.session.project.channels[last].id;
+        assert_eq!(app.session.project.patterns[0].notes[&id].iter().map(|n| n.key).collect::<Vec<_>>(), [70]);
+        assert!(app.session.project.clips.is_empty());
+    }
+
+    #[test]
+    fn opening_a_project_discards_the_previous_held_take() {
+        let (mut app, dir) = app("held-project-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("other.loopproj");
+        app.exec("note.add", json!({"key": 70, "start": 0})).unwrap();
+        app.exec("playlist.addClip", json!({"start": 0})).unwrap();
+        app.exec("file.saveAs", json!({"path": path})).unwrap();
+        let clips = app.session.project.clips.clone();
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        advance(&mut app, 6000);
+        app.exec("file.open", json!({"path": path})).unwrap();
+        advance(&mut app, 0);
+        app.play(60, false, None);
+        assert_eq!(notes(&app), [(0, 70, STEP)]);
+        assert_eq!(app.session.project.clips, clips);
+        assert!(!app.session.live.recording_pass() && !app.session.live.armed);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
