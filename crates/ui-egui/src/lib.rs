@@ -1647,7 +1647,7 @@ impl LoopcraftApp {
                 {
                     self.record_landing(m.from, m.to, m.wrapped);
                 }
-                if self.transport.playing { tick } else { self.session.with_renderer(|r| r.stopped_at.unwrap_or(tick)) }
+                self.session.with_renderer(|r| r.recording_end.take().or(r.stopped_at).unwrap_or(tick))
             };
             self.finish_held(end);
             self.write_next_lap(None);
@@ -3653,8 +3653,30 @@ mod tests {
     }
 
     #[test]
+    fn punching_out_past_the_last_clip_finishes_the_note_before_playback_wraps() {
+        let (mut app, _) = app("punch-out-held");
+        let bar = app.session.project.bar_ticks();
+        app.exec("pattern.length", json!({"bars": 1}));
+        app.exec("playlist.addClip", json!({"start": 0, "len": bar}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 2 * 120000]));
+        app.exec("transport.record", json!({"on": false}));
+        advance(&mut app, 1000);
+        assert!(app.transport.playing && app.transport.tick < f64::from(bar));
+        assert_eq!(notes(&app), [(0, 60, bar + BEAT)]);
+        assert_eq!(app.session.project.clips[0].len, bar + BEAT);
+        app.play(60, false, None);
+        assert_eq!(notes(&app).len(), 1);
+    }
+
+    #[test]
     fn held_keys_follow_their_channel_through_a_rack_move() {
         let (mut app, _) = app("held-rack-move");
+        app.exec("channel.add", json!({"kind": "triple-osc", "at": 0})).unwrap();
         let id = app.session.project.channels[0].id;
         app.exec("note.add", json!({"channel": 1, "key": 70, "start": 0}));
         app.exec("options.blendNotes", json!({"on": false}));
@@ -3666,7 +3688,11 @@ mod tests {
         app.play(64, true, None);
         app.exec("channel.moveDown", json!({"channel": 0}));
         advance(&mut app, 6000);
+        assert_eq!(app.session.with_renderer(|r| r.voice_count()), 2);
         app.play(60, false, None);
+        advance(&mut app, 48000);
+        assert!(app.transport.playing);
+        assert_eq!(app.session.with_renderer(|r| r.voice_count()), 1, "only the still-held key sounds before Stop");
         app.exec("transport.stop", json!({}));
         advance(&mut app, 0);
         app.play(64, false, None);

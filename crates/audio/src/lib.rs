@@ -140,7 +140,7 @@ struct Waiting {
     event: Event,
     /// The ticks a frame when it was made, for one that starts with the song stopped.
     tps: f64,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     seed: u32,
     /// The performance lane its note came from ([`Gate::lane`]).
     lane: usize,
@@ -318,7 +318,7 @@ struct Again {
     event: Event,
     channel: u32,
     gate: f64,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     seed: u32,
     cue: u64,
     cut: u64,
@@ -335,7 +335,7 @@ fn cut_taken(handoffs: &mut [Handoff], voice: u64, frame: u64) {
 
 /// Mono legato: held voice `v` plays the note of [`Gate::seq`] `cue` from block frame `at`, held
 /// for `gate` frames, with the step it plays; the note it played ends there.
-fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): (f64, Option<(usize, u8)>, u64)) {
+fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): (f64, Option<(u32, u8)>, u64)) {
     v.legato(at, gate, played);
     hand_gate(gates, v, at, cue);
 }
@@ -542,6 +542,8 @@ pub struct Renderer {
     pub recording: bool,
     /// Position where armed playback began, before the first UI frame or lead-in.
     pub recording_start: Option<f64>,
+    /// Position at punch-out, before unarmed playback can wrap or stop.
+    pub recording_end: Option<f64>,
     /// Last playing position before Stop rewound the transport.
     pub stopped_at: Option<f64>,
     /// First departure and latest landing since the recording frontend read the playhead.
@@ -629,7 +631,7 @@ pub struct Renderer {
 #[derive(Clone, Copy)]
 struct Gate {
     id: u32,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     lane: usize,
     hosted: bool,
     seq: u64,
@@ -660,9 +662,9 @@ const MAX_BUILT_IN_GATES: usize = 2 * MAX_VOICES;
 /// its gate does.
 #[derive(Clone, Copy)]
 struct Pending {
-    channel: usize,
+    channel: u32,
     key: u8,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     lane: usize,
     vel: f32,
     on: f64,
@@ -752,6 +754,7 @@ impl Renderer {
             lead_in: LeadIn::None,
             recording: false,
             recording_start: None,
+            recording_end: None,
             stopped_at: None,
             recording_move: None,
             lead: None,
@@ -891,8 +894,8 @@ impl Renderer {
     /// many ticks as it was, as it does for a tempo change: [`Renderer::advance`].)
     fn rehost(&mut self, old: &Hosts) {
         let (channels, hosts) = (&self.project.channels, &self.hosts);
-        let replaced = |channel: usize| {
-            let uid = channels.get(channel).and_then(|ch| ch.plugin.hosted.as_deref()).map(|h| h.uid);
+        let replaced = |id: u32| {
+            let uid = channels.iter().find(|ch| ch.id == id).and_then(|ch| ch.plugin.hosted.as_deref()).map(|h| h.uid);
             uid.is_some_and(|uid| match (old.get(uid), hosts.get(uid)) {
                 (Some(was), Some(now)) => !Arc::ptr_eq(was, now),
                 (was, now) => was.is_none() && now.is_some(),
@@ -1058,11 +1061,14 @@ impl Renderer {
         let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
         self.chord.clear();
         let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: f64::INFINITY, seed: u32::from(key), porta: false };
-        self.play_note(&project.channels, channel, &note, 0, tps, Some((channel, key)));
+        if let Some(ch) = project.channels.get(channel) {
+            self.play_note(&project.channels, channel, &note, 0, tps, Some((ch.id, key)));
+        }
     }
 
     pub fn note_off(&mut self, channel: usize, key: u8) {
-        let played = Some((channel, key));
+        let Some(ch) = self.project.channels.get(channel) else { return };
+        let played = Some((ch.id, key));
         // Its notes still to start (an arpeggio's, an echo's) never do; those that sound, held or
         // an arpeggio's step that had longer to go, end here: on a hosted instrument as on the
         // built-in ones, and for the Envelope Controllers alike. A hosted instrument is let go of
@@ -1355,7 +1361,7 @@ impl Renderer {
     /// waiting for its time. `played` is the key a player holds for it.
     /// shortcut: the waiting voices keep their frame through a tempo change; schedule them in
     /// ticks if arpeggios drift audibly under tempo automation.
-    fn play_note(&mut self, channels: &[Channel], channel: usize, note: &Played, at: usize, tps: f64, played: Option<(usize, u8)>) {
+    fn play_note(&mut self, channels: &[Channel], channel: usize, note: &Played, at: usize, tps: f64, played: Option<(u32, u8)>) {
         let mut events = std::mem::take(&mut self.events);
         events.clear();
         channel::expand(channels, channel, note, &self.chord, &mut events);
@@ -1484,7 +1490,7 @@ impl Renderer {
         }
     }
 
-    fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(usize, u8)>, seed: u32) {
+    fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(u32, u8)>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
@@ -1505,7 +1511,7 @@ impl Renderer {
         if hosted {
             if self.pending.len() < MAX_VOICES {
                 self.pending.push(Pending {
-                    channel: e.channel,
+                    channel: ch.id,
                     key: e.key,
                     played,
                     lane: self.note_lane,
@@ -1584,7 +1590,7 @@ impl Renderer {
         channels: &[Channel],
         e: &Event,
         at: usize,
-        (gate, played, seed, cue): (f64, Option<(usize, u8)>, u32, u64),
+        (gate, played, seed, cue): (f64, Option<(u32, u8)>, u32, u64),
         cut: Option<usize>,
     ) -> bool {
         let Some(ch) = channels.get(e.channel) else { return false };
@@ -2162,12 +2168,17 @@ impl Renderer {
     fn play_hosted(&mut self, channels: &[Channel], frames: usize, inserts: usize, tempo: f32) {
         let still = hosted::Transport { tempo: f64::from(tempo), ..hosted::Transport::default() };
         let span = frames as f64;
+        // A channel that left the rack ends its pending notes. Each hosted channel below
+        // keeps its own, even when its plugin is busy, until it receives their note-offs.
+        for p in &mut self.pending {
+            p.ended = true;
+        }
         for (index, ch) in channels.iter().enumerate().filter(|(_, ch)| ch.plugin.kind == PluginKind::HostedInstrument) {
             self.notes.clear();
             // A note that ended before it ever reached the instrument (it was busy, then the note
             // was cut) is never handed to it: its end would come before its start.
             let lapsed = |p: &Pending| !p.started && p.on + p.gate <= 0.0;
-            for p in self.pending.iter().filter(|p| p.channel == index && !lapsed(p)) {
+            for p in self.pending.iter().filter(|p| p.channel == ch.id && !lapsed(p)) {
                 if !p.started && p.on < span {
                     self.notes.push(Note { at: p.on.max(0.0) as u32, key: p.key, vel: p.vel.clamp(0.0, 1.0), touch: Touch::Key });
                 }
@@ -2213,11 +2224,11 @@ impl Renderer {
                 Some(Err(_)) => false,
                 None => true,
             };
+            for p in self.pending.iter_mut().filter(|p| p.channel == ch.id) {
+                p.started |= played && p.on < span;
+                p.ended = played && p.started && p.on + p.gate < span;
+            }
             if played {
-                for p in self.pending.iter_mut().filter(|p| p.channel == index) {
-                    p.started |= p.on < span;
-                    p.ended = p.started && p.on + p.gate < span;
-                }
                 let (pl, pr) = pan_gains(ch.pan);
                 let gain = ch.volume.clamp(0.0, 2.0);
                 if shared.is_some()
@@ -2233,11 +2244,9 @@ impl Renderer {
         }
         // Ended notes are let go (and those of a channel that is no longer a hosted instrument);
         // the rest move on to the next block.
-        let hosted = |channel: usize| channels.get(channel).is_some_and(|ch| ch.plugin.kind == PluginKind::HostedInstrument);
         self.pending.retain_mut(|p| {
-            let keep = hosted(p.channel) && !p.ended;
             p.on -= span;
-            keep
+            !p.ended
         });
         // shortcut: a touch for a copy the interface holds this block is dropped, not kept for the next.
         self.touches.clear();

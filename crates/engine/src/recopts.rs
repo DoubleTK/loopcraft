@@ -437,7 +437,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
             } else {
                 ranges.push(pass.from..to);
             }
-            let channels = pass.played.iter().chain(pass.channel.as_ref().filter(|_| pass.played.is_empty()));
+            let channels = pass.played.iter().chain(pass.channel.as_ref());
             let replaced = |n: &Note| ranges.iter().any(|r| r.contains(&n.start));
             for id in channels {
                 let Some(notes) = before.patterns.get(pattern).and_then(|p| p.notes.get(id)) else { continue };
@@ -486,6 +486,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         if let Some(pass) = open
             && let Some(ch) = s.project.channels.get(index(p, "channel", s.channel)?)
         {
+            pass.channel = None;
             pass.played.insert(ch.id);
         }
     }
@@ -839,6 +840,18 @@ mod tests {
         }
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project, original);
+    }
+
+    #[test]
+    fn removing_the_only_played_channel_preserves_the_armed_channels_notes() {
+        let mut s = armed(&[(0, 60)]);
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        take(&mut s, json!({"from": 768, "song": true}));
+        run(&mut s, "channel.select", json!({"channel": 1}));
+        take(&mut s, json!({"start": 768, "key": 64}));
+        run(&mut s, "channel.remove", json!({"channel": 1}));
+        take(&mut s, json!({"to": 864}));
+        assert_eq!(notes_of(&s, &json!({"channel": 0})).iter().map(|n| n.key).collect::<Vec<_>>(), [60]);
     }
 
     #[test]
