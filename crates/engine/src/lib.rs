@@ -325,6 +325,12 @@ pub struct Session {
     /// Earlier states, oldest first, each with the label of the command that left it.
     undo: Vec<(Arc<Project>, &'static str)>,
     redo: Vec<(Arc<Project>, &'static str)>,
+    /// How many times commands have put playlist tracks elsewhere (insert, delete, move), so a
+    /// script can tell whether it did.
+    pub(crate) track_edits: u64,
+    /// The states, in the history, of the script steps that put tracks elsewhere: their undo or
+    /// redo disarms, as their label does not say so. The ones that left the history are dead.
+    pub(crate) retracked: Vec<std::sync::Weak<Project>>,
     /// Shared with the audio callback.
     pub renderer: Arc<Mutex<Renderer>>,
     bank: Arc<SampleBank>,
@@ -404,6 +410,8 @@ impl Session {
             project,
             undo: Vec::new(),
             redo: Vec::new(),
+            track_edits: 0,
+            retracked: Vec::new(),
             bank,
             restretch: Arc::default(),
             pattern: 0,
@@ -631,10 +639,18 @@ impl Session {
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
-        // The armed track is an index too, but a step that put tracks elsewhere (or a script's,
-        // which may have) does not say where: a take must not land on a track that was not armed.
-        if arrange::renumbers_tracks(label) || label == scripts::LABEL {
+        // The armed track is an index too, but a step that put tracks elsewhere (a command's, or
+        // a script's that ran one) does not say where: a take must not land on a track that was
+        // not armed.
+        let retracked = self.retracked.iter().any(|state| state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &p)));
+        if arrange::renumbers_tracks(label) || retracked {
             self.view.arrange.armed = None;
+        }
+        // The state the step leaves goes to the other side of the history: stepped over again,
+        // it disarms too.
+        if retracked {
+            self.retracked.retain(|state| state.strong_count() > 0);
+            self.retracked.push(Arc::downgrade(&self.project));
         }
         to.push((std::mem::replace(&mut self.project, p), label));
         self.dirty = true;
@@ -657,6 +673,7 @@ impl Session {
         prune(&mut self.project);
         self.undo.clear();
         self.redo.clear();
+        self.retracked.clear();
         self.path = path;
         self.dirty = false;
         self.controllers.forget();

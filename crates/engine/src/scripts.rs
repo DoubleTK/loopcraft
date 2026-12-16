@@ -486,7 +486,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
-    let armed = s.view.arrange.armed;
+    let (armed, track_edits) = (s.view.arrange.armed, s.track_edits);
     let (path, dirty) = (s.path.clone(), s.dirty);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
@@ -522,6 +522,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let changed = !Arc::ptr_eq(&before, &s.project) && (*before != *s.project || s.view.arrange.armed != armed);
         (s.undo, s.last_drag) = (undo, None);
         if changed {
+            // Its undo or redo disarms if it put tracks elsewhere: the step says so by its states.
+            if s.track_edits != track_edits {
+                s.retracked.retain(|state| state.strong_count() > 0);
+                s.retracked.push(Arc::downgrade(&before));
+            }
             s.undo.push((before, LABEL));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);

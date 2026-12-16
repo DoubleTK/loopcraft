@@ -442,6 +442,7 @@ pub(crate) fn renumbers_tracks(label: &str) -> bool {
 fn retrack(s: &mut Session, to: impl Fn(usize) -> Option<usize>) {
     s.edit().clips.retain_mut(|clip| to(clip.track).map(|track| clip.track = track).is_some());
     s.view.arrange.armed = s.view.arrange.armed.and_then(&to);
+    s.track_edits = s.track_edits.wrapping_add(1);
 }
 
 fn insert_track(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1294,12 +1295,21 @@ mod tests {
         let vox = |s: &Session| s.view.arrange.armed.and_then(|t| s.project.tracks.get(t)).map(|t| t.name.clone());
         run(&mut s, "script.run", json!({"text": "playlist.insertTrack {\"track\": 0}"}));
         assert_eq!((vox(&s), s.view.arrange.armed, s.history().0.last().copied()), (Some("Vox".into()), Some(4), Some(crate::scripts::LABEL)));
-        // The script's step undone or redone disarms.
+        // The script's step undone or redone disarms, every time.
+        for step in ["edit.undo", "edit.redo", "edit.undo", "edit.redo"] {
+            let row = if step == "edit.undo" { 4 } else { 3 };
+            run(&mut s, "playlist.armTrack", json!({"track": row, "on": true}));
+            run(&mut s, step, json!({}));
+            assert_eq!(s.view.arrange.armed, None, "{step}");
+        }
+        // One that leaves the tracks where they were keeps it.
+        run(&mut s, "playlist.armTrack", json!({"track": 4, "on": true}));
+        run(&mut s, "script.run", json!({"text": "transport.tempo {\"bpm\": 100}"}));
+        for step in ["edit.undo", "edit.redo"] {
+            run(&mut s, step, json!({}));
+            assert_eq!(vox(&s), Some("Vox".into()), "{step}");
+        }
         run(&mut s, "edit.undo", json!({}));
-        assert_eq!(s.view.arrange.armed, None);
-        run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
-        run(&mut s, "edit.redo", json!({}));
-        assert_eq!(s.view.arrange.armed, None);
         // A script that fails after a track edit leaves the tracks and the arm as they were.
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
