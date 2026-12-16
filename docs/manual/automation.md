@@ -48,6 +48,19 @@ The point menu:
 | Copy value, Paste value | |
 | Delete | |
 
+## Merging clips
+
+Select automation clips of one parameter that follow each other on a track, each starting where the
+one before ends, open the menu of one of them and choose **Merge selected clips**. One new clip takes
+their place: its curve is what each of them played, at the same song positions, and it drives the
+first clip's parameter. Where two clips meet at the same level the new curve has a single point.
+
+The curves of the clips you merged stay as they were, so their other placements in the playlist play
+on unchanged. Undo brings the clips back. Clips with a gap between them, overlapping clips, clips of
+different parameters, a muted clip next to one that is not, and a clip with its LFO on are not merged.
+Where a clip starts or ends inside a curved or stepped stretch, the merged curve continues that
+stretch from the clip's edge, so its shape there can differ slightly.
+
 ## The automation editor
 
 Double-click a clip, or open its menu (the triangle at its top right) and choose **Edit curve…**,

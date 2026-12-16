@@ -1,17 +1,18 @@
 //! Working with audio in the playlist: crossfades between audio clips, cutting clips at the
 //! playhead, at a sample's transients and around its silences, and what of its sample a clip
-//! plays ([`ClipAudio`]). A clip's own gain, fades, stretch and pitch are `playlist.clipProps`
-//! (`audioedit.rs`); bouncing and freezing are in `bounce.rs`.
+//! plays ([`ClipAudio`]); and merging successive automation clips into one. A clip's own gain,
+//! fades, stretch and pitch are `playlist.clipProps` (`audioedit.rs`); bouncing and freezing are
+//! in `bounce.rs`.
 
 use std::sync::Arc;
 
 use loopcraft_audio::ticks_to_secs;
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{Clip, ClipSource, FadeCurve, MAX_TICK, STEP, Tick, sampler};
+use loopcraft_project::{AudioProps, AutoPoint, AutomationClip, Clip, ClipSource, FadeCurve, MAX_POINTS, MAX_TICK, STEP, Tick, sampler};
 use serde_json::{Value, json};
 
 use crate::arrange::{clip_at, clip_list, cut, piece, playhead};
-use crate::commands::{Command, cmd, num, tick};
+use crate::commands::{Command, cmd, fits_track, missing, num, tick};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -32,6 +33,15 @@ pub const COMMANDS: &[Command] = &[
         "",
         "clip (an audio clip), threshold? (dB below full scale that counts as silence; -48), min? (the shortest silence taken out, in milliseconds; 100)",
         strip_silence,
+    ),
+    cmd(
+        "playlist.mergeAutomation",
+        "Merge automation clips",
+        "",
+        "",
+        "clips (indexes: two or more automation clips of one parameter, each starting where the one before ends on one track): one new clip, with the first one's \
+         target, plays what they played; their own curves stay as they are for their other clips",
+        merge_automation,
     ),
 ];
 
@@ -238,6 +248,86 @@ fn strip_silence(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"clips": std::iter::once(i).chain(made..clips.len()).collect::<Vec<_>>(), "removed": silences}))
 }
 
+/// Puts one new automation clip in place of successive ones of one parameter: its curve is the
+/// part of each one's curve that played, where it played. Their own curves are left as they are,
+/// so their other clips play on as before. Only clips that meet can be merged: between two clips
+/// the parameter is back at its stored value, which no curve holds.
+/// shortcut: a clip edge inside a bent or stepped stretch starts the rest of it from the edge, so
+/// that part of the shape is not reproduced exactly; sample such stretches into points if that is heard.
+fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
+    let list = clip_list(s, p)?;
+    let project = &s.project;
+    let mut chosen = Vec::new();
+    for &i in &list {
+        let clip = project.clips.get(i).ok_or_else(|| missing("clip", i))?;
+        let ClipSource::Automation { index } = clip.source else { return Err(Error::BadParam(format!("clip {i} is not an automation clip"))) };
+        let curve = project.automation.get(index).ok_or_else(|| missing("automation clip", index))?;
+        if curve.points.is_empty() {
+            return Err(Error::BadParam(format!("clip {i}'s curve has no points")));
+        }
+        if curve.lfo.on {
+            return Err(Error::BadParam(format!("clip {i}'s curve has an LFO: switch it off to merge the clip")));
+        }
+        chosen.push((i, clip, curve));
+    }
+    chosen.sort_by_key(|(_, clip, _)| clip.start);
+    let (Some(&(at, first, head)), Some(&(_, last, _)), true) = (chosen.first(), chosen.last(), chosen.len() > 1) else {
+        return Err(Error::BadParam("merging takes two or more automation clips".into()));
+    };
+    for pair in chosen.windows(2) {
+        let [(i, a, _), (j, b, curve)] = pair else { continue };
+        if curve.target != head.target {
+            return Err(Error::BadParam(format!("clip {j} drives another parameter than clip {at}")));
+        }
+        if b.track != a.track || b.start != a.end() {
+            return Err(Error::BadParam(format!("clip {j} does not start where clip {i} ends on its track: only clips that meet are merged")));
+        }
+        if b.muted != a.muted {
+            return Err(Error::BadParam(format!("clip {j} is muted and clip {i} is not, or the other way round")));
+        }
+    }
+    let mut points: Vec<AutoPoint> = Vec::new();
+    for (_, clip, curve) in &chosen {
+        let (from, to) = (clip.offset, clip.offset.saturating_add(clip.len));
+        let at = |tick: Tick| (clip.start - first.start).saturating_add(tick - from);
+        let level = |tick: Tick| curve.curve_at(f64::from(tick)).unwrap_or(0.0);
+        // The point whose stretch the clip starts in gives the start its shape.
+        let shaped = curve.points.iter().rev().find(|pt| pt.tick <= from).copied().unwrap_or_default();
+        let start = AutoPoint { tick: at(from), value: level(from), ..shaped };
+        // Where two clips meet at one level, one point does.
+        if points.last().is_some_and(|end| end.tick == start.tick && end.value == start.value) {
+            points.pop();
+        }
+        points.push(start);
+        points.extend(curve.points.iter().filter(|pt| pt.tick > from && pt.tick < to).map(|pt| AutoPoint { tick: at(pt.tick), ..*pt }));
+        // A clip that ends on a jump (two points at one tick) ends at the level it arrives at, not the one it jumps to.
+        let arrives = curve.points.iter().find(|pt| pt.tick >= to).filter(|pt| pt.tick == to).map_or_else(|| level(to), |pt| pt.value);
+        points.push(AutoPoint::at(at(to), arrives));
+    }
+    if points.len() > MAX_POINTS {
+        return Err(Error::BadParam(format!("the merged curve would have {} points: an automation clip holds at most {MAX_POINTS}", points.len())));
+    }
+    let (start, len) = (first.start, last.end() - first.start);
+    let source = ClipSource::Automation { index: project.automation.len() };
+    fits_track(project, first.track, &source)?;
+    // As `playlist.addClip` places a clip: one as long as its curve (or a bar) follows its end.
+    let trimmed = len != len.max(project.bars().at(start).len);
+    let placed = Clip { start, len, offset: 0, source, audio: AudioProps { automation_trimmed: Some(trimmed), ..AudioProps::default() }, ..first.clone() };
+    let merged = AutomationClip { name: head.name.clone(), color: head.color, target: head.target.clone(), points, ..AutomationClip::default() };
+    let project = s.edit();
+    project.automation.push(merged);
+    if let Some(clip) = project.clips.get_mut(at) {
+        *clip = placed;
+    }
+    let mut i = 0;
+    project.clips.retain(|_| {
+        i += 1;
+        i - 1 == at || list.binary_search(&(i - 1)).is_err()
+    });
+    let clip = at - list.iter().filter(|i| **i < at).count();
+    Ok(json!({"clips": [clip], "automation": project.automation.len() - 1}))
+}
+
 #[cfg(test)]
 mod tests {
     use loopcraft_project::{Channel, Plugin, PluginKind};
@@ -409,6 +499,95 @@ mod tests {
         assert!(whole[21_900].abs() > 0.2 && cut[22_100].abs() < whole[22_100].abs() && cut[47_900].abs() < 0.01);
         let over = whole.iter().zip(&cut).map(|(whole, cut)| cut.abs() - whole.abs()).fold(0.0, f32::max);
         assert!(over < 0.05, "{over}");
+    }
+
+    /// The level the automation clips of `track` set their parameter to at song position `pos`.
+    fn automated(s: &Session, track: usize, pos: u32) -> Option<f32> {
+        s.project.clips.iter().filter(|c| c.track == track && c.start <= pos && pos < c.end()).find_map(|c| {
+            let ClipSource::Automation { index } = c.source else { return None };
+            s.project.automation[index].value_at(f64::from(pos - c.start + c.offset), s.project.tempo)
+        })
+    }
+
+    /// Whether the automation of `track` sets the levels `heard` from the start of the song on, to a rounding error.
+    fn plays(s: &Session, track: usize, heard: &[Option<f32>]) -> bool {
+        heard.iter().zip(0..).all(|(was, pos)| match (*was, automated(s, track, pos)) {
+            (Some(was), Some(now)) => (was - now).abs() < 1e-5,
+            (was, now) => was == now,
+        })
+    }
+
+    /// The points of the merged curve (the fourth), levels in thousandths.
+    fn merged_points(s: &Session) -> Vec<(u32, i32)> {
+        s.project.automation[3].points.iter().map(|pt| (pt.tick, (pt.value * 1000.0).round() as i32)).collect()
+    }
+
+    #[test]
+    fn successive_automation_clips_merge_into_one_that_plays_what_they_played() {
+        let mut s = Session::default();
+        let volume = json!({"type": "insert-volume", "insert": 1});
+        // Two volume ramps that meet at 0.6, and one of the pan.
+        run(&mut s, "automation.add", json!({"target": volume, "points": [[0, 0.2], [192, 0.6]]}));
+        run(&mut s, "automation.add", json!({"target": volume, "points": [[0, 0.6], [96, 1.0], [192, 0.3]]}));
+        run(&mut s, "automation.add", json!({"target": {"type": "insert-pan", "insert": 1}, "points": [[0, 0.5]]}));
+        for (automation, track, start) in [(0, 0, 96), (1, 0, 288), (0, 1, 960), (2, 0, 480)] {
+            run(&mut s, "playlist.addClip", json!({"automation": automation, "track": track, "start": start, "len": 192}));
+        }
+        let before = s.project.clone();
+        let heard: Vec<_> = (0..700).map(|pos| automated(&s, 0, pos)).collect();
+
+        let out = run(&mut s, "playlist.mergeAutomation", json!({"clips": [1, 0]}));
+        assert_eq!(out, json!({"clips": [0], "automation": 3}));
+        let merged = &s.project.automation[3];
+        assert_eq!((merged.target.clone(), merged.name.clone()), (before.automation[0].target.clone(), before.automation[0].name.clone()));
+        assert_eq!(merged_points(&s), [(0, 200), (192, 600), (288, 1000), (384, 300)], "one point where the ramps meet");
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.track, clip.start, clip.len, clip.offset, clip.source.clone()), (0, 96, 384, 0, ClipSource::Automation { index: 3 }));
+        assert_eq!(clip.audio.automation_trimmed, Some(false));
+        assert!(plays(&s, 0, &heard), "both ramps where they played");
+        // The other clip of the first curve, the pan clip and both curves are as they were.
+        assert_eq!((s.project.clips.len(), &s.project.clips[1..], &s.project.automation[..3]), (3, &before.clips[2..], &before.automation[..]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before, "one undo step");
+
+        // A trimmed clip gives what it played: the second starts half way up its first ramp, a step above where the first ends.
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "offset": 48, "len": 144}));
+        let heard: Vec<_> = (0..700).map(|pos| automated(&s, 0, pos)).collect();
+        run(&mut s, "playlist.mergeAutomation", json!({"clips": [0, 1]}));
+        assert_eq!(merged_points(&s), [(0, 200), (192, 600), (192, 800), (240, 1000), (336, 300)]);
+        assert_eq!((s.project.clips[0].len, s.project.clips[0].audio.automation_trimmed), (336, Some(true)), "shorter than a bar");
+        assert!(plays(&s, 0, &heard));
+        // Merged again, a clip that ends on that jump ends where its curve arrives, not where it jumps to.
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 192}));
+        run(&mut s, "playlist.addClip", json!({"automation": 1, "track": 0, "start": 288, "len": 192}));
+        let heard: Vec<_> = (0..700).map(|pos| automated(&s, 0, pos)).collect();
+        run(&mut s, "playlist.mergeAutomation", json!({"clips": [0, 3]}));
+        assert!(plays(&s, 0, &heard));
+        for _ in 0..5 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+
+        // Not one clip, nor clips apart, of another parameter, muted differently, of another kind or with an LFO.
+        run(&mut s, "playlist.addClip", json!({"track": 2, "start": 0}));
+        let before = s.project.clone();
+        for (bad, why) in [
+            (json!({"clips": [0]}), "two or more"),
+            (json!({"clips": [0, 2]}), "does not start where"),
+            (json!({"clips": [0, 3]}), "another parameter"),
+            (json!({"clips": [0, 1, 3]}), "another parameter"),
+            (json!({"clips": [4, 0]}), "not an automation clip"),
+            (json!({"clips": [0, 9]}), "clip 9"),
+        ] {
+            let refused = s.execute("playlist.mergeAutomation", &bad).unwrap_err().to_string();
+            assert!(refused.contains(why), "{bad}: {refused}");
+        }
+        run(&mut s, "playlist.muteClips", json!({"clips": [1]}));
+        assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [0, 1]})).unwrap_err().to_string().contains("muted"));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "automation.lfo", json!({"automation": 1, "on": true}));
+        assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [0, 1]})).unwrap_err().to_string().contains("LFO"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
     }
 
     #[test]
