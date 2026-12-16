@@ -59,6 +59,12 @@ With any tool:
   crossfades the selected audio clips (see [Crossfades](#crossfades)). Both work while the pointer is
   over the playlist and clips are selected.
 
+A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
+that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
+left of a note it starts inside, from the clip's start. A sliced clip whose first piece is still
+right before it does not start the note again: it rings on from that piece. The choice is kept
+with the project.
+
 ## The clip menu
 
 Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-click the clip.

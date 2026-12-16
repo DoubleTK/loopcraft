@@ -42,8 +42,9 @@ const FADE: usize = 64;
 const SPINS: usize = 2000;
 
 /// (pattern, local range start and end, local→song shift, performance lane from 1, or 0 for the
-/// song's): a stretch of a pattern a block plays.
-pub(crate) type Span = (usize, f64, f64, f64, usize);
+/// song's, whether it starts a clip inside notes that then play on): a stretch of a pattern a
+/// block plays.
+pub(crate) type Span = (usize, f64, f64, f64, usize, bool);
 /// (channel, block frame, key to reach, frames it takes): a slide note a block starts.
 pub(crate) type Slide = (usize, usize, f32, f64);
 

@@ -999,6 +999,50 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_sliced_inside_a_note_plays_the_rest_of_it_only_when_asked() {
+        use loopcraft_audio::{PlayMode, render_offline, ticks_to_secs};
+        use loopcraft_project::PPQ;
+        let dir = std::env::temp_dir().join(format!("loopcraft-cut-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.loopproj");
+        let mut s = Session::default();
+        let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+        // A held note two beats long, under a clip sliced after its first beat.
+        run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 2 * PPQ}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+        let energy = |s: &Session| {
+            let out = render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Song, 0.0);
+            let beat = (ticks_to_secs(&s.project, PPQ) * 8000.0) as usize;
+            let sum = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+            let x = &out.channels[0];
+            (sum(&x[..beat.min(x.len())]), sum(&x[beat.min(x.len())..]))
+        };
+        // Both pieces: the note rings on through the slice, played once either way.
+        let whole = energy(&s);
+        assert!(whole.0 > 1.0 && whole.1 > 1.0, "{whole:?}");
+        assert_eq!(run(&mut s, "options.playCutNotes", json!({}))["on"], true);
+        assert_eq!(energy(&s), whole, "a sliced clip does not start its note again");
+
+        // The second piece alone sounds its beat with the option on, from where it starts.
+        run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+        let rest = energy(&s);
+        assert!(rest.0 < 1e-6 && rest.1 > 1.0, "{rest:?}");
+        assert_eq!(run(&mut s, "options.playCutNotes", json!({"on": false}))["on"], false);
+        assert!(energy(&s).1 < 1e-6, "off, the piece is silent");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.checked("options.playCutNotes"), Some(true), "the choice is an undo step");
+
+        // Saved and opened again, the choice stays.
+        run(&mut s, "file.saveAs", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "file.open", json!({"path": path}));
+        assert_eq!(opened.checked("options.playCutNotes"), Some(true));
+        assert_eq!(energy(&opened), rest);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn clips_duplicate_slice_and_shift() {
         let mut s = Session::default();
         run(&mut s, "playlist.addClip", json!({"start": 384, "len": 768}));

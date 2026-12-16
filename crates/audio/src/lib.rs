@@ -231,6 +231,8 @@ struct Later {
     channel: u32,
     /// The performance lane of its stretch ([`Gate::lane`]).
     lane: usize,
+    /// The ticks of it before the clip it plays in starts ([`Renderer::play_written`]).
+    into: f64,
 }
 
 impl Later {
@@ -1331,8 +1333,17 @@ impl Renderer {
 
     /// Plays the note at `index` of `notes`, those written for channel `id` (at `channel` in the
     /// rack), from block frame `at`: the first note of a chord plays the chord's arpeggio, on a
-    /// channel with one, and the rest of it nothing.
-    fn play_written(&mut self, channels: &[Channel], channel: usize, (notes, index): (&[loopcraft_project::Note], usize), id: u32, at: usize, tps: f64) {
+    /// channel with one, and the rest of it nothing. A note a clip starts inside plays the ticks
+    /// it has left past the first `into` ([`Project::play_cut_notes`]).
+    fn play_written(
+        &mut self,
+        channels: &[Channel],
+        channel: usize,
+        (notes, index, into): (&[loopcraft_project::Note], usize, f64),
+        id: u32,
+        at: usize,
+        tps: f64,
+    ) {
         let Some(n) = notes.get(index) else { return };
         self.chord.clear();
         if channels.get(channel).is_some_and(|ch| ch.settings.arp() != 0) {
@@ -1359,7 +1370,7 @@ impl Renderer {
             cutoff: n.cutoff,
             resonance: n.resonance,
             release: n.release,
-            len: f64::from(n.len.max(1)),
+            len: (f64::from(n.len.max(1)) - into).max(1.0),
             seed: n.start.wrapping_mul(131).wrapping_add(id),
             porta: n.porta,
         };
@@ -1583,7 +1594,18 @@ impl Renderer {
             ClipSource::Pattern { index } => {
                 let (a, b) = (t0.max(start), t1.min(end));
                 if a < b {
-                    spans.push((index, a - start + offset, b - start + offset, start - offset, self.lane));
+                    // Starting inside its notes, it plays what is left of them, unless a song clip that
+                    // ends here plays on into it (a sliced clip), whose notes ring on already.
+                    let continued = |c: &Clip| {
+                        self.lane == 0
+                            && !c.muted
+                            && project.track_audible(c.track)
+                            && c.source == clip.source
+                            && c.end() == clip.start
+                            && c.offset.saturating_add(c.len) == clip.offset
+                    };
+                    let head = start >= t0 && project.play_cut_notes && !project.clips.iter().any(continued);
+                    spans.push((index, a - start + offset, b - start + offset, start - offset, self.lane, head));
                 }
             }
             ClipSource::Automation { .. } => {}
@@ -1672,7 +1694,7 @@ impl Renderer {
         spans.clear();
         slides.clear();
         match self.mode {
-            PlayMode::Pattern(i) => spans.push((i, t0, t1, 0.0, 0)),
+            PlayMode::Pattern(i) => spans.push((i, t0, t1, 0.0, 0, false)),
             PlayMode::Song if self.performing() => self.launched(&project, channels, (t0, t1), delay, tps, &mut spans),
             PlayMode::Song => {
                 for clip in project.clips.iter().filter(|c| !c.muted && project.track_audible(c.track)) {
@@ -1684,7 +1706,7 @@ impl Renderer {
         let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(loopcraft_project::STEP) / 3.0;
         let ms = tps * f64::from(self.sample_rate) / 1000.0;
         let mut found = 0u32;
-        for &(pattern, a, b, shift, lane) in &spans {
+        for &(pattern, a, b, shift, lane, head) in &spans {
             // Its notes ring as long as they are written, as in the arrangement; what an Envelope
             // Controller hears of them ends where their lane is cut.
             self.note_lane = lane;
@@ -1696,12 +1718,17 @@ impl Renderer {
                 // of them start nowhere near it: those are told by their written start alone.
                 let near = channel::near(live, a, b, swing, ms);
                 let due = |n: &loopcraft_project::Note| near.contains(&n.start) && !n.muted && swung(n) >= a && swung(n) < b;
-                if !notes.iter().any(due) || !project.channel_audible(ch) {
+                // Where its clip starts inside a note, the note plays the ticks it has left from there.
+                let into = |n: &loopcraft_project::Note| (a - swung(n)).max(0.0);
+                let cut = |n: &loopcraft_project::Note| head && !n.muted && !n.slide && swung(n) < a && swung(n) + f64::from(n.len.max(1)) > a;
+                let plays = |n: &loopcraft_project::Note| due(n) || cut(n);
+                if !notes.iter().any(plays) || !project.channel_audible(ch) {
                     continue;
                 }
                 let later = self.mix.defers.get(ch).is_some_and(|d| *d != NEVER);
-                for (index, n) in notes.iter().enumerate().filter(|(_, n)| due(n)) {
-                    let at = delay(swung(n) + shift);
+                for (index, n) in notes.iter().enumerate().filter(|(_, n)| plays(n)) {
+                    let into = into(n);
+                    let at = delay(swung(n) + into + shift);
                     if n.slide {
                         let (len, fine) = (f64::from(n.len.max(1)), n.fine.clamp(-100.0, 100.0) / 100.0);
                         slides.push((ch, at, f32::from(n.key) + fine, len / tps));
@@ -1710,9 +1737,9 @@ impl Renderer {
                     if later {
                         let (order, pattern, index, channel) = (found, pattern as u32, index as u32, ch as u32);
                         found = found.wrapping_add(1);
-                        put_off(&mut self.later, MAX_LATER, Later { at, order, pattern, id, index, channel, lane });
+                        put_off(&mut self.later, MAX_LATER, Later { at, order, pattern, id, index, channel, lane, into });
                     } else {
-                        self.play_written(channels, ch, (notes, index), id, at, tps);
+                        self.play_written(channels, ch, (notes, index, into), id, at, tps);
                     }
                 }
             }
@@ -1726,7 +1753,7 @@ impl Renderer {
             let Some(notes) = project.patterns.get(l.pattern as usize).and_then(|p| p.notes.get(&l.id)) else { continue };
             self.play_later(channels, self.elapsed + l.at as u64);
             self.note_lane = l.lane;
-            self.play_written(channels, l.channel as usize, (notes, l.index as usize), l.id, l.at, tps);
+            self.play_written(channels, l.channel as usize, (notes, l.index as usize, l.into), l.id, l.at, tps);
         }
         later.clear();
         self.later = later;
