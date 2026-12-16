@@ -250,26 +250,23 @@ struct Carried {
 
 /// The placement as it was when the note was scheduled.
 struct Placement {
-    index: usize,
     track: usize,
     start: Tick,
     end: Tick,
 }
 
 impl Placement {
+    /// Whether `clip` is what is left of this placement from a boundary inside it: the placement
+    /// was sliced there, its left edge trimmed to it, or its left piece removed. A copy stacked
+    /// over a placement that still plays on past the boundary starts notes of its own.
     fn meets(&self, clip: &Clip, clips: &[Clip]) -> bool {
-        if self.end == clip.start {
-            return true;
-        }
-        if self.start >= clip.start || self.end <= clip.start {
+        if clip.track != self.track || self.start >= clip.start || self.end < clip.start {
             return false;
         }
-        // A live slice shortens the original placement in place. If the clips were
-        // reordered as well, find the original by its track, start and pattern offset.
-        let same = |c: &&Clip| {
+        let same = |c: &Clip| {
             c.track == self.track && c.start == self.start && c.source == clip.source && c.offset.checked_add(clip.start - self.start) == Some(clip.offset)
         };
-        clips.get(self.index).filter(same).or_else(|| clips.iter().find(same)).is_some_and(|c| c.end() == clip.start)
+        !clips.iter().any(|c| same(c) && c.end() > clip.start)
     }
 }
 
@@ -1391,7 +1388,7 @@ impl Renderer {
             seed: n.start.wrapping_mul(131).wrapping_add(written.id),
             porta: n.porta,
         };
-        let clip = written.clip.and_then(|(i, onset)| Some((i, self.project.clips.get(i)?, onset)));
+        let clip = written.clip.and_then(|(i, onset)| Some((self.project.clips.get(i)?, onset)));
         self.events.clear();
         channel::layers(channels, channel, |index, instrument| {
             let gate = f64::from(instrument.settings.gate());
@@ -1420,7 +1417,7 @@ impl Renderer {
                 channel::own(instrument, index, &note, &self.chord, remaining, &mut self.events);
                 self.events.len() > before
             };
-            let Some((index, clip, onset)) = clip else {
+            let Some((clip, onset)) = clip else {
                 emit();
                 return;
             };
@@ -1445,7 +1442,7 @@ impl Renderer {
                 return;
             };
             if self.carried.len() < MAX_LATER {
-                self.carried.push((key, Placement { index, track: clip.track, start: clip.start, end: clip.end() }, off));
+                self.carried.push((key, Placement { track: clip.track, start: clip.start, end: clip.end() }, off));
             }
         });
         self.play_events(channels, note.seed, written.at, tps, None);
@@ -2654,7 +2651,7 @@ impl Renderer {
         }
         // The monitored input joins its track here, not held back: it is late enough as it is.
         if let Some(buf) = self.monitor.track.and_then(|track| self.mix.bufs.get_mut(if track < inserts { track } else { 0 })) {
-            self.monitor.mix(buf);
+            self.monitor.mix(buf, self.sample_rate);
         }
 
         self.fx.resize_with(inserts, FxChain::default);

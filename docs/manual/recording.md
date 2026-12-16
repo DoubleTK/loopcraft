@@ -141,12 +141,21 @@ is put where the song starts.
 mixer track chosen beside it, so its effects, fader and meter apply. It is off by default and is
 never switched on when LoopCraft starts: a microphone near the speakers feeds back. It adds one
 output buffer of latency to what the devices have, and needs the input and the output at the same
-sample rate. If the input stops for a moment the monitor goes silent for a moment; if the output
+sample rate: if the output comes back from an outage at another one, monitoring goes silent,
+switches itself off and says why. If the input stops for a moment the monitor goes silent for a moment; if the output
 falls behind, the oldest sound is dropped (a click) rather than the monitor drifting later.
 
 The meter beside it shows the input's level while the input is open (monitoring, a take or a
 measurement). The red light lights when the input reaches full scale and stays lit until you click
 it; a take that clipped says so in the hint bar.
+
+### If the output drops out during a take
+
+The song stands still until the output is back, then goes on from there. The take goes on too: what
+the input heard in between is left out, so what you play after it lands where you played it, give or
+take a few milliseconds. If the input comes back after the output, the take is silent for as long as
+the song played without it. The cut can be heard if something was sounding. If you stop while the output is
+still gone, what you played since it went is kept.
 
 ### Long takes
 
@@ -154,7 +163,8 @@ A take is written to disk as it is recorded (`Unfinished take 1.wav` in the reco
 a long one costs no memory while it runs. When you stop it becomes a file of its own and the
 unfinished one goes; a cancelled take leaves nothing behind. A take is as long as LoopCraft reads
 back of a file at the output's rate, some 93 minutes at 48 kHz: there it stops, the hint bar says
-so and the take is kept. If the disk fills while a take is recorded, what came before is kept and
+so and the take is kept. If the output comes back from an outage at a higher rate, a take that would
+be too long at it is kept at half that rate (or half again). If the disk fills while a take is recorded, what came before is kept and
 the hint bar says why. If there is no room to keep it as its own file, the unfinished one stays
 where it is and the hint bar says where.
 

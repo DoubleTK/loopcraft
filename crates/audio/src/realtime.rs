@@ -479,7 +479,7 @@ impl Renderer {
 
     /// Swaps `staged` in and answers with what it replaced, for the caller to drop after it has
     /// let go of the renderer. Nothing is allocated or freed here. Setting the sample rate ends
-    /// the sounding notes: their pitch is bound to the old one.
+    /// the sounding notes: their pitch is bound to the old one. Audio clips go on mid-way.
     #[must_use = "drop what was replaced after letting go of the renderer"]
     pub fn install(&mut self, mut staged: Staged) -> Staged {
         if let Some((rate, impulses)) = &mut staged.rate {
@@ -492,11 +492,15 @@ impl Renderer {
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
             self.carried.clear();
+            // The audio clips under the playhead start again from where it is, as after a seek.
+            self.seeked = true;
             // What waited to start was timed at the old rate: it goes with them.
             self.waiting.clear();
             self.handoffs.clear();
             // What the Envelope Controllers heard of those notes ends with them.
             self.gates.clear();
+            // An output opened: the live input goes on from now, not from when the last one went.
+            self.monitor.restart();
         }
         // Where each Envelope Controller stands, read before the chains change under it.
         let (moved, envelopes) = &mut staged.envelopes;

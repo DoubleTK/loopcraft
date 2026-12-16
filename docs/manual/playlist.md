@@ -55,6 +55,12 @@ With any tool:
 - <kbd>Alt</kbd> while dragging leaves the grid.
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
   <kbd>Ctrl</kbd>+<kbd>B</kbd> duplicates them to the right; <kbd>Delete</kbd> removes them.
+  <kbd>Shift</kbd>+drag anywhere on the ruler to set the repeat spacing for the selected clips.
+  For example, select a one-bar clip at bar 3, mark four bars elsewhere on the ruler, then press
+  <kbd>Ctrl</kbd>+<kbd>B</kbd> twice. The copies start at bars 7 and 11.
+  <kbd>Shift</kbd>+click the ruler to clear the time selection. Copies then use the full span
+  of the selected clips, from their earliest start to their latest end. Select the original clip
+  and duplicate it again to place a copy at bar 4.
 - <kbd>Ctrl</kbd>+<kbd>E</kbd> splits the selected clips at the playhead; <kbd>Ctrl</kbd>+<kbd>F</kbd>
   crossfades the selected audio clips (see [Crossfades](#crossfades)). Both work while the pointer is
   over the playlist and clips are selected.
@@ -339,6 +345,7 @@ Right-click the selected stretch of the ruler.
 | Paste | Inserts what was copied at the start of the selection; what follows moves later |
 | Delete | Removes the stretch and closes the gap |
 | Insert silence | Opens a gap as long as the selection; clips across its start are cut there |
+| Insert time | Opens the same gap, but only the clips from its start on move later; a clip across its start stays whole |
 | Loop | Makes the selection the loop region |
 | Select clips | Selects the clips inside it |
 | Zoom | Zooms to it |

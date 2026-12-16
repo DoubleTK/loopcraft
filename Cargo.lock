@@ -2383,6 +2383,7 @@ dependencies = [
  "serde_json",
  "vst3",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

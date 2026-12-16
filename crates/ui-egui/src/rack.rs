@@ -584,6 +584,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 ("Clone", "channel.clone", json!({"channels": targets(i)})),
                 ("Delete", "channel.remove", json!({"channels": targets(i)})),
                 ("", "", json!(null)),
+                ("Sort by name", "channel.sort", json!({"by": "name"})),
+                ("Sort by mixer track", "channel.sort", json!({"by": "insert"})),
+                ("", "", json!(null)),
                 ("Save state…", "channel.saveState", json!({"channel": i})),
                 ("Load state…", "channel.loadState", json!({"channel": i})),
             ] {
@@ -615,7 +618,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             app.ask("New channel group", "", "channel.group", json!({"channels": targets(i)}));
         }
         if let Some((command, mut params)) = action {
-            app.exec("channel.select", json!({"channel": i}));
+            if command != "channel.sort" {
+                app.exec("channel.select", json!({"channel": i}));
+            }
             // The state files are picked in the host's dialog.
             match FileDialog::of_state(command).map(|dialog| app.pick(dialog)) {
                 // The dialog was cancelled.
@@ -1043,6 +1048,27 @@ mod tests {
         let starts: Vec<u32> = project.patterns[0].notes[&project.channels[0].id].iter().map(|n| n.start).collect();
         assert_eq!(starts, [0], "the last step of the 3/4 bar wraps to the first");
         assert!(!has(&h, "rack.0.menu.rotateRight"), "choosing an item closes the menu");
+    }
+
+    #[test]
+    fn rack_menu_sorts_keep_the_focused_and_selected_channels() {
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.set", json!({"channel": 0, "insert": 5}));
+        rig.run("channel.selectMany", json!({"channels": [0, 2], "channel": 0}));
+        let ids = |s: &Session| s.project.channels.iter().map(|ch| ch.id).collect::<Vec<_>>();
+        let original = ids(&rig.app().session);
+        let check_selection = |s: &Session| {
+            assert_eq!(s.project.channels[s.channel].id, original[0]);
+            assert_eq!(s.view.rack.selected, [original[0], original[2]]);
+        };
+        for (item, order) in [("sortByName", [1, 2, 0, 3]), ("sortByMixerTrack", [1, 2, 3, 0])] {
+            rig.pick(rig.rect("rack.1.name").center(), "rack.1.menu", item);
+            assert_eq!(ids(&rig.app().session), order.map(|i| original[i]));
+            check_selection(&rig.app().session);
+            rig.run("edit.undo", json!({}));
+            assert_eq!(ids(&rig.app().session), original);
+            check_selection(&rig.app().session);
+        }
     }
 
     #[test]

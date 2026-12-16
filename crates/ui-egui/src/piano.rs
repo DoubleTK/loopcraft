@@ -168,6 +168,8 @@ struct EdgePress {
 enum Pick {
     /// A command to run on the notes the tools act on.
     Run(&'static str, Value),
+    /// A command acting on the ruler selection, independently of the picked notes.
+    Time(&'static str, Value),
     /// A tool of [`pianotools::TOOLS`] whose dialog to open.
     Dialog(&'static str),
     Props,
@@ -537,26 +539,51 @@ fn caption_key(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, id: &str, rec
     resp
 }
 
+fn menu_item(app: &mut LoopcraftApp, ui: &mut Ui, id: &str, label: &str) -> bool {
+    widgets::menu_item(app, ui, "piano.menu", id, label, true)
+}
+
+/// Register in drawing order at the scroll area's origin, just like its ordinary menu items.
+fn tool_submenu(app: &mut LoopcraftApp, ui: &Ui, id: &str, label: &str, entry: &Response) {
+    app.register_in(ui, id, entry.rect);
+    app.focus.entry_at(entry, label, focus::Menu::Sub, ui.clip_rect().min);
+    if entry.gained_focus() {
+        entry.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
+}
+
 /// The menu entry that opens the dialog of the tool `id`; `keys` names its shortcut, if it has one.
-fn dialog_item(item: &mut impl FnMut(&mut Ui, &str, &str) -> bool, ui: &mut Ui, id: &str, keys: &str) -> Option<Pick> {
+fn dialog_item(app: &mut LoopcraftApp, ui: &mut Ui, id: &str, keys: &str) -> Option<Pick> {
     let tool = pianotools::tool(id)?;
-    item(ui, &format!("dialog.{id}"), &format!("{}…{keys}", tool.label)).then_some(Pick::Dialog(tool.id))
+    menu_item(app, ui, &format!("dialog.{id}"), &format!("{}…{keys}", tool.label)).then_some(Pick::Dialog(tool.id))
 }
 
 /// The note tools: what a right-click on empty space and the strip's Tools key open. The quick
 /// ones work on `grid`; `scale` is the highlighted scale, as its root and name.
 fn tools_menu(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8, &str)>) -> Option<Pick> {
+    widgets::menu_scroll(ui, "piano.menu", |ui| tool_items(app, ui, grid, scale))
+}
+
+fn tool_items(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8, &str)>) -> Option<Pick> {
     let mut pick = None;
     let can_export = app.picker.is_some();
-    let mut item = |ui: &mut Ui, id: &str, label: &str| widgets::menu_item(app, ui, "piano.menu", id, label, true);
+    let has_range = app.session.view.piano.range.is_some();
+    for (id, label, command, params) in [
+        ("insertSpace", "Insert space", "pianoRoll.insertSpace", json!({})),
+        ("sliceAndInsertSpace", "Slice and insert space", "pianoRoll.insertSpace", json!({"slice": true})),
+        ("deleteSpace", "Delete space", "pianoRoll.deleteSpace", json!({})),
+    ] {
+        if widgets::menu_item(app, ui, "piano.menu", id, label, has_range) {
+            pick = Some(Pick::Time(command, params));
+        }
+    }
+    ui.separator();
     if can_export {
-        if item(ui, "exportMidi", "Export score as MIDI…") {
+        if menu_item(app, ui, "exportMidi", "Export score as MIDI…") {
             pick = Some(Pick::ExportMidi);
         }
         ui.separator();
     }
-    // The submenus' own entries, registered once the items have let go of the app.
-    let mut subs: Vec<(&str, &str, Response)> = Vec::new();
     let on_grid = json!({"grid": grid});
     for (id, label, command, params) in [
         ("quantize", "Quantize (Ctrl+Q)", "note.quantize", on_grid.clone()),
@@ -564,29 +591,30 @@ fn tools_menu(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
         ("chop", "Chop (Ctrl+U)", "note.chop", on_grid),
         ("glue", "Glue", "note.glue", json!({})),
     ] {
-        if item(ui, id, label) {
+        if menu_item(app, ui, id, label) {
             pick = Some(Pick::Run(command, params));
         }
     }
     let entry = widgets::sub_menu(ui, "Chord", |ui| {
         for (kind, _) in CHORDS {
-            if item(ui, &format!("chord.{kind}"), &title(kind)) {
+            if menu_item(app, ui, &format!("chord.{kind}"), &title(kind)) {
                 pick = Some(Pick::Run("note.chord", json!({"kind": kind})));
             }
         }
     });
-    subs.push(("piano.menu.chord", "Chord", entry));
+    tool_submenu(app, ui, "piano.menu.chord", "Chord", &entry);
     let entry = widgets::sub_menu(ui, "Flip", |ui| {
         for (axis, label) in [("time", "In time"), ("pitch", "In pitch")] {
-            if item(ui, &format!("flip.{axis}"), label) {
+            if menu_item(app, ui, &format!("flip.{axis}"), label) {
                 pick = Some(Pick::Run("note.flip", json!({"axis": axis})));
             }
         }
     });
-    subs.push(("piano.menu.flip", "Flip", entry));
+    tool_submenu(app, ui, "piano.menu.flip", "Flip", &entry);
     match scale {
         Some((root, kind)) => {
-            if item(ui, "scale", &format!("Limit to {} {}", NOTE_NAMES.get(usize::from(root)).copied().unwrap_or_default(), title(kind).to_lowercase())) {
+            let label = format!("Limit to {} {}", NOTE_NAMES.get(usize::from(root)).copied().unwrap_or_default(), title(kind).to_lowercase());
+            if menu_item(app, ui, "scale", &label) {
                 pick = Some(Pick::Run("note.limit", json!({"key": root, "scale": kind})));
             }
         }
@@ -607,39 +635,36 @@ fn tools_menu(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
         ("scaleLevels", ""),
         ("lfo", ""),
     ] {
-        pick = dialog_item(&mut item, ui, id, keys).or(pick);
+        pick = dialog_item(app, ui, id, keys).or(pick);
     }
     ui.separator();
     for (id, label, command) in
         [("mute", "Mute or unmute", "note.mute"), ("slide", "Slide on or off", "note.slide"), ("porta", "Portamento on or off", "note.porta")]
     {
-        if item(ui, id, label) {
+        if menu_item(app, ui, id, label) {
             pick = Some(Pick::Run(command, json!({})));
         }
     }
     let entry = widgets::sub_menu(ui, "Transpose", |ui| {
         for (.., semitones, id, label) in TRANSPOSE {
-            if item(ui, &format!("transpose.{id}"), label) {
+            if menu_item(app, ui, &format!("transpose.{id}"), label) {
                 pick = Some(Pick::Run("note.transpose", json!({"semitones": semitones})));
             }
         }
-        pick = dialog_item(&mut item, ui, "transpose", "").or(pick.take());
+        pick = dialog_item(app, ui, "transpose", "").or(pick.take());
     });
-    subs.push(("piano.menu.transpose", "Transpose", entry));
+    tool_submenu(app, ui, "piano.menu.transpose", "Transpose", &entry);
     for id in ["length", "fine"] {
-        pick = dialog_item(&mut item, ui, id, "").or(pick);
+        pick = dialog_item(app, ui, id, "").or(pick);
     }
-    if item(ui, "props", "Properties… (Alt+click a note)") {
+    if menu_item(app, ui, "props", "Properties… (Alt+click a note)") {
         pick = Some(Pick::Props);
     }
     ui.separator();
     for (id, label, picked) in [("selectAll", "Select all (Ctrl+A)", Pick::SelectAll), ("invertSelection", "Invert selection (Ctrl+I)", Pick::Invert)] {
-        if item(ui, id, label) {
+        if menu_item(app, ui, id, label) {
             pick = Some(picked);
         }
-    }
-    for (id, label, entry) in subs {
-        widgets::submenu(app, ui, id, label, &entry);
     }
     pick
 }
@@ -1684,16 +1709,15 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     p.text(corner.center(), Align2::CENTER_CENTER, label, font(10.5), t::TEXT());
     let mut shown = None;
     egui::Popup::menu(&resp).show(|ui| {
-        let mut item = |ui: &mut Ui, id: &str, label: &str| widgets::menu_item(app, ui, "piano.menu", id, label, true);
         for l in Lane::ALL {
             let (label, name) = l.names();
-            if item(ui, &format!("lane.{name}"), label) {
+            if menu_item(app, ui, &format!("lane.{name}"), label) {
                 shown = Some(l);
             }
         }
         ui.separator();
         for id in ["lfo", "scaleLevels"] {
-            pick = dialog_item(&mut item, ui, id, "").or(pick.take());
+            pick = dialog_item(app, ui, id, "").or(pick.take());
         }
     });
     app.piano.lane = shown.unwrap_or(kind);
@@ -1736,6 +1760,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 
     match pick {
         Some(Pick::Run(command, params)) => drop(app.note_tool(command, params)),
+        Some(Pick::Time(command, params)) => {
+            if app.exec(command, params).and_then(|result| result["removed"].as_u64()).unwrap_or(0) > 0 {
+                app.piano.selected.clear();
+            }
+        }
         // A dialog opens on the grid in use and on the level the lane shows, where its tool has those.
         Some(Pick::Dialog(id)) => pianotools::open(app, id, &json!({"grid": tool_grid, "len": tool_grid, "field": name})),
         Some(Pick::ExportMidi) => crate::export::piano_score(app),
@@ -1763,6 +1792,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use loopcraft_engine::views::Snap;
     use loopcraft_engine::{Session, View};
 
@@ -1794,6 +1824,13 @@ mod tests {
 
     fn click(h: &mut Harness<'_, LoopcraftApp>, id: &str) {
         click_at(h, rect_of(h, id).center(), Modifiers::NONE);
+    }
+
+    fn click_tool(h: &mut Harness<'_, LoopcraftApp>, label: &str) {
+        h.get_by_label(label).scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label(label).click();
+        h.run_steps(3);
     }
 
     /// Where `key` at `tick` is on the grid as the view starts out: a point a tick, key 84 in the top row.
@@ -2053,7 +2090,7 @@ mod tests {
         // Several notes: amounts to change them by, from the menu.
         h.state_mut().piano.selected = vec![0, 3];
         click(&mut h, "piano.tools");
-        click(&mut h, "piano.menu.props");
+        click_tool(&mut h, "Properties… (Alt+click a note)");
         let opened = h.state().session.view.piano.dialog.as_ref().map(|d| (d.tool.clone(), d.params["relative"].clone()));
         assert_eq!(opened, Some((PROPS_MANY.to_string(), json!(true))));
         click(&mut h, "piano.dialog.start.more");
@@ -2071,7 +2108,7 @@ mod tests {
         h.state_mut().piano.selected.clear();
         h.state_mut().session.view.piano.range = None;
         click(&mut h, "piano.tools");
-        click(&mut h, "piano.menu.dialog.thin");
+        click_tool(&mut h, "Thin out…");
         click(&mut h, "piano.dialog.go");
         assert_eq!((notes(&h).len(), h.state().session.view.piano.dialog.is_none()), (3, true));
 
@@ -2084,6 +2121,110 @@ mod tests {
         h.state_mut().exec("note.add", json!({"start": 960, "key": 72}));
         h.run_steps(1);
         assert!(notes(&h).len() == 3 && h.state().piano.selected.is_empty());
+    }
+
+    #[test]
+    fn tools_insert_and_remove_the_beat_selected_on_the_ruler() {
+        let mut h = harness();
+        for (start, len, key) in [(0, 192, 60), (192, 24, 64)] {
+            h.state_mut().exec("note.add", json!({"start": start, "len": len, "key": key}));
+        }
+        let before = notes(&h);
+        let ruler = rect_of(&h, "piano.ruler");
+        let at = |tick| pos2(ruler.left() + tick, ruler.center().y);
+        drag(&mut h, at(96.0), at(192.0));
+        assert_eq!(h.state().session.view.piano.range, Some((96, 192)));
+        click(&mut h, "piano.tools");
+        click(&mut h, "piano.menu.sliceAndInsertSpace");
+        let inserted = notes(&h);
+        assert_eq!(inserted, [(0, 96, 60), (288, 24, 64), (192, 96, 60)]);
+        click(&mut h, "piano.tools");
+        click(&mut h, "piano.menu.deleteSpace");
+        assert_eq!(notes(&h), [(0, 96, 60), (192, 24, 64), (96, 96, 60)]);
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(notes(&h), inserted);
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(notes(&h), before);
+        drag(&mut h, at(96.0), at(192.0));
+        click(&mut h, "piano.tools");
+        click(&mut h, "piano.menu.insertSpace");
+        assert_eq!(notes(&h), [(0, 192, 60), (288, 24, 64)]);
+    }
+
+    #[test]
+    fn deleting_space_clears_selection_when_a_note_takes_a_removed_index() {
+        let mut h = harness();
+        for start in [96, 192] {
+            h.state_mut().exec("note.add", json!({"start": start, "len": 24, "key": 72}));
+        }
+        h.run_steps(2);
+        click_cell(&mut h, 100.0, 72, Modifiers::NONE);
+        let ruler = rect_of(&h, "piano.ruler");
+        let at = |tick| pos2(ruler.left() + tick, ruler.center().y);
+        drag(&mut h, at(96.0), at(192.0));
+        assert_eq!(h.state().piano.selected, [0]);
+        click(&mut h, "piano.tools");
+        click(&mut h, "piano.menu.deleteSpace");
+        assert!(h.state().piano.selected.is_empty());
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!(notes(&h), [(96, 24, 72)]);
+    }
+
+    #[test]
+    fn tools_keyboard_navigation_follows_the_visible_order_at_both_window_heights() {
+        for height in [900.0, 600.0] {
+            let mut h = harness();
+            h.set_size(vec2(1024.0, height));
+            h.run_steps(3);
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("piano.tools")));
+            h.key_press(Key::Enter);
+            h.run_steps(4);
+            for (key, item) in [(Key::G, "glue"), (Key::ArrowDown, "chord"), (Key::ArrowDown, "flip"), (Key::End, "invertSelection"), (Key::F, "flip")] {
+                h.key_press(key);
+                h.run_steps(3);
+                let focused = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).expect("a menu entry has focus");
+                let rect = rect_of(&h, &format!("piano.menu.{item}"));
+                assert_eq!(focused.rect, rect, "{key:?} should focus {item} at height {height}");
+                assert!(h.ctx.content_rect().contains(rect.center()), "{item} should be in view");
+            }
+        }
+    }
+
+    #[test]
+    fn short_windows_can_scroll_from_the_first_tool_to_the_last() {
+        for (height, context_menu) in [(800.0, false), (600.0, true)] {
+            let mut h = harness();
+            h.set_size(vec2(1024.0, height));
+            h.state_mut().picker = Some(Box::new(|_| None));
+            h.state_mut().exec("note.add", json!({"start": 96, "len": 24, "key": 72}));
+            h.state_mut().session.view.piano.range = Some((0, 96));
+            h.run_steps(3);
+            if context_menu {
+                let pos = rect_of(&h, "piano.grid").center();
+                h.event(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+                }
+                h.run_steps(3);
+            } else {
+                click(&mut h, "piano.tools");
+            }
+            let first = rect_of(&h, "piano.menu.insertSpace").center();
+            let screen = h.ctx.content_rect();
+            assert!(screen.contains(first));
+            h.event(egui::Event::PointerMoved(first));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -1000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            });
+            h.run_steps(12);
+            assert!(screen.contains(rect_of(&h, "piano.menu.invertSelection").center()));
+            click(&mut h, "piano.menu.invertSelection");
+            assert_eq!(h.state().piano.selected, [0]);
+        }
     }
 
     #[test]
@@ -2186,7 +2327,7 @@ mod tests {
         // The note tools flip the selection.
         h.state_mut().piano.selected = vec![0];
         click(&mut h, "piano.tools");
-        click(&mut h, "piano.menu.porta");
+        click_tool(&mut h, "Portamento on or off");
         assert_eq!(porta(&h).first(), Some(&false));
         assert_eq!(h.state().session.history().0.last(), Some(&"Portamento notes"));
         // Slide, next to Porta, draws slide notes; the two take over from each other.

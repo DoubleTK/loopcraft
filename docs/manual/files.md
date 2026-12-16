@@ -127,7 +127,8 @@ after it, ending `_unpacked`) and opens the project unsaved: save it where you w
 ![The MIDI import dialog on a file of nine tracks, set to add them to the project in patterns of four bars](images/midi-import-dialog.png)
 
 The line at the top says what the file holds: tracks, notes, length, tempo and time signature. (A
-click on a MIDI file in the browser shows the same line in the hint bar.)
+click on a MIDI file in the browser shows the same line in the hint bar, and plays the file through
+a preview tone.)
 
 | Option | Choices | Notes |
 |---|---|---|
