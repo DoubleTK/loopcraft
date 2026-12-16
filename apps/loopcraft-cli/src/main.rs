@@ -200,10 +200,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
                 },
             };
             // Where `file.save` will write: it adds the extension to a path that has none.
-            let save = args.value("--save").map(|path| match std::path::Path::new(path).extension() {
-                Some(_) => path.to_string(),
-                None => format!("{path}.{}", loopcraft_engine::PROJECT_EXTENSION),
-            });
+            let save = args.value("--save").map(save_path).transpose()?;
             let root = match args.number("--root")? {
                 None => 45,
                 Some(r) if r.fract() == 0.0 && (0.0..=127.0).contains(&r) => r as u8,
@@ -223,9 +220,20 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
                     }
                 }
             }
+            // The exporter stages each file at `<out>.<n>.tmp` before renaming it.
+            if let Some(out) = args.value("--bounce") {
+                for (name, path) in &inputs {
+                    if is_staging_of(path, out) {
+                        return Err(format!("{name} '{path}' is where --bounce '{out}' is staged: pick another path"));
+                    }
+                }
+            }
             let mut session = Session::default();
             if let Some(p) = project {
-                session.execute("file.open", &json!({"path": p})).map_err(|e| e.to_string())?;
+                let opened = session.execute("file.open", &json!({"path": p})).map_err(|e| e.to_string())?;
+                for warning in opened["warnings"].as_array().into_iter().flatten() {
+                    eprintln!("warning: {}", warning.as_str().unwrap_or_default());
+                }
             }
             let quiet = args.has("--quiet");
             if script {
@@ -390,6 +398,56 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Where `file.save` writes `path`: it adds the project extension to a path that has none.
+/// Refuses what would make that addition land somewhere else (an empty path, a folder, a
+/// path ending in a separator, which `file.save` would extend a second time).
+fn save_path(path: &str) -> Result<String, String> {
+    let bad = || format!("--save needs a project file name, not '{path}'");
+    if path.is_empty() || path.ends_with(['/', '\\']) {
+        return Err(bad());
+    }
+    let full = match std::path::Path::new(path).extension() {
+        Some(_) => path.to_string(),
+        None => format!("{path}.{}", loopcraft_engine::PROJECT_EXTENSION),
+    };
+    // What `file.save` will do with the path given to it must be a no-op.
+    if std::path::Path::new(&full).extension().is_none() || std::path::Path::new(&full).is_dir() {
+        return Err(bad());
+    }
+    Ok(full)
+}
+
+/// Whether `input` is, or could be, a file the exporter stages `out` at (`<out>.<n>.tmp`):
+/// by name, or as an existing staging file linked to `input`.
+fn is_staging_of(input: &str, out: &str) -> bool {
+    let out_path = std::path::Path::new(out);
+    let Some(out_name) = out_path.file_name().and_then(|n| n.to_str()) else { return false };
+    let staged = |name: &str| {
+        name.strip_prefix(out_name)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let folder = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let input_path = std::path::Path::new(input);
+    let input_name = input_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let input_folder = match input_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    if staged(input_name) && same_file(&input_folder.join("x").to_string_lossy(), &folder.join("x").to_string_lossy()) {
+        return true;
+    }
+    std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_name().to_str().is_some_and(staged) && same_file(&entry.path().to_string_lossy(), input))
+}
+
 /// Whether two paths name one file: for files that exist, by what they are on disk (links of either
 /// kind included); else by path, with the folder's links resolved and case ignored where file
 /// systems usually do.
@@ -447,6 +505,36 @@ mod tests {
         std::fs::hard_link(sheet.as_ref(), &link).unwrap();
         assert!(call(&format!("score {sheet} --emit {}", link.to_string_lossy())).unwrap_err().contains("same file"));
         assert_eq!(std::fs::read_to_string(sheet.as_ref()).unwrap(), text, "the sheet is untouched");
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn save_paths_land_where_they_are_checked() {
+        assert_eq!(save_path("song").unwrap(), format!("song.{}", loopcraft_engine::PROJECT_EXTENSION));
+        assert_eq!(save_path("a/song.loopproj").unwrap(), "a/song.loopproj");
+        for bad in ["", "output/", "output\\"] {
+            assert!(save_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn bounce_staging_never_replaces_inputs() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-cli-staging-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = r#"{"bpm":120,"beats_per_bar":4,"shots":[{"name":"a","bars":1}]}"#;
+        let sheet = dir.join("cue.wav.0.tmp");
+        std::fs::write(&sheet, text).unwrap();
+        let out = dir.join("cue.wav").to_string_lossy().into_owned();
+        let err = call(&format!("score --from-tempo {} --bounce {out}", sheet.to_string_lossy())).unwrap_err();
+        assert!(err.contains("staged"), "{err}");
+        // A staging file linked to a normally named input.
+        let named = dir.join("named.tempo.json");
+        std::fs::write(&named, text).unwrap();
+        std::fs::hard_link(&named, dir.join("o.wav.3.tmp")).unwrap();
+        let out = dir.join("o.wav").to_string_lossy().into_owned();
+        let err = call(&format!("score {} --bounce {out}", named.to_string_lossy())).unwrap_err();
+        assert!(err.contains("staged"), "{err}");
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), text, "the sheet is untouched");
         drop(std::fs::remove_dir_all(dir));
     }
 
