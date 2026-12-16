@@ -371,6 +371,12 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         s.live.release_key();
     } else {
         s.live.held = s.live.held.saturating_add(1);
+        // A key down is input to the take, whenever (or whether) its note is written: the armed
+        // channel no longer stands in for a silent pass.
+        if let (Some(pass), Some(ch)) = (&mut s.live.pass, s.project.channels.get(channel)) {
+            pass.channel = None;
+            pass.played.insert(ch.id);
+        }
         if s.live.armed {
             let playing = s.with_renderer(|r| {
                 r.go();
@@ -469,7 +475,9 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
     {
         s.last_drag = None;
         let song = flag(p, "song").unwrap_or(false).then(|| SongTake::new(&before, pattern, from));
-        let channel = s.project.channels.get(index(p, "channel", s.channel)?).map(|ch| ch.id);
+        // A song take while the audio input is recorded replaces notes only on the channels played.
+        let silent = !(song.is_some() && s.record_audio);
+        let channel = s.project.channels.get(index(p, "channel", s.channel)?).map(|ch| ch.id).filter(|_| silent);
         *open = Some(Pass { from, pattern: Some(pattern), channel, played: BTreeSet::new(), old: note_counts(&before, pattern), before: None, song });
     }
     if p.get("key").is_some() {
@@ -852,6 +860,30 @@ mod tests {
         run(&mut s, "channel.remove", json!({"channel": 1}));
         take(&mut s, json!({"to": 864}));
         assert_eq!(notes_of(&s, &json!({"channel": 0})).iter().map(|n| n.key).collect::<Vec<_>>(), [60]);
+    }
+
+    #[test]
+    fn a_key_down_on_another_channel_keeps_the_armed_channels_notes() {
+        let keys = |s: &Session| notes_of(s, &json!({"channel": 0})).iter().map(|n| n.key).collect::<Vec<_>>();
+        for removed in [false, true] {
+            let mut s = armed(&[(0, 60)]);
+            run(&mut s, "playlist.addClip", json!({"start": 768}));
+            run(&mut s, "options.blendNotes", json!({"on": false}));
+            take(&mut s, json!({"from": 768, "song": true}));
+            run(&mut s, "channel.select", json!({"channel": 1}));
+            run(&mut s, "record.key", json!({"key": 64}));
+            if removed {
+                // Its channel goes while the key is held: no note of it is ever written.
+                run(&mut s, "channel.remove", json!({"channel": 1}));
+                take(&mut s, json!({"to": 864}));
+            } else {
+                // Its note is rounded into the next lap: the lap it was played in closes first.
+                take(&mut s, json!({"from": 768, "to": 1536}));
+                take(&mut s, json!({"channel": 1, "start": 768, "key": 64}));
+                take(&mut s, json!({"to": 864}));
+            }
+            assert_eq!(keys(&s), [60], "removed: {removed}");
+        }
     }
 
     #[test]

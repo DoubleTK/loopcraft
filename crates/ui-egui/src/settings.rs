@@ -64,8 +64,8 @@ pub(crate) struct State {
     scripts: Option<(f64, Vec<String>)>,
     /// Seconds between recovery copies.
     pub autosave_secs: f64,
-    /// The test tone that is sounding: when to end it, and its channel.
-    tone: Option<(f64, usize)>,
+    /// The test tone that is sounding: when to end it, and its channel's ID.
+    tone: Option<(f64, u32)>,
     /// The number whose display is being dragged (the default tempo, the recording offset);
     /// written to its setting on release.
     number_drag: Option<f64>,
@@ -428,9 +428,12 @@ fn text_in_window(native: Option<f32>, reading: f64, now: f64, scale: &mut Windo
 /// Applies the preferences when they have changed (interface scale, high contrast and reduce
 /// motion through [`follow`]), and ends a test tone that has run its time.
 fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
-    if let Some((_, channel)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
+    if let Some((_, id)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
         app.settings.tone = None;
-        app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
+        // Its channel may have moved in the rack since (one that is gone took its note with it).
+        if let Some(channel) = app.session.project.channels.iter().position(|ch| ch.id == id) {
+            app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
+        }
     }
     if let Some(opened) = app.settings.host.as_mut().and_then(|host| host.poll()) {
         if let Err(e) = &opened {
@@ -674,8 +677,10 @@ fn audio(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
         && !sounding
     {
         let channel = app.session.channel;
-        if app.exec("channel.noteOn", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY})).is_some() {
-            app.settings.tone = Some((app.now + TONE, channel));
+        if let Some(id) = app.session.project.channels.get(channel).map(|ch| ch.id)
+            && app.exec("channel.noteOn", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY})).is_some()
+        {
+            app.settings.tone = Some((app.now + TONE, id));
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TONE));
         }
     }
@@ -1680,12 +1685,23 @@ mod tests {
         assert_eq!(calls.borrow().len(), 2);
         assert!(app.status.contains("No audio: no such device") && matches!(app.settings.opened, Some(Err(_))));
 
-        // The test tone ends by itself.
-        app.exec("channel.noteOn", json!({"key": loopcraft_project::ROOT_KEY}));
-        app.settings.tone = Some((1.0, 0));
+        // The test tone ends by itself: on its own channel, which the rack moved meanwhile, while
+        // the song plays on.
+        app.exec("channel.add", json!({"kind": "triple-osc", "at": 0}));
+        app.exec("transport.play", json!({}));
+        app.exec("channel.noteOn", json!({"channel": 0, "key": loopcraft_project::ROOT_KEY}));
+        app.settings.tone = Some((1.0, app.session.project.channels[0].id));
+        app.exec("channel.moveDown", json!({"channel": 0}));
         app.now = 2.0;
         sync(&mut app, &ctx);
         assert!(app.settings.tone.is_none());
+        let heard = app.session.with_renderer(|r| {
+            for _ in 0..20 {
+                r.render(&mut vec![0.0; 9600]);
+            }
+            (r.playing, r.voice_count())
+        });
+        assert_eq!(heard, (true, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

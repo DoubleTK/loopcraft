@@ -72,7 +72,8 @@ the notes and clips to their state before the take.
 The take stays in the pattern selected when recording began, even if you move it in the pattern
 list. Removing that pattern, using Undo or Redo, or opening another project ends the active take.
 Held notes follow their channel when you reorder the rack. With Blend off, switching channels
-before Stop keeps replacement on the channels you played. Seeking ends held notes at the position
+before Stop keeps replacement on the channels you played. While **Record audio input** is on, a
+pass where you play no keys leaves the notes as they are. Seeking ends held notes at the position
 you left.
 
 A note that snaps to the end of a loop lands at the start of the next lap if recording continues

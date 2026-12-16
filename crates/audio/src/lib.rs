@@ -1069,31 +1069,36 @@ impl Renderer {
     pub fn note_off(&mut self, channel: usize, key: u8) {
         let Some(ch) = self.project.channels.get(channel) else { return };
         let played = Some((ch.id, key));
+        self.let_go(|held| held == played);
+    }
+
+    /// Ends the notes of the keys `held` picks (a player's channel ID and key).
+    fn let_go(&mut self, held: impl Fn(Option<(u32, u8)>) -> bool) {
         // Its notes still to start (an arpeggio's, an echo's) never do; those that sound, held or
         // an arpeggio's step that had longer to go, end here: on a hosted instrument as on the
         // built-in ones, and for the Envelope Controllers alike. A hosted instrument is let go of
         // only the notes it was handed: one it has not been (its time came while it was busy) is
         // never handed to it.
         self.pending.retain_mut(|p| {
-            if p.played != played {
+            if !held(p.played) {
                 return true;
             }
             p.gate = p.gate.min((-p.on).max(0.0));
             p.started
         });
         self.gates.retain_mut(|g| {
-            if g.played != played {
+            if !held(g.played) {
                 return true;
             }
             g.off = g.off.min(0.0);
             g.on < 0.0 && g.on < g.end()
         });
         // What its arpeggio and echoes had still to play goes with it.
-        self.retain_voices(|v| v.played != played || v.delay == 0);
-        self.waiting.retain(|w| w.played != played);
+        self.retain_voices(|v| !held(v.played) || v.delay == 0);
+        self.waiting.retain(|w| !held(w.played));
         // Cancel its pending legato notes before they can start a replacement voice.
-        self.handoffs.retain(|h| h.note.is_none_or(|again| again.played != played));
-        for v in self.voices.iter_mut().filter(|v| v.played == played && v.gate.is_infinite()) {
+        self.handoffs.retain(|h| h.note.is_none_or(|again| !held(again.played)));
+        for v in self.voices.iter_mut().filter(|v| held(v.played) && v.gate.is_infinite()) {
             v.release(false);
         }
     }

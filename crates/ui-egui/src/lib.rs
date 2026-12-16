@@ -3854,6 +3854,28 @@ mod tests {
         assert!(!app.transport.playing && app.transport.tick == f64::from(2 * STEP));
     }
 
+    #[test]
+    fn recording_audio_alone_leaves_the_notes_under_the_playhead() {
+        for opens in [true, false] {
+            let (app, dir) = app("audio-only");
+            let mut app = app.with_audio_recorder(Box::new(Input(opens, Default::default(), None)));
+            app.exec("note.add", json!({"key": 60, "start": 0}));
+            app.exec("playlist.addClip", json!({"start": 0}));
+            app.exec("options.blendNotes", json!({"on": false}));
+            app.exec("tools.recordAudio", json!({}));
+            advance(&mut app, 0);
+            app.record_audio();
+            assert_eq!(app.take.is_some(), opens);
+            advance(&mut app, 12000);
+            app.record_audio();
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            app.record_audio();
+            assert_eq!(notes(&app), [(0, 60, STEP)], "input opened: {opens}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// Record armed, the option on, and the transport as given: one frame of the recording logic.
     fn frame(app: &mut LoopcraftApp, playing: bool) {
         app.recording = true;
