@@ -51,10 +51,11 @@ pub fn parse_jsonl(text: &str, source: &str) -> Result<Vec<(usize, Step)>, Strin
         }
         let v: Value = serde_json::from_str(line).map_err(|e| format!("{source}:{}: not JSON: {e}", i + 1))?;
         let id = v["id"].as_str().ok_or_else(|| format!("{source}:{}: needs a string \"id\"", i + 1))?;
-        let params = match &v["params"] {
-            Value::Null => json!({}),
-            Value::Object(_) => v["params"].clone(),
-            _ => return Err(format!("{source}:{}: \"params\" must be an object", i + 1)),
+        // Left out means `{}`; given, it must be an object (`null` included, as a LoopCraft script has it).
+        let params = match v.get("params") {
+            None => json!({}),
+            Some(Value::Object(o)) => Value::Object(o.clone()),
+            Some(_) => return Err(format!("{source}:{}: \"params\" must be an object", i + 1)),
         };
         steps.push((i + 1, Step::new(id, params)));
     }
@@ -381,7 +382,7 @@ mod tests {
         assert_eq!(steps[0].0, 3);
         assert_eq!(steps[1].1.params, json!({}));
         assert!(parse_jsonl("{\"params\":{}}", "t").is_err());
-        for bad in ["\"copy.loopproj\"", "[1]", "3", "true"] {
+        for bad in ["\"copy.loopproj\"", "[1]", "3", "true", "null"] {
             let err = parse_jsonl(&format!("{{\"id\":\"file.saveAs\",\"params\":{bad}}}"), "t").unwrap_err();
             assert!(err.contains("must be an object"), "{err}");
         }

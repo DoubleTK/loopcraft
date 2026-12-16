@@ -143,10 +143,7 @@ fn open(args: &Args) -> Result<Session, String> {
     if args.has("--demo") {
         session.execute("file.openDemo", &json!({"name": args.value("--demo")})).map_err(|e| e.to_string())?;
     } else if let Some(path) = args.positional.first() {
-        let opened = session.execute("file.open", &json!({"path": path})).map_err(|e| e.to_string())?;
-        for warning in opened["warnings"].as_array().into_iter().flatten() {
-            eprintln!("warning: {}", warning.as_str().unwrap_or_default());
-        }
+        open_project(&mut session, path, &mut std::io::stderr())?;
     }
     Ok(session)
 }
@@ -222,7 +219,10 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             }
             // The exporter stages each file at `<out>.<n>.tmp` before renaming it.
             if let Some(out) = args.value("--bounce") {
-                for (name, path) in &inputs {
+                if let Some(stale) = staging_files(out).first() {
+                    return Err(format!("'{stale}' is in the way of --bounce '{out}' (it is staged there): move it or pick another path"));
+                }
+                for (name, path) in inputs.iter().chain(outputs.iter().filter(|(n, _)| *n != "--bounce")) {
                     if is_staging_of(path, out) {
                         return Err(format!("{name} '{path}' is where --bounce '{out}' is staged: pick another path"));
                     }
@@ -230,10 +230,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             }
             let mut session = Session::default();
             if let Some(p) = project {
-                let opened = session.execute("file.open", &json!({"path": p})).map_err(|e| e.to_string())?;
-                for warning in opened["warnings"].as_array().into_iter().flatten() {
-                    eprintln!("warning: {}", warning.as_str().unwrap_or_default());
-                }
+                open_project(&mut session, p, &mut std::io::stderr())?;
             }
             let quiet = args.has("--quiet");
             if script {
@@ -417,35 +414,55 @@ fn save_path(path: &str) -> Result<String, String> {
     Ok(full)
 }
 
-/// Whether `input` is, or could be, a file the exporter stages `out` at (`<out>.<n>.tmp`):
-/// by name, or as an existing staging file linked to `input`.
-fn is_staging_of(input: &str, out: &str) -> bool {
-    let out_path = std::path::Path::new(out);
-    let Some(out_name) = out_path.file_name().and_then(|n| n.to_str()) else { return false };
-    let staged = |name: &str| {
-        name.strip_prefix(out_name)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .and_then(|rest| rest.strip_suffix(".tmp"))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let folder = match out_path.parent() {
+/// Whether `name` is a file name the exporter stages `out_name` at (`<out>.<n>.tmp`), with
+/// case ignored where file systems usually do.
+fn is_staging_name(name: &str, out_name: &str) -> bool {
+    let fold = |t: &str| if cfg!(any(windows, target_os = "macos")) { t.to_lowercase() } else { t.to_string() };
+    let (name, out_name) = (fold(name), fold(out_name));
+    name.strip_prefix(&out_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn folder_of(path: &std::path::Path) -> std::path::PathBuf {
+    match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::path::PathBuf::from("."),
-    };
-    let input_path = std::path::Path::new(input);
-    let input_name = input_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let input_folder = match input_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    };
-    if staged(input_name) && same_file(&input_folder.join("x").to_string_lossy(), &folder.join("x").to_string_lossy()) {
-        return true;
     }
-    std::fs::read_dir(&folder)
+}
+
+/// The files already at a place the exporter would stage `out` (`<out>.<n>.tmp`): it writes over
+/// them, so none may be there.
+fn staging_files(out: &str) -> Vec<String> {
+    let out_path = std::path::Path::new(out);
+    let Some(out_name) = out_path.file_name().and_then(|n| n.to_str()) else { return Vec::new() };
+    std::fs::read_dir(folder_of(out_path))
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| entry.file_name().to_str().is_some_and(staged) && same_file(&entry.path().to_string_lossy(), input))
+        .filter(|entry| entry.file_name().to_str().is_some_and(|n| is_staging_name(n, out_name)))
+        .map(|entry| entry.path().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Whether `path` (an input or another output) names a place the exporter stages `out` at.
+fn is_staging_of(path: &str, out: &str) -> bool {
+    let (path, out_path) = (std::path::Path::new(path), std::path::Path::new(out));
+    let (Some(name), Some(out_name)) = (path.file_name().and_then(|n| n.to_str()), out_path.file_name().and_then(|n| n.to_str())) else {
+        return false;
+    };
+    let here = |p: &std::path::Path| folder_of(p).join("x").to_string_lossy().into_owned();
+    is_staging_name(name, out_name) && same_file(&here(path), &here(out_path))
+}
+
+/// Opens a project, writing what `file.open` warns of (missing samples, repairs) to `warn`.
+fn open_project(session: &mut Session, path: &str, warn: &mut impl Write) -> Result<(), String> {
+    let opened = session.execute("file.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+    for warning in opened["warnings"].as_array().into_iter().flatten() {
+        let _ = writeln!(warn, "warning: {}", warning.as_str().unwrap_or_default());
+    }
+    Ok(())
 }
 
 /// Whether two paths name one file: for files that exist, by what they are on disk (links of either
@@ -535,6 +552,30 @@ mod tests {
         let err = call(&format!("score {} --bounce {out}", named.to_string_lossy())).unwrap_err();
         assert!(err.contains("staged"), "{err}");
         assert_eq!(std::fs::read_to_string(&named).unwrap(), text, "the sheet is untouched");
+        // Another output at the staging place, and the case of a name.
+        let fresh = dir.join("f.wav").to_string_lossy().into_owned();
+        let err = call(&format!("score {} --emit {fresh}.0.tmp --bounce {fresh}", named.to_string_lossy())).unwrap_err();
+        assert!(err.contains("staged"), "{err}");
+        if cfg!(windows) {
+            std::fs::write(dir.join("UP.WAV.0.TMP"), text).unwrap();
+            let err = call(&format!("score {} --bounce {}", named.to_string_lossy(), dir.join("up.wav").to_string_lossy())).unwrap_err();
+            assert!(err.contains("staged"), "{err}");
+        }
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn project_warnings_are_reported() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-cli-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (missing, project) = (dir.join("gone.wav"), dir.join("song.loopproj"));
+        let mut session = Session::default();
+        session.execute("channel.add", &json!({"kind": "sampler", "sample": missing.to_string_lossy()})).unwrap();
+        session.execute("file.save", &json!({"path": project.to_string_lossy()})).unwrap();
+        let mut warned = Vec::new();
+        open_project(&mut Session::default(), &project.to_string_lossy(), &mut warned).unwrap();
+        let warned = String::from_utf8(warned).unwrap();
+        assert!(warned.starts_with("warning: ") && warned.contains("gone.wav"), "{warned}");
         drop(std::fs::remove_dir_all(dir));
     }
 
