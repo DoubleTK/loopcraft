@@ -154,9 +154,13 @@ impl Marker {
 impl Project {
     /// The bar map of the song as it stands. Built on each call: keep it for the frame or block.
     pub fn bars(&self) -> Bars {
-        let mut bars =
-            Bars { base: Section::new(0, 0, self.beats_per_bar, if BEAT_UNITS.contains(&self.beat_unit) { self.beat_unit } else { 4 }), changes: Vec::new() };
-        for marker in self.markers.iter().filter(|m| m.kind == MarkerKind::Signature) {
+        self.bars_for(&self.markers)
+    }
+
+    /// The bar map for one arrangement's markers in the project's base signature.
+    pub fn bars_for(&self, markers: &[Marker]) -> Bars {
+        let mut bars = Bars { base: Section::new(0, 0, self.beats_per_bar, self.beat_unit), changes: Vec::new() };
+        for marker in markers.iter().filter(|m| m.kind == MarkerKind::Signature) {
             // A marker off the bar line (a file not yet repaired) counts from the next one.
             let last = bars.last();
             let section = last.then(last.ceil(marker.tick), marker);

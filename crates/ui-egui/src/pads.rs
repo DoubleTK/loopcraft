@@ -26,7 +26,7 @@ const SOFTEST: f32 = 0.25;
 
 /// The pad the window shows the sample and the settings of: the one last touched.
 pub(crate) fn selected(ui: &Ui, tag: &str) -> usize {
-    ui.data(|d| d.get_temp::<usize>(egui::Id::new((tag, "pad")))).unwrap_or(0).min(dp::PADS - 1)
+    ui.data(|d| d.get_temp::<usize>(egui::Id::unique((tag, "pad")))).unwrap_or(0).min(dp::PADS - 1)
 }
 
 /// The parameters the knobs show: the pad's own, then the kit's.
@@ -92,13 +92,13 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
     let p = ui.painter().clone();
     let project = app.session.project.clone();
     let lit = sounding(app, &project, channel, project.channels.get(channel).map_or(0, |c| c.id));
-    let (chosen, copied_at, struck_at) = (selected(ui, tag), egui::Id::new((tag, "copied")), egui::Id::new((tag, "struck")));
+    let (chosen, copied_at, struck_at) = (selected(ui, tag), egui::Id::unique((tag, "copied")), egui::Id::unique((tag, "struck")));
     let copied = ui.data(|d| d.get_temp::<usize>(copied_at));
     let names: Vec<String> = (0..dp::PADS).map(|pad| dp::label(plugin, pad)).collect();
     // What the pointer does this frame: the pad it holds down and how hard, the pad it touched, and what a menu asked for.
     let (mut struck, mut touched, mut asked): (Option<(u8, f32)>, Option<usize>, Option<(&'static str, Value)>) = (None, None, None);
     // To the keyboard the pads are one Tab stop: the arrows go from pad to pad, Enter and Space strike.
-    let grid = egui::Id::new((tag, "pads"));
+    let grid = egui::Id::unique((tag, "pads"));
     let keyed = ui.input(|i| i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
     for (pad, name) in names.iter().enumerate() {
         // Numbered from the bottom left, row by row, as drum pads are.
@@ -182,7 +182,7 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
         });
     }
     if let Some(pad) = touched {
-        ui.data_mut(|d| d.insert_temp(egui::Id::new((tag, "pad")), pad));
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique((tag, "pad")), pad));
     }
     // The pad under the pointer is a held key: it goes down once and comes up when let go.
     let was = ui.data(|d| d.get_temp::<u8>(struck_at));
@@ -342,8 +342,8 @@ mod tests {
     #[test]
     fn the_pads_are_one_tab_stop_walked_by_the_arrows_and_struck_by_enter() {
         let (mut rig, channel, tag) = rig();
-        let on = |rig: &Rig| (0..dp::PADS).find(|pad| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::new(format!("{tag}.pad{pad}"))));
-        rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(format!("{tag}.pad0"))));
+        let on = |rig: &Rig| (0..dp::PADS).find(|pad| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(format!("{tag}.pad{pad}"))));
+        rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(format!("{tag}.pad0"))));
         rig.frames(3);
         // Right is the pad beside it, Up the one above (four on); at the edge an arrow stays.
         for (key, pad) in [("ArrowRight", 1), ("ArrowUp", 5), ("ArrowLeft", 4), ("ArrowLeft", 4), ("ArrowDown", 0), ("ArrowDown", 0), ("ArrowUp", 4)] {

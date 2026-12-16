@@ -27,7 +27,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         return;
     }
     let at = workspace.min + vec2(120.0, 90.0);
-    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::new("surface"), "Control creator", at, workspace, frame, body);
+    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::unique("surface"), "Control creator", at, workspace, frame, body);
 }
 
 fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
@@ -85,7 +85,7 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
             // While it is dragged the knob goes from where the drag has taken it, not from where its
             // parameter landed: a parameter of choices rounds every move, and a drag made of moves
             // smaller than half a choice would otherwise never get to the next one.
-            let (held, widget) = (egui::Id::new(&id).with("held"), egui::Id::new(&id));
+            let (held, widget) = (egui::Id::unique(&id).with("held"), egui::Id::unique(&id));
             let dragged = ui.ctx().is_being_dragged(widget);
             if !dragged {
                 ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(held));
@@ -318,7 +318,7 @@ mod tests {
         h.run_steps(3);
         let press = |h: &mut Harness<'_>, id: &str, key: egui::Key, times: usize| {
             // The control takes the keyboard, as Tab brings it there.
-            h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(id)));
             h.run_steps(2);
             for _ in 0..times {
                 h.key_press(key);

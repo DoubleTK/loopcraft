@@ -238,6 +238,7 @@ impl Report {
                 self.float(&mut note.fine, (-100.0, 100.0), 0.0, "a note's fine pitch out of its range was brought into it");
                 self.float(&mut note.cutoff, (-1.0, 1.0), 0.0, "a note's filter cutoff out of its range was brought into it");
                 self.float(&mut note.resonance, (-1.0, 1.0), 0.0, "a note's filter resonance out of its range was brought into it");
+                self.float(&mut note.release, (-1.0, 1.0), 0.0, "a note's release out of its range was brought into it");
             }
         }
     }
@@ -361,9 +362,17 @@ impl Project {
     /// arrangement to. `places` are where the automation clips that stay went, by their old place.
     fn playlist(&mut self, r: &mut Report, places: &[Option<usize>], ids: &BTreeSet<u32>) {
         r.cap(&mut self.tracks, MAX_TRACKS, "a playlist track past the most a project holds was dropped");
+        let inserts = self.mixer.len();
         for track in &mut self.tracks {
             r.float(&mut track.height, TRACK_HEIGHT, TRACK_H, "a playlist track's height out of its range was brought into it");
+            if track.insert.take_if(|insert| *insert >= inserts).is_some() {
+                r.say("a playlist track linked to a mixer track that is not there was unlinked", 1);
+            }
         }
+        r.say(
+            "a group of playlist tracks that had none, apart from its others, or the id of another was repaired",
+            crate::settle_groups(&mut self.tracks, &mut self.track_groups),
+        );
         let (tracks, patterns) = (self.tracks.len(), self.patterns.len());
         for clip in &mut self.clips {
             if let ClipSource::Automation { index } = &mut clip.source {
@@ -481,6 +490,7 @@ mod tests {
             tracks: vec![crate::Track::default(); 2],
             clips: vec![clip(0, 0), clip(1, 9), clip(5, 0)],
             markers: vec![marker(900, MarkerKind::Jump, u32::MAX), marker(10, MarkerKind::Pause, 7)],
+            ..Arrangement::default()
         };
         let mut p = Project { arrangements: vec![Arrangement { name: "A".into(), ..stored.clone() }, stored], arrangement: 7, ..Project::default() };
         let said = p.sanitise();
@@ -517,6 +527,22 @@ mod tests {
         assert!(saved.contains(r#"{"type":"send-level","insert":1,"to":3}"#) && !saved.contains(r#""send":"#), "{saved}");
         let mut again: Project = serde_json::from_str(&saved).unwrap();
         assert_eq!((again.sanitise(), &again), (Vec::new(), &p));
+    }
+
+    #[test]
+    fn a_playlist_track_linked_to_a_mixer_track_that_is_not_there_is_unlinked() {
+        let mut p = Project::default();
+        let last = p.mixer.len() - 1;
+        p.tracks[0].insert = Some(last);
+        p.tracks[1].insert = Some(last + 1);
+        let linked = crate::Track { insert: Some(999), ..crate::Track::default() };
+        p.arrangements.push(Arrangement { name: "B".into(), tracks: vec![linked], ..Arrangement::default() });
+        assert_eq!(p.sanitise(), ["a playlist track linked to a mixer track that is not there was unlinked (2 times)"]);
+        let links = |tracks: &[crate::Track]| tracks.iter().map(|track| track.insert).collect::<Vec<_>>();
+        assert_eq!((links(&p.tracks[..2]), links(&p.arrangements[1].tracks)), (vec![Some(last), None], vec![None]));
+        // Only a linked track writes the link.
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["tracks"].as_array().unwrap().iter().filter(|track| track.get("insert").is_some()).count(), 1);
     }
 
     #[test]

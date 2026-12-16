@@ -3,8 +3,8 @@
 
 use loopcraft_audio::ticks_to_secs;
 use loopcraft_project::{
-    AutoPoint, AutomationClip, Channel, ChannelSettings, Clip, ClipSource, EffectSlot, Insert, MASTER_PITCH, MAX_TICK, Note, Pattern, Plugin, PluginKind,
-    Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track,
+    AudioProps, AutoPoint, AutomationClip, Channel, ChannelSettings, Clip, ClipSource, EffectSlot, Insert, MASTER_PITCH, MAX_TICK, Note, Pattern, Plugin,
+    PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track,
 };
 use serde_json::{Value, json};
 
@@ -23,8 +23,16 @@ pub struct Command {
     pub params: &'static str,
     /// Whether a project change made by this command is an undo step.
     pub history: bool,
+    /// Where the shortcut works: empty for everywhere, else only while that place has the keyboard
+    /// ([`PLAYLIST_GRID`]). There the place runs the command itself, with what it knows (its
+    /// cursor); a shortcut only clashes with the shortcuts of commands of the same place.
+    pub scope: &'static str,
     pub run: fn(&mut Session, &Value) -> Result<Value>,
 }
+
+/// The scope of the commands whose shortcuts work on the playlist's grid while its keyboard cursor
+/// is there.
+pub const PLAYLIST_GRID: &str = "playlist.grid";
 
 pub(crate) const fn cmd(
     id: &'static str,
@@ -34,11 +42,17 @@ pub(crate) const fn cmd(
     params: &'static str,
     run: fn(&mut Session, &Value) -> Result<Value>,
 ) -> Command {
-    Command { id, label, menu, shortcut, params, history: true, run }
+    Command { id, label, menu, shortcut, params, history: true, scope: "", run }
 }
 
 pub(crate) const fn no_history(mut c: Command) -> Command {
     c.history = false;
+    c
+}
+
+/// A command whose shortcut works only in `scope` (see [`Command::scope`]).
+pub(crate) const fn scoped(scope: &'static str, mut c: Command) -> Command {
+    c.scope = scope;
     c
 }
 
@@ -49,7 +63,7 @@ pub const CORE: &[Command] = &[
         "Empty project",
         "File/New from template/Empty",
         "",
-        "template? (basic, empty, a starter or one of yours: see file.templates)",
+        "template? (basic, empty, a starter or one of yours: see file.templates), own? (true: only the one of yours whose file is named exactly that, as file.templates lists it, even basic or empty)",
         file_new_from_template,
     )),
     no_history(cmd("file.open", "Open…", "File/Open…", "Ctrl+O", "path", file_open)),
@@ -159,10 +173,17 @@ pub const CORE: &[Command] = &[
         "Add note",
         "",
         "",
-        "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), pan? (-1–1), cutoff? (-1–1), resonance? (-1–1), slide? (a slide note), porta? (a portamento note)",
+        "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), pan? (-1–1), cutoff? (-1–1), resonance? (-1–1), release? (-1–1: the instrument's release times 2^(2×release)), slide? (a slide note), porta? (a portamento note)",
         note_add,
     ),
-    cmd("note.set", "Change note", "", "", "channel?, pattern?, index, start?, key?, len?, vel?, pan?, cutoff?, resonance?, slide?, porta?", note_set),
+    cmd(
+        "note.set",
+        "Change note",
+        "",
+        "",
+        "channel?, pattern?, index, start?, key?, len?, vel?, pan?, cutoff?, resonance?, release?, slide?, porta?",
+        note_set,
+    ),
     cmd("note.remove", "Delete note", "", "", "channel?, pattern?, index", note_remove),
     cmd(
         "note.edit",
@@ -194,7 +215,7 @@ pub const CORE: &[Command] = &[
         "Track settings",
         "",
         "",
-        "track, name?, muted?, color? (#rrggbb), locked? (to the content it holds), height? (points, 16–280, or small, normal, large)",
+        "track, name?, muted?, color? (#rrggbb), locked? (to the content it holds), height? (points, 16–280, or small, normal, large), insert? (the mixer track audio placed on it plays into; null unlinks it)",
         playlist_track,
     ),
     cmd(
@@ -211,7 +232,7 @@ pub const CORE: &[Command] = &[
         "New automation clip",
         "",
         "",
-        "target ({type: channel-volume|channel-pan|channel-param|insert-volume|insert-pan|effect-mix|effect-param|tempo, channel (id) | insert, slot?, param? (index)}; tempo spans 10–522 BPM; a stretched audio clip under it follows the curve), name?, points? ([[tick, value 0–1], …]; else flat, a new target at its present value), place? (also put it on the first free playlist track)",
+        "target ({type: channel-volume|channel-pan|channel-param|insert-volume|insert-pan|effect-mix|effect-param|channel-plugin-param|effect-plugin-param|tempo, channel (id) | insert, slot?, param? (index), id? (an installed plugin's parameter id)}; tempo spans 10–522 BPM; a stretched audio clip under it follows the curve), name?, points? ([[tick, value 0–1], …]; else flat, a new target at its present value), place? (also put it on the first free playlist track)",
         automation_add,
     ),
     cmd("automation.points", "Set automation points", "", "", "automation, points ([[tick, value 0–1], …])", automation_points),
@@ -220,13 +241,20 @@ pub const CORE: &[Command] = &[
         "Add or move an automation point",
         "",
         "",
-        "automation, tick, value (0–1), index? (moves that point, kept between its neighbours; adds one when omitted)",
+        "automation, tick, value (0–1), index? (moves that point, kept between its neighbours; adds one when omitted), slide? (the points after a moved one move with it, keeping their spacing; the automation editor's setting when omitted)",
         automation_point,
     ),
     cmd("automation.removePoint", "Delete automation point", "", "", "automation, index", automation_remove_point),
     cmd("automation.remove", "Delete automation clip", "", "", "automation", automation_remove),
     cmd("automation.favorite", "Star automation clip", "", "", "automation, on? (toggles when omitted)", automation_favorite),
-    cmd("mixer.set", "Mixer track settings", "", "", "insert?, name?, volume? (0–2, 1 = 0 dB), pan?, muted?, solo?, color?", mixer_set),
+    cmd(
+        "mixer.set",
+        "Mixer track settings",
+        "",
+        "",
+        "insert?, name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), muted?, solo?, color?",
+        mixer_set,
+    ),
     cmd("mixer.select", "Select mixer track", "", "", "insert", mixer_select),
     cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id)", mixer_add_effect),
     cmd("mixer.removeEffect", "Remove effect", "", "", "insert?, slot", mixer_remove_effect),
@@ -545,7 +573,8 @@ pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
         | Target::ChannelPan { channel }
         | Target::ChannelParam { channel, .. }
         | Target::ChannelPitch { channel }
-        | Target::ChannelSetting { channel, .. } => Some(*channel),
+        | Target::ChannelSetting { channel, .. }
+        | Target::ChannelPluginParam { channel, .. } => Some(*channel),
         _ => None,
     };
     crate::routing::retarget(s, |target| named(target).is_none_or(|id| !gone.contains(&id)));
@@ -740,6 +769,7 @@ pub(crate) fn apply_note(p: &Value, n: &mut Note) {
     set_f32(p, "pan", &mut n.pan, -1.0, 1.0);
     set_f32(p, "cutoff", &mut n.cutoff, -1.0, 1.0);
     set_f32(p, "resonance", &mut n.resonance, -1.0, 1.0);
+    set_f32(p, "release", &mut n.release, -1.0, 1.0);
     if let Some(on) = flag(p, "slide") {
         n.slide = on;
     }
@@ -829,18 +859,22 @@ fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
         (ClipSource::Pattern { index: i }, s.project.pattern_len(i))
     };
     fits_track(&s.project, track, &source)?;
+    let len = tick(p, "len").unwrap_or(natural).clamp(1, MAX_TICK);
+    let automation_trimmed = matches!(source, ClipSource::Automation { .. }).then_some(len != natural);
     let clips = &mut s.edit().clips;
-    clips.push(Clip {
-        track,
-        start,
-        len: tick(p, "len").unwrap_or(natural).clamp(1, MAX_TICK),
-        offset: 0,
-        source,
-        muted: false,
-        group: 0,
-        audio: Default::default(),
-    });
+    clips.push(Clip { track, start, len, offset: 0, source, muted: false, group: 0, audio: AudioProps { automation_trimmed, ..Default::default() } });
     Ok(json!({"clip": clips.len() - 1}))
+}
+
+/// The undo snapshot shared by updates to this drag, or the current project on its first update.
+fn drag_start<'a>(s: &'a Session, command: &str, p: &Value) -> &'a std::sync::Arc<Project> {
+    if let Some(key) = text(p, "drag")
+        && s.last_drag.as_deref().and_then(|d| d.split_once(':')) == Some((command, key))
+        && let Some((start, _)) = s.undo.last()
+    {
+        return start;
+    }
+    &s.project
 }
 
 fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
@@ -855,18 +889,24 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
             fits_track(&s.project, t, &clip.source)?;
         }
     }
+    // Compare a resize with the bounds it started from, including when it returns to that edge.
+    let original = drag_start(s, "playlist.setClip", p).clips.get(i).map(|c| (c.len, c.offset, c.audio.automation_trimmed));
     let clip = s.edit().clips.get_mut(i).ok_or_else(|| missing("clip", i))?;
+    let (original_len, original_offset, trimmed) = original.unwrap_or((clip.len, clip.offset, clip.audio.automation_trimmed));
     if let Some(t) = to {
         clip.track = t;
     }
     if let Some(v) = tick(p, "start") {
         clip.start = v;
     }
-    if let Some(v) = tick(p, "len") {
-        clip.len = v.max(1);
-    }
     if let Some(v) = tick(p, "offset") {
         clip.offset = v;
+    }
+    if let Some(v) = tick(p, "len") {
+        clip.len = v.max(1);
+        if matches!(clip.source, ClipSource::Automation { .. }) {
+            clip.audio.automation_trimmed = if (clip.len, clip.offset) == (original_len, original_offset) { trimmed } else { Some(true) };
+        }
     }
     if let Some(m) = flag(p, "muted") {
         clip.muted = m;
@@ -886,13 +926,31 @@ fn playlist_remove_clip(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn playlist_track(s: &mut Session, p: &Value) -> Result<Value> {
     let i = need(p, "track")? as usize;
-    let Track { name, color, muted, locked, height } = s.edit().tracks.get_mut(i).ok_or_else(|| missing("track", i))?;
+    // `insert: null` unlinks the track; a number links it to that mixer track.
+    let link = match p.get("insert") {
+        Some(Value::Null) => Some(None),
+        Some(_) => match index(p, "insert", 0)? {
+            at if at < s.project.mixer.len() => Some(Some(at)),
+            at => return Err(missing("mixer track", at)),
+        },
+        None => None,
+    };
+    let Track { name, color, muted, locked, height, insert, .. } = s.edit().tracks.get_mut(i).ok_or_else(|| missing("track", i))?;
     set_common(p, name, color, muted)?;
     if let Some(lock) = flag(p, "locked") {
         *locked = lock;
     }
     if let Some(tall) = track_height(p)? {
         *height = tall;
+    }
+    if let Some(link) = link {
+        *insert = link;
+    }
+    // A mute set by hand ends a solo: the soloed track no longer plays through its group's mute.
+    if p.get("muted").is_some() {
+        for track in &mut s.edit().tracks {
+            track.soloed = false;
+        }
     }
     Ok(Value::Null)
 }
@@ -926,6 +984,9 @@ fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
     set_f32(p, "pan", &mut ins.pan, -1.0, 1.0);
     if let Some(solo) = flag(p, "solo") {
         ins.solo = solo;
+    }
+    if let Some(invert) = flag(p, "invert") {
+        ins.invert = invert;
     }
     Ok(Value::Null)
 }
@@ -1009,7 +1070,17 @@ pub(crate) fn toggle(s: &mut Session, p: &Value, pick: fn(&mut View) -> &mut boo
 // ---- more file commands ----
 
 fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let project = match text(p, "template").unwrap_or("empty") {
+    let name = text(p, "template").unwrap_or("empty");
+    // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
+    if flag(p, "own") == Some(true) {
+        let yours = crate::bounce::templates();
+        let project = crate::bounce::own_template(name).ok_or_else(|| {
+            Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
+        })?;
+        s.replace_project(project, None);
+        return Ok(Value::Null);
+    }
+    let project = match name {
         "basic" => prefs::new_project(),
         "empty" => Project { channels: Vec::new(), ..prefs::new_project() },
         // One of the user's own wins over a starter of the same name.
@@ -1142,8 +1213,9 @@ fn pattern_split(s: &mut Session, p: &Value) -> Result<Value> {
 fn playlist_reset_empty(s: &mut Session, _: &Value) -> Result<Value> {
     let used: Vec<usize> = s.project.clips.iter().map(|c| c.track).collect();
     for (i, track) in s.edit().tracks.iter_mut().enumerate() {
+        // (It stays in its group: one with tracks on either side would come apart.)
         if !used.contains(&i) {
-            *track = Track::default();
+            *track = Track { group: track.group, ..Track::default() };
         }
     }
     Ok(Value::Null)
@@ -1272,7 +1344,8 @@ fn automation_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut Automatio
 /// What `target` is called, and where it stands on its curve scale (0–1) for the targets a new
 /// clip starts at the standing of (the levels and pans of channels and mixer tracks and the effect
 /// settings start at 0.8 instead, as they always did); an error when the project has no such thing.
-pub(crate) fn describe_target(project: &Project, target: &Target) -> Result<(String, Option<f32>)> {
+/// An installed plugin's parameter is checked against `hosts`, the copies loaded for `project`.
+pub(crate) fn describe_target(project: &Project, hosts: &loopcraft_audio::Hosts, target: &Target) -> Result<(String, Option<f32>)> {
     let channel = |id: u32| project.channels.iter().find(|c| c.id == id).ok_or_else(|| Error::NotFound(format!("channel id {id}")));
     let param_of = |kind: PluginKind, param: usize| kind.params().get(param).ok_or_else(|| missing("parameter", param));
     let insert_name = |i: usize| {
@@ -1284,6 +1357,22 @@ pub(crate) fn describe_target(project: &Project, target: &Target) -> Result<(Str
     };
     let slot = |i: usize, sl: usize| project.mixer.get(i).and_then(|m| m.effects.get(sl)).ok_or_else(|| missing("effect slot", sl));
     let standing = project.automation_level(target);
+    // A parameter of an installed plugin: named and checked by what its loaded copy says it has
+    // (none at all, for one that lists none), and a new clip starts at its default. A plugin no
+    // copy of which is loaded (not yet, or it would not load) is taken at its word.
+    let plugin_param = |plugin: &Plugin, id: u32| -> Result<(String, Option<f32>)> {
+        let hosted = plugin.hosted.as_deref().ok_or_else(|| Error::BadParam("only an installed plugin has parameters named by id".into()))?;
+        let Some(params) = hosts.params_of(hosted) else {
+            return Ok((format!("{} parameter {id}", hosted.name), None));
+        };
+        let param = params.iter().find(|param| param.id == id).ok_or_else(|| missing("parameter", id as usize))?;
+        if !param.automatable {
+            return Err(Error::BadParam(format!("{} '{}' cannot be automated", hosted.name, param.name)));
+        }
+        // As the plugin's own 0..1 puts it, which a curve hands it as it is.
+        let default = if param.normal_default.is_finite() { param.normal_default.clamp(0.0, 1.0) as f32 } else { 0.0 };
+        Ok((format!("{} {}", hosted.name, param.name), Some(default)))
+    };
     Ok(match target {
         Target::ChannelVolume { channel: id } => (format!("{} volume", channel(*id)?.name), standing),
         Target::ChannelPan { channel: id } => (format!("{} pan", channel(*id)?.name), standing),
@@ -1307,6 +1396,8 @@ pub(crate) fn describe_target(project: &Project, target: &Target) -> Result<(Str
         }
         Target::EffectEnabled { insert, slot: sl } => (format!("{} on/off", slot(*insert, *sl)?.plugin.kind.label()), standing),
         Target::ChannelPitch { channel: id } => (format!("{} pitch", channel(*id)?.name), standing),
+        Target::ChannelPluginParam { channel: ch, id } => plugin_param(&channel(*ch)?.plugin, *id)?,
+        Target::EffectPluginParam { insert, slot: sl, id } => plugin_param(&slot(*insert, *sl)?.plugin, *id)?,
         Target::ChannelSetting { channel: id, setting } => {
             let field = ChannelSettings::FIELDS.get(*setting).ok_or_else(|| missing("channel setting", *setting))?;
             if field.whole {
@@ -1315,6 +1406,11 @@ pub(crate) fn describe_target(project: &Project, target: &Target) -> Result<(Str
             (format!("{} {}", channel(*id)?.name, field.desc.name), standing)
         }
     })
+}
+
+/// [`describe_target`] against the copies `s` has loaded.
+pub(crate) fn describe(s: &Session, target: &Target) -> Result<(String, Option<f32>)> {
+    describe_target(&s.project, &s.with_renderer(|r| r.hosts()), target)
 }
 
 /// The target a command names in `target`. A channel setting may go by its id (`porta`).
@@ -1334,10 +1430,10 @@ pub(crate) fn parse_target(p: &Value) -> Result<Target> {
 
 pub(crate) fn automation_add(s: &mut Session, p: &Value) -> Result<Value> {
     let target = parse_target(p)?;
-    let project = &s.project;
     // The clip's name, and the level a new one lies at: where the control stands now, so that
     // making the clip changes nothing yet.
-    let (described, level) = describe_target(project, &target)?;
+    let (described, level) = describe(s, &target)?;
+    let project = &s.project;
     let level = level.unwrap_or(0.8);
     // The song in whole bars, four at least.
     let bars = project.bars();
@@ -1363,16 +1459,30 @@ fn automation_points(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(crate) fn automation_point(s: &mut Session, p: &Value) -> Result<Value> {
     let (tick, value) = (need(p, "tick")?.clamp(0.0, f64::from(MAX_TICK)) as u32, (need(p, "value")? as f32).clamp(0.0, 1.0));
-    let points = &mut automation_mut(s, p)?.points;
-    let i = match p.get("index").filter(|v| !v.is_null()) {
+    let slide = flag(p, "slide").unwrap_or(s.view.automation.slide);
+    let automation = need(p, "automation")? as usize;
+    let moving = p.get("index").filter(|v| !v.is_null());
+    let start = drag_start(s, "automation.point", p).clone();
+    let project = s.edit();
+    let auto = project.automation.get_mut(automation).ok_or_else(|| missing("automation clip", automation))?;
+    let old_end = auto.end();
+    let points = &mut auto.points;
+    let i = match moving {
         Some(v) => {
             let i = whole(v).filter(|i| *i < points.len()).ok_or_else(|| Error::NotFound(format!("point {v}")))?;
-            // A moved point stays between its neighbours, so indexes stay put during a drag.
+            // A moved point stays between its neighbours, so indexes stay put during a drag. Sliding,
+            // the points after it go along, so only the last of them has to stay inside the clip.
+            let old = points.get(i).map_or(0, |n| n.tick);
             let lo = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |n| n.tick);
-            let hi = points.get(i + 1).map_or(MAX_TICK, |n| n.tick);
+            let hi = if slide { MAX_TICK.saturating_sub(old_end.saturating_sub(old)) } else { points.get(i + 1).map_or(MAX_TICK, |n| n.tick) };
+            let to = tick.min(hi).max(lo);
+            let moved = if slide { points.get_mut(i..) } else { points.get_mut(i..=i) };
+            for pt in moved.into_iter().flatten() {
+                pt.tick = pt.tick.saturating_sub(old).saturating_add(to).min(MAX_TICK);
+            }
             // It keeps the shape of the stretch after it.
             if let Some(pt) = points.get_mut(i) {
-                (pt.tick, pt.value) = (tick.clamp(lo, hi), value);
+                pt.value = value;
             }
             i
         }
@@ -1382,6 +1492,20 @@ pub(crate) fn automation_point(s: &mut Session, p: &Value) -> Result<Value> {
             at
         }
     };
+    let end = auto.end();
+    if slide && moving.is_some() && end != old_end {
+        let source = ClipSource::Automation { index: automation };
+        let at_start = start.automation.get(automation).is_some_and(|curve| curve.end() == end);
+        let playlists = std::iter::once((&start.markers, &start.clips)).chain(start.arrangements.iter().map(|a| (&a.markers, &a.clips)));
+        for ((markers, original), clips) in playlists.zip(project.clip_lists()) {
+            let bars = start.bars_for(markers);
+            for (was, clip) in original.iter().zip(clips) {
+                if clip.source == source && clip.offset == 0 && clip.audio.automation_trimmed == Some(false) {
+                    clip.len = if at_start { was.len } else { end.max(bars.at(clip.start).len) };
+                }
+            }
+        }
+    }
     Ok(json!({"index": i}))
 }
 

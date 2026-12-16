@@ -47,7 +47,7 @@ pub(crate) const PROPS_MANY: &str = "propsMany";
 const TICKS: f64 = 1e6;
 const GRID: (&str, &str, Input) = ("grid", "Grid (ticks)", Input::Number(1.0, 384.0, 24.0, 6.0));
 const SEED: (&str, &str, Input) = ("seed", "Seed", Input::Number(0.0, 9999.0, 1.0, 1.0));
-const LEVEL: (&str, &str, Input) = ("field", "Level", Input::Choice(&["velocity", "pan", "fine", "cutoff", "resonance"]));
+const LEVEL: (&str, &str, Input) = ("field", "Level", Input::Choice(&["velocity", "pan", "fine", "cutoff", "resonance", "release"]));
 const TIMING: f64 = 96.0;
 /// What a clip tool works on: handed over as the dialog opens, and not shown.
 const CLIP: (&str, &str, Input) = ("clip", "", Input::Fixed);
@@ -144,6 +144,8 @@ pub(crate) const TOOLS: &[Tool] = &[
         fields: &[
             CLIPS,
             ("background", "", Input::Fixed),
+            // (As the playlist shows them: a folded group's clips are out of reach.)
+            ("inSight", "", Input::Fixed),
             ("tail", "Tail (seconds)", Input::Number(0.0, 60.0, 0.0, 0.5)),
             ("effects", "Through effects", Input::Switch),
         ],
@@ -186,6 +188,7 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("fine", "Fine pitch (cents)", Input::Number(-100.0, 100.0, 0.0, 5.0)),
             ("cutoff", "Filter cutoff", Input::Number(-1.0, 1.0, 0.0, 0.05)),
             ("resonance", "Resonance", Input::Number(-1.0, 1.0, 0.0, 0.05)),
+            ("release", "Release", Input::Number(-1.0, 1.0, 0.0, 0.05)),
             ("start", "Start (ticks)", Input::Number(0.0, TICKS, 0.0, 6.0)),
             ("len", "Length (ticks)", Input::Number(1.0, TICKS, 24.0, 6.0)),
             ("muted", "Muted", Input::Maybe),
@@ -204,6 +207,7 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("fine", "Fine pitch (cents)", Input::Number(-200.0, 200.0, 0.0, 5.0)),
             ("cutoff", "Filter cutoff", Input::Number(-2.0, 2.0, 0.0, 0.05)),
             ("resonance", "Resonance", Input::Number(-2.0, 2.0, 0.0, 0.05)),
+            ("release", "Release", Input::Number(-2.0, 2.0, 0.0, 0.05)),
             ("start", "Start (ticks)", Input::Number(-TICKS, TICKS, 0.0, 6.0)),
             ("len", "Length (ticks)", Input::Number(-TICKS, TICKS, 0.0, 6.0)),
             ("muted", "Muted", Input::Maybe),
@@ -218,6 +222,8 @@ const ROW: f32 = 30.0;
 const CAPTION: f32 = 124.0;
 const FOOT: f32 = 34.0;
 const KEY: f32 = 24.0;
+/// The room a choice's name needs inside its button, both sides together.
+const BUTTON_PAD: f32 = 12.0;
 
 pub(crate) fn tool(id: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.id == id)
@@ -251,10 +257,10 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         return;
     };
     let mut params = shown.params.clone();
-    let rows = tool.fields.iter().filter(|field| !matches!(field.2, Input::Fixed)).count();
+    let rows: usize = tool.fields.iter().filter(|field| !matches!(field.2, Input::Fixed)).map(|field| lines(ctx, &field.2)).sum();
     let size = vec2(WIDTH, rows as f32 * ROW + FOOT + 34.0);
     // Each tool's window has its own size, which egui remembers by the id.
-    let (id, mut done) = (egui::Id::new(("piano.dialog", tool.id)), None);
+    let (id, mut done) = (egui::Id::unique(("piano.dialog", tool.id)), None);
     let open = widgets::window(app, ctx, id, tool.label, workspace.center() - size / 2.0, workspace, frame, |app, ui| {
         let area = pickers::well(ui, size);
         done = body(app, ui, area, tool, &mut params);
@@ -284,9 +290,10 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
         if matches!(input, Input::Fixed) {
             continue;
         }
-        let row = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + ROW - 6.0));
-        y += ROW;
-        widgets::label(ui.painter(), row, caption, 12.0, t::TEXT());
+        let tall = lines(ui.ctx(), input) as f32 * ROW;
+        let row = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + tall - 6.0));
+        y += tall;
+        widgets::label(ui.painter(), row.with_max_y(row.top() + ROW - 6.0), caption, 12.0, t::TEXT());
         let (rect, id) = (row.with_min_x(row.left() + CAPTION), format!("piano.dialog.{key}"));
         let Some(value) = params.get_mut(*key) else { continue };
         match *input {
@@ -297,7 +304,12 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
             }
             Input::Choice(names) => {
                 let choices: Vec<(Value, String)> = names.iter().map(|name| (json!(name), piano::title(name))).collect();
-                pick(app, ui, (&id, caption), rect, value, &choices);
+                // Names too wide to share one line share two (or more), each the same height as a row.
+                let per = names.len().div_ceil(lines(ui.ctx(), input)).max(1);
+                for (n, part) in choices.chunks(per).enumerate() {
+                    let line = Rect::from_min_size(rect.min + vec2(0.0, ROW * n as f32), vec2(rect.width(), ROW - 6.0));
+                    pick(app, ui, (&id, caption), line, value, part, n * per);
+                }
             }
             Input::Switch => {
                 let lamp = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
@@ -306,7 +318,7 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
                 }
             }
             Input::Maybe => {
-                pick(app, ui, (&id, caption), rect, value, &[(Value::Null, "Keep".into()), (json!(true), "On".into()), (json!(false), "Off".into())]);
+                pick(app, ui, (&id, caption), rect, value, &[(Value::Null, "Keep".into()), (json!(true), "On".into()), (json!(false), "Off".into())], 0);
             }
             Input::Fixed => {}
         }
@@ -349,14 +361,26 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
 
 /// A row of buttons, one per choice (value, caption), the one `value` is on lit: a click sets
 /// it. Each registers as `<id>.<n>` and says in the hint bar what it sets `caption` to.
-fn pick(app: &mut LoopcraftApp, ui: &Ui, (id, caption): (&str, &str), rect: Rect, value: &mut Value, choices: &[(Value, String)]) {
+fn pick(app: &mut LoopcraftApp, ui: &Ui, (id, caption): (&str, &str), rect: Rect, value: &mut Value, choices: &[(Value, String)], first: usize) {
     let pitch = (rect.width() + 4.0) / choices.len().max(1) as f32;
     for (n, (choice, name)) in choices.iter().enumerate() {
         let at = Rect::from_min_size(rect.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, rect.height()));
-        if widgets::text_button(app, ui, &format!("{id}.{n}"), at, name, choice == value, &format!("{caption}: {name}")) {
+        if widgets::text_button(app, ui, &format!("{id}.{}", first + n), at, name, choice == value, &format!("{caption}: {name}")) {
             *value = choice.clone();
         }
     }
+}
+
+/// How many lines of the dialog a field takes: one, but for a choice whose names, side by side,
+/// would not each fit their button with room around them.
+fn lines(ctx: &egui::Context, input: &Input) -> usize {
+    let Input::Choice(names) = input else { return 1 };
+    let widest =
+        names.iter().map(|name| ctx.fonts_mut(|fonts| fonts.layout_no_wrap(piano::title(name), t::font(12.0), t::TEXT()).size().x)).fold(0.0, f32::max);
+    // The buttons' room: the dialog's well, less its caption column and the gaps between buttons.
+    let room = WIDTH - 2.0 * (pickers::PAD + 8.0) - CAPTION + 4.0;
+    let fit = ((room / (widest + BUTTON_PAD + 4.0)).floor() as usize).max(1);
+    names.len().div_ceil(fit).max(1)
 }
 
 /// A number set into the dialog, to drag or to type (`<id>`), between a key that lowers it by a
@@ -372,6 +396,8 @@ fn number(app: &mut LoopcraftApp, ui: &mut Ui, (id, caption): (&str, &str), rect
     (look.inactive.weak_bg_fill, look.inactive.bg_stroke) = (egui::Color32::TRANSPARENT, egui::Stroke::NONE);
     let field = inside.add(egui::DragValue::new(&mut typed).range(min..=max).speed(step / 4.0).max_decimals(if step >= 1.0 { 0 } else { 2 }));
     app.register(id, field.rect);
+    // Named by its caption, which is painted beside it and so not part of it for a screen reader.
+    widgets::access(app, ui, field.id, |node| node.set_label(caption));
     if field.hovered() {
         app.hint = "Drag to change, click to type a value".into();
     }
@@ -384,4 +410,54 @@ fn number(app: &mut LoopcraftApp, ui: &mut Ui, (id, caption): (&str, &str), rect
         }
     }
     to.map(|to| to.clamp(min, max))
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use loopcraft_engine::Session;
+    use serde_json::json;
+
+    use super::{Input, PROPS, PROPS_MANY, TOOLS};
+    use crate::rig::Rig;
+
+    #[test]
+    fn every_level_of_scale_levels_and_the_lfo_has_a_button_its_name_fits_and_picks_it() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        let names = ["velocity", "pan", "fine", "cutoff", "resonance", "release"];
+        for id in ["scaleLevels", "lfo"] {
+            super::open(rig.h.state_mut(), id, &json!({}));
+            rig.frames(2);
+            let field = TOOLS.iter().find(|tool| tool.id == id).and_then(|tool| tool.fields.iter().find(|f| f.0 == "field"));
+            assert!(matches!(field, Some((_, _, Input::Choice(of))) if *of == names), "{id}");
+            let buttons: Vec<egui::Rect> = (0..names.len()).map(|n| rig.rect(&format!("piano.dialog.field.{n}"))).collect();
+            for (n, (name, at)) in names.iter().zip(&buttons).enumerate() {
+                let wide = rig.h.ctx.fonts_mut(|f| f.layout_no_wrap(crate::piano::title(name), crate::theme::font(12.0), egui::Color32::WHITE).size().x);
+                assert!(at.width() >= wide + 8.0, "{id}: {name} is {wide} wide in a {} button", at.width());
+                assert!(buttons.iter().enumerate().all(|(m, other)| m == n || !other.intersects(*at)), "{id}: {name} overlaps another");
+            }
+            for (n, name) in names.iter().enumerate() {
+                rig.click(&format!("piano.dialog.field.{n}"));
+                let picked = rig.app().session.view.piano.dialog.as_ref().map(|d| d.params["field"].clone());
+                assert_eq!(picked, Some(json!(name)), "{id}");
+            }
+            rig.key("Escape");
+        }
+    }
+
+    #[test]
+    fn each_number_of_the_note_properties_dialogs_is_named_by_its_caption() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        for id in [PROPS, PROPS_MANY] {
+            super::open(rig.h.state_mut(), id, &json!({}));
+            rig.frames(2);
+            let fields = TOOLS.iter().find(|tool| tool.id == id).map_or(&[][..], |tool| tool.fields);
+            for (_, caption, _) in fields.iter().filter(|(_, _, input)| matches!(input, Input::Number(..))) {
+                let field = rig.h.query_all_by_role_and_label(Role::SpinButton, caption).next();
+                assert!(field.is_some_and(|field| field.accesskit_node().numeric_value().is_some()), "{id}: no number named {caption} that tells its value");
+            }
+            rig.key("Escape");
+        }
+    }
 }

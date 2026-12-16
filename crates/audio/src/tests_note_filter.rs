@@ -522,7 +522,7 @@ fn a_waiting_echo_keeps_the_time_it_was_given_when_the_echo_time_changes() {
 
 #[test]
 fn a_full_waiting_list_lets_only_the_latest_go() {
-    let event = Event { channel: 0, at: 0.0, key: 60, vel: 1.0, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: 1.0, porta: false };
+    let event = Event { channel: 0, at: 0.0, key: 60, vel: 1.0, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: 1.0, porta: false };
     let w = |frame: u64| Waiting { frame, order: frame, channel: 1, event, tps: 1.0, played: None, seed: 0, lane: 0 };
     let (mut heap, mut cut) = (std::collections::BinaryHeap::with_capacity(8), None);
     for frame in (1..=8).map(|i| i * 10) {

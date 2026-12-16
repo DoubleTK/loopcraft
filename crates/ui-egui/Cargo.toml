@@ -17,7 +17,8 @@ loopcraft-audio = { workspace = true }
 loopcraft-engine = { workspace = true }
 craft-midi = { workspace = true }
 loopcraft-midi = { workspace = true }
-egui = { workspace = true }
+# egui 0.37 moved the symbol and emoji fallbacks its default fonts had (★, ▸) behind this feature.
+egui = { workspace = true, features = ["monochrome_emoji_fonts"] }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

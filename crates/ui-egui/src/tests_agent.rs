@@ -611,6 +611,65 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
 }
 
 #[test]
+fn ones_own_templates_are_listed_under_the_starters_and_ask_about_unsaved_work_first() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut rig = rig(bare());
+    let tempo = |rig: &Rig| rig.app().session.project.tempo;
+    // Two of the user's: one named as the built-in empty project, which it must not open.
+    for (bpm, name) in [(64, "empty"), (93, "Slow jam")] {
+        rig.run("transport.tempo", json!({"bpm": bpm}));
+        rig.run("file.saveAsTemplate", json!({"name": name}));
+    }
+    let sub = format!("menu.file.sub.{}", crate::widgets::menu_id("New from template"));
+    choose(&mut rig, &["menu.file", &sub]);
+    assert!(rig.has("menu.file.newFromTemplate.mixing"), "the starters stay");
+    assert!(rig.has("menu.file.template.0") && rig.has("menu.file.template.1") && !rig.has("menu.file.template.2"));
+    assert!(rig.rect("menu.file.template.0").top() > rig.rect("menu.file.newFromTemplate.mixing").top(), "under the starters");
+    for name in ["empty", "Slow jam"] {
+        assert_eq!(rig.h.query_all_by_role_and_label(Role::MenuItem, name).count(), 1, "{name} is named for a screen reader");
+    }
+    // The open project has unsaved work: choosing one asks first, and Cancel keeps it.
+    rig.click("menu.file.template.0");
+    assert!(rig.has("confirm.dontsave") && tempo(&rig) == 93.0);
+    rig.key("Escape");
+    assert!(tempo(&rig) == 93.0 && rig.app().session.dirty);
+    // Don't save opens the user's template of that name, not the built-in empty project, untitled.
+    choose(&mut rig, &["menu.file", &sub, "menu.file.template.0"]);
+    rig.click("confirm.dontsave");
+    let session = &rig.app().session;
+    assert_eq!((session.project.tempo, session.path.is_none(), session.dirty), (64.0, true, false), "{}", rig.app().status);
+    // With nothing to lose the other opens at once.
+    choose(&mut rig, &["menu.file", &sub, "menu.file.template.1"]);
+    assert!(!rig.has("confirm.cancel") && tempo(&rig) == 93.0, "{}", rig.app().status);
+}
+
+#[test]
+fn a_long_list_of_ones_own_templates_scrolls_inside_a_short_window() {
+    let mut rig = Rig::sized(bare(), PACE, egui::vec2(1000.0, 420.0), 1.0, |app| app);
+    for n in 0..30 {
+        rig.run("transport.tempo", json!({"bpm": 60 + n}));
+        rig.run("file.saveAsTemplate", json!({"name": format!("Take {n:02}")}));
+    }
+    let sub = format!("menu.file.sub.{}", crate::widgets::menu_id("New from template"));
+    choose(&mut rig, &["menu.file", &sub]);
+    let window = rig.h.ctx.content_rect();
+    let first = rig.rect("menu.file.template.0");
+    assert!(window.contains(first.center()), "{first:?} in {window:?}");
+    assert!(rig.app().out_of_sight("menu.file.template.29"));
+    // A click low on the scroll bar's track scrolls the list down and leaves the menu open.
+    rig.click_at(egui::pos2(first.right() - 3.0, window.bottom() - 40.0), json!({}));
+    assert!(rig.has("menu.file.template.0") && rig.rect("menu.file.template.0").top() < first.top(), "the menu stays open, scrolled");
+    // The last is scrolled to and opened, from a project at a tempo of its own.
+    rig.run("transport.tempo", json!({"bpm": 140}));
+    rig.click("menu.file.template.29");
+    if rig.has("confirm.dontsave") {
+        rig.click("confirm.dontsave");
+    }
+    assert_eq!(rig.app().session.project.tempo, 89.0, "{}", rig.app().status);
+}
+
+#[test]
 fn a_dropped_project_a_backup_and_a_recent_project_ask_about_unsaved_work_first() {
     let dir = sandbox("unsaved");
     let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
@@ -1061,4 +1120,418 @@ fn a_move_puts_the_pointer_over_a_control_without_pressing_it() {
     assert_eq!(rig.h.ctx.input(|i| i.pointer.hover_pos()), Some(play));
     // Hovered, not pressed: the song stands.
     assert_eq!(rig.send("engine.inspect", json!({}))["transport"]["playing"], json!(false));
+}
+
+/// The piano roll open on two notes, in the rig.
+fn clipboard_rig() -> Rig {
+    let mut session = bare();
+    session.view = loopcraft_engine::View { channel_rack: false, mixer: false, playlist: false, piano_roll: true, ..session.view };
+    session.execute("note.add", &json!({"start": 0, "len": 48, "key": 60})).unwrap();
+    session.execute("note.add", &json!({"start": 96, "len": 48, "key": 64})).unwrap();
+    Rig::windows(session, PACE, |app| app)
+}
+
+/// `events` in one batch as the window sends them, the frames that follow run.
+fn native(rig: &mut Rig, events: Vec<egui::Event>) {
+    rig.h.input_mut().events.extend(events);
+    rig.frames(4);
+}
+
+/// The window system's letting go of `key` (a key of the keyboard: it has a physical key).
+fn released(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers }
+}
+
+/// Ctrl+C, Ctrl+X and Ctrl+V (Cmd on macOS) arrive from the window system as copy, cut and
+/// paste, the presses lost: out of a text field they still copy, paste and cut the piano roll's
+/// notes, and a key let go of on its own stands for nothing.
+#[test]
+fn the_window_systems_copy_and_paste_copy_and_paste_notes() {
+    use egui::{Event, Key, Modifiers};
+    let mut rig = clipboard_rig();
+    let count = |rig: &Rig| notes(rig).len();
+    let cmd = Modifiers::COMMAND;
+    native(&mut rig, vec![Event::ModifiersChanged(cmd), Event::Copy, released(Key::C, cmd)]);
+    native(&mut rig, vec![Event::Paste(crate::CLIPBOARD_TEXT.into()), released(Key::V, cmd)]);
+    assert_eq!(count(&rig), 4, "the copied notes were pasted");
+    // The letting go of a key alone is no paste: X pressed before Ctrl, let go with Ctrl held.
+    native(&mut rig, vec![released(Key::V, cmd), released(Key::X, cmd)]);
+    assert_eq!(count(&rig), 4, "a key let go of stands for nothing");
+    native(&mut rig, vec![Event::Cut, released(Key::X, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(count(&rig), 2, "the pasted notes, selected, were cut");
+    assert_eq!(rig.h.ctx.input(|i| i.modifiers), Modifiers::NONE);
+}
+
+/// With an image and no text on the system clipboard (another app copied one), Ctrl+V (Cmd)
+/// comes as a paste of the image: it pastes the copied notes, once a press, whether the key or
+/// Ctrl is let go of first.
+#[test]
+fn a_paste_with_an_image_on_the_clipboard_pastes_the_notes() {
+    use egui::{Event, Key, Modifiers};
+    let mut rig = clipboard_rig();
+    let cmd = Modifiers::COMMAND;
+    native(&mut rig, vec![Event::ModifiersChanged(cmd), Event::Copy, released(Key::C, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+    let image = || Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::WHITE)));
+    native(&mut rig, vec![Event::ModifiersChanged(cmd), image(), released(Key::V, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(notes(&rig).len(), 4, "V let go of first: one set of notes was pasted");
+    native(&mut rig, vec![Event::ModifiersChanged(cmd), image(), Event::ModifiersChanged(Modifiers::NONE), released(Key::V, Modifiers::NONE)]);
+    assert_eq!(notes(&rig).len(), 6, "Ctrl let go of first: one set of notes was pasted");
+}
+
+/// A paste a text field took is the field's: one that comes with the click into a field reaches
+/// it, and one a focused field takes before Enter closes it adds no notes.
+#[test]
+fn a_paste_a_text_field_takes_is_not_the_pattern_s() {
+    use egui::{Event, Key, Modifiers};
+    let mut rig = clipboard_rig();
+    let count = |rig: &Rig| notes(rig).len();
+    let cmd = Modifiers::COMMAND;
+    native(&mut rig, vec![Event::ModifiersChanged(cmd), Event::Copy, released(Key::C, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+
+    // The click into an unfocused field and the paste come in one batch.
+    rig.h.state_mut().ask("Rename pattern", "", "pattern.set", json!({"pattern": 0}));
+    rig.frames(3);
+    if let Some(field) = rig.h.ctx.memory(|m| m.focused()) {
+        rig.h.ctx.memory_mut(|m| m.surrender_focus(field));
+    }
+    rig.frames(2);
+    assert!(!rig.h.ctx.text_edit_focused(), "the field has let go of the keyboard");
+    let at = rig.rect("prompt.text").center();
+    native(
+        &mut rig,
+        vec![
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            Event::ModifiersChanged(cmd),
+            Event::Paste("Verse".into()),
+            released(Key::V, cmd),
+            Event::ModifiersChanged(Modifiers::NONE),
+        ],
+    );
+    assert_eq!((count(&rig), rig.app().prompt.as_ref().map(|p| p.text.as_str())), (2, Some("Verse")));
+
+    // The focused field takes the paste, and Enter closes it, in one batch.
+    native(
+        &mut rig,
+        vec![
+            Event::ModifiersChanged(cmd),
+            Event::Paste("Chorus".into()),
+            released(Key::V, cmd),
+            Event::ModifiersChanged(Modifiers::NONE),
+            Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    let project = &rig.app().session.project;
+    assert!(rig.app().prompt.is_none() && project.patterns[0].name.contains("Chorus"), "{}", project.patterns[0].name);
+    assert_eq!(count(&rig), 2, "no notes were pasted into the pattern");
+}
+
+/// Which keys a copy, cut or paste stands for: each with what was held when it came, Shift and
+/// all with Ctrl (Cmd), plain Ctrl without (Shift+Insert on Windows is a paste, not the
+/// playlist's Ctrl+Shift+V); none for one whose press came too (a browser sends both).
+#[test]
+fn clipboard_events_stand_for_their_keys() {
+    use egui::{Event, Key, Modifiers};
+    let (cmd, shift) = (Modifiers::COMMAND, Modifiers::SHIFT);
+    let keys = |events: Vec<Event>, held: Modifiers| -> Vec<(Key, Modifiers)> {
+        let keys = crate::clipboard_keys(&events, held);
+        keys.iter()
+            .filter_map(|e| match e {
+                Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+            .collect()
+    };
+    let paste = || Event::Paste("x".into());
+    // Shift pressed after the paste, or let go of before it, in the same batch.
+    assert_eq!(keys(vec![Event::ModifiersChanged(cmd), paste(), Event::ModifiersChanged(cmd | shift)], Modifiers::NONE), [(Key::V, cmd)]);
+    assert_eq!(keys(vec![Event::ModifiersChanged(cmd | shift), paste(), Event::ModifiersChanged(cmd)], Modifiers::NONE), [(Key::V, cmd | shift)]);
+    // Held from the frame before: no change among the events.
+    assert_eq!(keys(vec![paste()], cmd | shift), [(Key::V, cmd | shift)]);
+    assert_eq!(keys(vec![Event::ModifiersChanged(shift), paste()], Modifiers::NONE), [(Key::V, cmd)]);
+    assert_eq!(keys(vec![Event::Cut], shift), [(Key::X, cmd)]);
+    // A paste with an image and no text on the system clipboard is a paste all the same.
+    let image = Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE)));
+    assert_eq!(keys(vec![Event::ModifiersChanged(cmd), image], Modifiers::NONE), [(Key::V, cmd)]);
+    // A browser's paste comes with its press, which the shortcuts already see.
+    let press = Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: cmd };
+    assert!(keys(vec![press, paste()], cmd).is_empty());
+    assert!(keys(vec![released(Key::V, cmd), Event::Text("c".into())], cmd).is_empty());
+}
+
+/// The keys go in with the batch and leave what the user holds as it is: Ctrl+Shift held, V
+/// tapped twice with a frame between and no change of modifiers, is Ctrl+Shift+V both times.
+#[test]
+fn the_keys_leave_the_held_modifiers_alone() {
+    use egui::{Event, Key, Modifiers};
+    let mut rig = clipboard_rig();
+    let held = Modifiers::COMMAND | Modifiers::SHIFT;
+    native(&mut rig, vec![Event::ModifiersChanged(held), Event::Paste("x".into()), released(Key::V, held)]);
+    assert_eq!(rig.h.ctx.input(|i| i.modifiers), held, "still held after the keys");
+    let ctx = rig.h.ctx.clone();
+    let mut batch = vec![Event::Paste("x".into())];
+    rig.h.state_mut().clipboard_input(&ctx, &mut batch);
+    let modifiers: Vec<Modifiers> =
+        batch.iter().filter_map(|e| if let Event::Key { pressed: true, modifiers, .. } = e { Some(*modifiers) } else { None }).collect();
+    assert_eq!(modifiers, [held]);
+}
+
+/// The keys go to the editor the pointer was over when the gesture came: a cut over the
+/// playlist cuts its selected clip and leaves the piano roll's notes alone, whether the pointer
+/// came onto the playlist in the same batch, a button was let go of first, or it moves away in
+/// the same batch or the next, also where the key comes with the cut (a browser sends both).
+#[test]
+fn a_cut_goes_to_the_editor_it_came_over() {
+    use egui::{Event, Key, Modifiers, PointerButton};
+    let cmd = Modifiers::COMMAND;
+    let cut = || [Event::ModifiersChanged(cmd), Event::Cut, released(Key::X, cmd)];
+    for case in ["moved away after", "moved away next", "came onto it", "let go first", "browser", "browser came onto it"] {
+        let (mut rig, over, piano) = clip_and_notes();
+        let notes = rig.app().session.project.patterns[0].notes.clone();
+        let start = if case.ends_with("came onto it") { piano } else { over };
+        native(&mut rig, vec![Event::PointerMoved(start)]);
+        let button = |pressed| Event::PointerButton { pos: over, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut batch = match case {
+            "came onto it" | "browser came onto it" => vec![Event::PointerMoved(over)],
+            // A button let go of (a click would change the selection) is input that may move the keyboard.
+            "let go first" => vec![button(false)],
+            _ => vec![],
+        };
+        if case.starts_with("browser") {
+            let press = Event::Key { key: Key::X, physical_key: Some(Key::X), pressed: true, repeat: false, modifiers: cmd };
+            batch.extend([Event::ModifiersChanged(cmd), press, Event::Cut, released(Key::X, cmd)]);
+        } else {
+            batch.extend(cut());
+        }
+        if case != "moved away next" {
+            batch.push(Event::PointerMoved(piano));
+        }
+        rig.h.input_mut().events.extend(batch);
+        rig.frames(1);
+        native(&mut rig, vec![Event::PointerMoved(piano), Event::ModifiersChanged(Modifiers::NONE)]);
+        let project = &rig.app().session.project;
+        assert!(project.clips.is_empty(), "{case}: the selected clip was cut");
+        assert_eq!(project.patterns[0].notes, notes, "{case}: the notes stay");
+    }
+}
+
+/// Gestures in one batch with nothing between them are each one: two pastes paste the
+/// copied notes twice, whether the window system lost the presses or sent them too (a browser).
+#[test]
+fn two_pastes_in_a_batch_paste_twice() {
+    use egui::{Event, Key, Modifiers};
+    let cmd = Modifiers::COMMAND;
+    for browser in [false, true] {
+        let mut rig = clipboard_rig();
+        native(&mut rig, vec![Event::ModifiersChanged(cmd), Event::Copy, released(Key::C, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+        let press = Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: cmd };
+        let paste = || {
+            let mut gesture = if browser { vec![press.clone()] } else { vec![] };
+            gesture.extend([Event::Paste(crate::CLIPBOARD_TEXT.into()), released(Key::V, cmd)]);
+            gesture
+        };
+        let mut batch = vec![Event::ModifiersChanged(cmd)];
+        batch.extend(paste());
+        batch.extend(paste());
+        batch.push(Event::ModifiersChanged(Modifiers::NONE));
+        native(&mut rig, batch);
+        assert_eq!(notes(&rig).len(), 6, "browser {browser}: two sets of notes were pasted");
+    }
+}
+
+/// A cut and a paste in one batch over the audio editor are both done, in that order: the
+/// selection goes, and comes back at the cursor.
+#[test]
+fn a_cut_and_a_paste_in_a_batch_both_edit_the_audio() {
+    use egui::{Event, Key, Modifiers};
+    let mut session = bare();
+    session.view.browser = false;
+    session.jobs.sliced = true;
+    let wave = (0..8000).map(|i| (i as f32 * 0.02).sin() * 0.5).collect::<Vec<f32>>();
+    session.add_sample("pad.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![wave.clone(), wave] });
+    let mut rig = Rig::windows(session, PACE, |app| app);
+    let added = rig.h.state_mut().exec("channel.add", json!({"kind": "sampler", "name": "Pad", "sample": "pad.wav"})).unwrap();
+    rig.h.state_mut().exec("audio.edit", json!({"channel": added["channel"]})).unwrap();
+    rig.frames(3);
+    rig.h.state_mut().session.view.audio_editor.selection = Some((2000, 6000));
+    let wave = rig.rect("audioedit.wave").center();
+    native(&mut rig, vec![Event::PointerMoved(wave)]);
+    let cmd = Modifiers::COMMAND;
+    let batch = vec![
+        Event::ModifiersChanged(cmd),
+        Event::Cut,
+        released(Key::X, cmd),
+        Event::Paste(crate::CLIPBOARD_TEXT.into()),
+        released(Key::V, cmd),
+        Event::ModifiersChanged(Modifiers::NONE),
+    ];
+    native(&mut rig, batch);
+    let app = rig.app();
+    let edits = &app.session.view.audio_editor.edits;
+    assert_eq!(edits.len(), 2, "{edits:?} ({})", app.status);
+    assert_eq!(app.session.editor_audio().map(|a| a.frames()), Some(8000), "{edits:?}");
+}
+
+/// A pattern with a note in the floating piano roll and a selected clip in the playlist beside
+/// it: the rig, and the middles of the clip and of the piano roll's grid.
+fn clip_and_notes() -> (Rig, egui::Pos2, egui::Pos2) {
+    let mut session = bare();
+    session.view = loopcraft_engine::View { channel_rack: false, mixer: false, playlist: true, piano_roll: true, ..session.view };
+    session.view.floating.piano_roll = true;
+    let mut rig = Rig::windows(session, PACE, |app| app);
+    rig.run("channel.step", json!({"channel": 0, "step": 0}));
+    rig.run("note.add", json!({"start": 0, "len": 48, "key": 60}));
+    // (Right of the piano roll's window, which floats over the start of the song.)
+    rig.run("playlist.addClip", json!({"start": 15 * 384}));
+    rig.h.state_mut().playlist.selected = vec![0];
+    rig.frames(2);
+    let (over, piano) = (rig.rect("playlist.clip0").center(), rig.rect("piano.grid").center());
+    (rig, over, piano)
+}
+
+/// Ctrl+Shift+V (Cmd) comes from the window system as its key, not as a paste: it too goes to
+/// the editor the pointer came over in its batch, the playlist, and pastes no notes there.
+#[test]
+fn a_shifted_paste_goes_to_the_editor_it_came_over() {
+    use egui::{Event, Key, Modifiers};
+    let (mut rig, over, piano) = clip_and_notes();
+    rig.run("edit.copy", json!({}));
+    rig.run("playlist.copyTime", json!({"start": 15 * 384, "end": 16 * 384}));
+    let notes = rig.app().session.project.patterns[0].notes.clone();
+    native(&mut rig, vec![Event::PointerMoved(piano)]);
+    let held = Modifiers::COMMAND | Modifiers::SHIFT;
+    let stroke = |pressed| Event::Key { key: Key::V, physical_key: Some(Key::V), pressed, repeat: false, modifiers: held };
+    native(&mut rig, vec![Event::PointerMoved(over), Event::ModifiersChanged(held), stroke(true), stroke(false), Event::ModifiersChanged(Modifiers::NONE)]);
+    let project = &rig.app().session.project;
+    let pastes: Vec<&str> = rig.app().session.history().0.into_iter().filter(|done| done.starts_with("Paste")).collect();
+    assert_eq!(pastes, ["Paste time"], "the copied time was pasted, once, and nothing else");
+    // Pasted at the playhead, the time moves the clip that was there a bar later.
+    assert!(project.clips.iter().any(|c| c.start == 16 * 384), "{:?}", project.clips.iter().map(|c| c.start).collect::<Vec<_>>());
+    assert_eq!(project.patterns[0].notes, notes, "no notes were pasted");
+}
+
+/// Ctrl+Shift+V (its key) and then Ctrl+V (a paste) in one batch, V let go of between them, are
+/// two pastes: each is done, by the editor the pointer was over at it.
+#[test]
+fn a_shifted_paste_and_a_paste_in_a_batch_are_two() {
+    use egui::{Event, Key, Modifiers};
+    for moved in [false, true] {
+        let (mut rig, over, piano) = clip_and_notes();
+        rig.run("playlist.copyTime", json!({"start": 15 * 384, "end": 16 * 384}));
+        rig.run("edit.copy", json!({}));
+        let before = notes(&rig).len();
+        native(&mut rig, vec![Event::PointerMoved(over)]);
+        let (cmd, held) = (Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT);
+        let press = Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: held };
+        let mut batch = vec![Event::ModifiersChanged(held), press, released(Key::V, held), Event::ModifiersChanged(cmd)];
+        if moved {
+            batch.push(Event::PointerMoved(piano));
+        }
+        batch.extend([Event::Paste(crate::CLIPBOARD_TEXT.into()), released(Key::V, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+        native(&mut rig, batch);
+        let (clips, pasted) = (rig.app().session.project.clips.len(), notes(&rig).len() - before);
+        let pastes: Vec<&str> = rig.app().session.history().0.into_iter().filter(|done| done.starts_with("Paste")).collect();
+        // Over the playlist the paste puts the copied clip at the playhead; over the piano roll, the notes.
+        let (want, then) = if moved { ((2, before), "Paste") } else { ((3, 0), "Paste clips") };
+        assert_eq!(((clips, pasted), pastes), (want, vec!["Paste time", then]), "moved {moved}");
+    }
+}
+
+/// Two cuts in one batch with the pointer moved between them go each to the editor it came
+/// over: the clip and the notes are both cut, whichever comes first, and whether the window
+/// system lost the presses or sent them too (a browser).
+#[test]
+fn two_cuts_in_a_batch_go_each_to_its_own_editor() {
+    use egui::{Event, Key, Modifiers};
+    let cmd = Modifiers::COMMAND;
+    for (first, browser) in [("clip", false), ("notes", false), ("clip", true), ("notes", true)] {
+        let case = format!("{first} first{}", if browser { ", browser" } else { "" });
+        let (mut rig, over, piano) = clip_and_notes();
+        assert!(!rig.app().session.project.patterns[0].notes.is_empty());
+        let (from, to) = if first == "clip" { (over, piano) } else { (piano, over) };
+        native(&mut rig, vec![Event::PointerMoved(from)]);
+        let press = Event::Key { key: Key::X, physical_key: Some(Key::X), pressed: true, repeat: false, modifiers: cmd };
+        let cut = || if browser { vec![press.clone(), Event::Cut, released(Key::X, cmd)] } else { vec![Event::Cut, released(Key::X, cmd)] };
+        let mut batch = vec![Event::ModifiersChanged(cmd)];
+        batch.extend(cut());
+        batch.push(Event::PointerMoved(to));
+        batch.extend(cut());
+        batch.push(Event::ModifiersChanged(Modifiers::NONE));
+        native(&mut rig, batch);
+        let project = &rig.app().session.project;
+        assert!(project.clips.is_empty(), "{case}: the selected clip was cut");
+        assert!(project.patterns[0].notes.is_empty(), "{case}: the notes were cut");
+    }
+}
+
+/// In a text field Ctrl/Cmd+X is the field's, even where its key comes with the cut (a browser
+/// sends both): the selected text goes, the pattern's notes stay, and the system clipboard gets
+/// the field's text, not ours.
+#[test]
+fn a_cut_in_a_text_field_is_the_field_s() {
+    use egui::{Event, Key, Modifiers};
+    let mut rig = clipboard_rig();
+    let cmd = Modifiers::COMMAND;
+    rig.h.state_mut().ask("Rename pattern", "Verse", "pattern.set", json!({"pattern": 0}));
+    rig.frames(3);
+    assert!(rig.h.ctx.text_edit_focused());
+    let press = Event::Key { key: Key::X, physical_key: Some(Key::X), pressed: true, repeat: false, modifiers: cmd };
+    rig.h.input_mut().events.extend([Event::ModifiersChanged(cmd), press, Event::Cut]);
+    rig.frames(1);
+    let copied: Vec<String> = rig
+        .h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None })
+        .collect();
+    native(&mut rig, vec![released(Key::X, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!((notes(&rig).len(), rig.app().prompt.as_ref().map(|p| p.text.as_str())), (2, Some("")));
+    assert_eq!(copied, ["Verse"]);
+}
+
+/// A Rename… field that opens as the mouse button comes up takes a paste that comes with the
+/// release; no notes are pasted into the pattern.
+#[test]
+fn a_paste_with_the_release_that_opens_a_field_goes_to_it() {
+    use egui::{Event, Key, Modifiers, PointerButton};
+    let mut rig = clipboard_rig();
+    let count = |rig: &Rig| notes(rig).len();
+    let cmd = Modifiers::COMMAND;
+    native(&mut rig, vec![Event::ModifiersChanged(cmd), Event::Copy, released(Key::C, cmd), Event::ModifiersChanged(Modifiers::NONE)]);
+    rig.click("pattern.picker");
+    let line = rig.rect("pattern.picker.0").center();
+    rig.click_at(line, json!({"button": "secondary"}));
+    let rename = rig.rect("pattern.picker.menu.rename").center();
+    let button = |pressed| Event::PointerButton { pos: rename, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    // Pressed in one frame; let go of, with the paste, in the next.
+    rig.h.input_mut().events.extend([Event::PointerMoved(rename), button(true)]);
+    rig.frames(1);
+    native(
+        &mut rig,
+        vec![button(false), Event::ModifiersChanged(cmd), Event::Paste("Hook".into()), released(Key::V, cmd), Event::ModifiersChanged(Modifiers::NONE)],
+    );
+    assert_eq!((count(&rig), rig.app().prompt.as_ref().map(|p| p.text.as_str())), (2, Some("Hook")));
+}
+
+/// Only a copy or cut that took something leaves text on the system clipboard: one of an empty
+/// pattern leaves what another app put there.
+#[test]
+fn only_a_copy_that_took_something_leaves_text_on_the_clipboard() {
+    let mut session = bare();
+    session.view = loopcraft_engine::View { channel_rack: false, mixer: false, playlist: false, piano_roll: true, ..session.view };
+    let mut rig = Rig::windows(session, PACE, |app| app);
+    let marked = |rig: &mut Rig, command: &str| {
+        rig.h.state_mut().invoke(command);
+        let copied = rig.app().copied;
+        rig.frames(1);
+        copied
+    };
+    assert!(!marked(&mut rig, "edit.copy") && !marked(&mut rig, "edit.cut"), "an empty pattern copies nothing");
+    rig.run("note.add", json!({"start": 0, "len": 48, "key": 60}));
+    assert!(marked(&mut rig, "edit.copy"), "Edit ▸ Copy took a note");
+    assert!(!rig.app().copied, "the frame put the text there and is done");
 }

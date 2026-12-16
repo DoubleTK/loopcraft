@@ -199,6 +199,7 @@ fn busy() -> (Arc<Project>, Arc<SampleBank>) {
         fine: (pad % 3) as f32 * 0.1,
         cutoff: 0.0,
         resonance: 0.0,
+        release: 0.0,
         slide: false,
         muted: false,
         porta: false,

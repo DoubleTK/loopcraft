@@ -150,7 +150,7 @@ impl Press {
 
     /// Whether the press began on a control of `group`. Ask for each control of the group.
     fn began_on(self, ui: &Ui, group: &'static str, resp: &Response) -> bool {
-        let id = egui::Id::new(group);
+        let id = egui::Id::unique(group);
         if resp.is_pointer_button_down_on() {
             ui.data_mut(|d| d.insert_temp(id, self.started));
         }
@@ -226,6 +226,7 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
                     fine: n.fine.clamp(-100.0, 100.0) / 100.0,
                     cutoff: 0.0,
                     resonance: 0.0,
+                    release: 0.0,
                     len: f64::from(n.len.max(1)),
                     seed,
                     porta: false,
@@ -267,7 +268,7 @@ fn glow(ui: &Ui, id: u32, lit: bool) -> f32 {
     // With reduce motion the light goes out as it came on: at once.
     let fade = if t::eases() { (-ui.input(|i| i.stable_dt).min(0.1) / 0.09).exp() } else { 0.0 };
     let level = ui.data_mut(|data| {
-        let level = data.get_temp_mut_or_default::<f32>(egui::Id::new(("rack.light", id)));
+        let level = data.get_temp_mut_or_default::<f32>(egui::Id::unique(("rack.light", id)));
         *level = if lit { 1.0 } else { *level * fade };
         if *level < 0.03 {
             *level = 0.0;
@@ -290,7 +291,7 @@ pub fn fit(size: egui::Vec2, chrome: egui::Vec2) -> egui::Vec2 {
 
 /// The height the rack wants: its header, its rows, the graph editor when open, and the footer.
 pub fn height(session: &Session, ctx: &egui::Context) -> f32 {
-    let graph = if ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rack.graph"))).unwrap_or(false) { GRAPH_H } else { 0.0 };
+    let graph = if ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("rack.graph"))).unwrap_or(false) { GRAPH_H } else { 0.0 };
     HEAD + shown(session).len() as f32 * ROW + graph + FOOT + 4.0
 }
 
@@ -333,7 +334,7 @@ pub fn tools(app: &mut LoopcraftApp, ui: &mut Ui) {
         return;
     }
     let graph = Rect::from_center_size(pos2(bar.right() - 13.0, bar.center().y), egui::Vec2::splat(22.0));
-    let open = ui.data(|d| d.get_temp::<bool>(egui::Id::new("rack.graph")).unwrap_or(false));
+    let open = ui.data(|d| d.get_temp::<bool>(egui::Id::unique("rack.graph")).unwrap_or(false));
     let hint = "Graph editor: velocity, pan, pitch and shift of the selected channel's steps";
     widgets::bare_button(app, ui, "rack.graph", graph, Icon::Mixer, open, t::TEXT(), hint);
     let bars = project.pattern_len(pattern) / project.bar_ticks().max(1);
@@ -383,7 +384,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // The graph editor is view state of this panel alone, kept in egui's memory under the toggle's
     // id: whether it is open (a `bool`) and what it edits (a `Graph`). The toggle is painted in the
     // footer but its click is read here, so the panel is sized for the strip in the same frame.
-    let graph_id = egui::Id::new("rack.graph");
+    let graph_id = egui::Id::unique("rack.graph");
     let (was_open, kind) = ui.data(|d| (d.get_temp::<bool>(graph_id).unwrap_or(false), d.get_temp::<Graph>(graph_id).unwrap_or_default()));
     let graph_open = was_open != ui.ctx().read_response(graph_id).is_some_and(|r| r.clicked());
     let mut graph_kind = kind;
@@ -420,7 +421,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // To the keyboard a row is two Tab stops, its controls and its steps, and the rows together
     // are two grids: the arrows go along a row and to the same place in the rows beside it. The
     // cell the keyboard is on, or is sent to, is laid out wherever it is scrolled to.
-    let (controls, stepped) = (egui::Id::new("rack.controls"), egui::Id::new("rack.steps"));
+    let (controls, stepped) = (egui::Id::unique("rack.controls"), egui::Id::unique("rack.steps"));
     for (row, (i, ch)) in rows.iter().filter_map(|&i| Some((i, project.channels.get(i)?))).enumerate() {
         let cy = slot_y(row) + ROW / 2.0;
         if hidden(Rect::from_x_y_ranges(rect.x_range(), cy - ROW..=cy + ROW)) && !app.focus.keeps(controls, None, row) && !app.focus.keeps(stepped, None, row) {
@@ -437,7 +438,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // To a screen reader a row is a group named by its channel, and its controls are named
         // by what they are within it.
         let row_rect = Rect::from_x_y_ranges(rect.x_range(), cy - ROW / 2.0..=cy + ROW / 2.0);
-        let row_ui = widgets::group(app, ui, egui::Id::new(("rack.row", ch.id)), row_rect, || format!("{}, channel {}", ch.name, i + 1));
+        let row_ui = widgets::group(app, ui, egui::Id::unique(("rack.row", ch.id)), row_rect, || format!("{}, channel {}", ch.name, i + 1));
         let ui = &row_ui;
 
         let resp = widgets::led(app, ui, &id("mute"), cell(10.0, 15.0, 15.0), project.channel_audible(i), "Mute / solo: click to mute, right-click to solo");
@@ -453,8 +454,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let key = app.drag_key(&id("pan"));
             app.exec("channel.set", json!({"channel": i, "pan": v * 2.0 - 1.0, "drag": key}));
         }
-        app.focus.cell(ui, egui::Id::new(id("pan")), control(1).slider());
-        widgets::access(app, ui, egui::Id::new(id("pan")), |node| {
+        app.focus.cell(ui, egui::Id::unique(id("pan")), control(1).slider());
+        widgets::access(app, ui, egui::Id::unique(id("pan")), |node| {
             node.set_label("Panning");
             node.set_value(mixer::pan_reading(ch.pan));
         });
@@ -463,8 +464,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let key = app.drag_key(&id("volume"));
             app.exec("channel.set", json!({"channel": i, "volume": v, "drag": key}));
         }
-        app.focus.cell(ui, egui::Id::new(id("volume")), control(2).slider());
-        widgets::access(app, ui, egui::Id::new(id("volume")), |node| {
+        app.focus.cell(ui, egui::Id::unique(id("volume")), control(2).slider());
+        widgets::access(app, ui, egui::Id::unique(id("volume")), |node| {
             node.set_label("Volume");
             node.set_value(format!("{:.0}%", ch.volume * 100.0));
         });
@@ -724,7 +725,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let (label, param) = graph_kind.names();
         let kind = Rect::from_min_size(pos2(rect.left() + 108.0, strip.top()), vec2(112.0, 22.0));
         widgets::text_button(app, ui, "rack.graph.kind", kind, label, false, "What the graph's bars edit");
-        if let Some(resp) = ui.ctx().read_response(egui::Id::new("rack.graph.kind")) {
+        if let Some(resp) = ui.ctx().read_response(egui::Id::unique("rack.graph.kind")) {
             egui::Popup::menu(&resp).show(|ui| {
                 for g in Graph::ALL {
                     let (label, param) = g.names();
@@ -801,16 +802,23 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 
     let add = Rect::from_min_max(pos2(rect.left() + 108.0, rect.bottom() - 30.0), pos2(rect.left() + 220.0, rect.bottom() - 9.0));
     let resp = widgets::icon_button(app, ui, "rack.add", add, Icon::Plus, false, t::TEXT(), "Add a channel");
-    let mut kind = None;
-    egui::Popup::menu(&resp).show(|ui| {
-        for k in loopcraft_engine::workspace::visible_kinds().iter().filter(|k| k.is_generator()) {
-            if widgets::menu_item(app, ui, "rack.add.menu", k.id(), k.label(), true) {
-                kind = Some(*k);
+    let (mut kind, mut installed) = (None, None);
+    // A click on the list's scroll bar must not close it: its entries close it when chosen.
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        widgets::menu_scroll(ui, "rack.add.menu", |ui| {
+            for k in loopcraft_engine::workspace::visible_kinds().iter().filter(|k| k.is_generator()) {
+                if widgets::menu_item(app, ui, "rack.add.menu", k.id(), k.label(), true) {
+                    kind = Some(*k);
+                }
             }
-        }
+            installed = widgets::installed_instruments(app, ui, "rack.add.menu");
+        });
     });
     if let Some(k) = kind {
         app.exec("channel.add", json!({"kind": k.id()}));
+    }
+    if let Some(plugin) = installed {
+        app.exec("plugin.addInstalled", json!({"plugin": plugin}));
     }
 }
 
@@ -832,7 +840,7 @@ pub fn mini_notes(p: &egui::Painter, rect: Rect, project: &Arc<Project>, pattern
             let x = rect.left() + rect.width() * n.start as f32 / len;
             let w = (rect.width() * n.len as f32 / len - 1.0).max(1.5);
             let y = rect.bottom() - (f32::from(n.key.saturating_sub(lo)) + 1.0) / span * rect.height();
-            egui::epaint::ClippedShape { clip_rect: clip, shape: egui::Shape::rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, h)), 0.0, color) }
+            egui::epaint::ClippedShape::new(clip, egui::Shape::rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, h)), 0.0, color))
         };
         let meshes = ctx.tessellate(notes.map(shape).collect(), ctx.pixels_per_point()).into_iter().filter_map(|made| match made.primitive {
             egui::epaint::Primitive::Mesh(mesh) => Some(mesh),

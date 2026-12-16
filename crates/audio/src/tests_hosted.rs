@@ -127,6 +127,35 @@ fn clocked_at(uid: u64) -> Vec<(usize, f32, Transport)> {
     ours.into_iter().map(|(_, frames, rate, t)| (frames, rate, t)).collect()
 }
 
+/// The stand-in that keeps the parameter changes it is handed, by its uid, in [`TURNED`]: it has
+/// three parameters, 4 to 6.
+struct Knobs(u64);
+
+static TURNED: Mutex<Vec<(u64, Vec<hosted::Change>)>> = Mutex::new(Vec::new());
+
+/// What the stand-in [`Knobs`] with `uid` was handed, call by call, and forgets it (the other
+/// tests' stand-ins are left alone).
+fn turned(uid: u64) -> Vec<Vec<hosted::Change>> {
+    let mut all = TURNED.lock().unwrap();
+    let (ours, rest): (Vec<_>, Vec<_>) = all.drain(..).partition(|(u, _)| *u == uid);
+    *all = rest;
+    ours.into_iter().map(|(_, changes)| changes).collect()
+}
+
+impl Hosted for Knobs {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {}
+
+    fn params(&self) -> Vec<hosted::Param> {
+        let knob =
+            |id: u32| hosted::Param { id, name: format!("Knob {id}"), min: 0.0, max: 1.0, default: 0.5, normal_default: 0.5, steps: 0, automatable: true };
+        (4..7).map(knob).collect()
+    }
+
+    fn automate(&mut self, changes: &[hosted::Change]) {
+        TURNED.lock().unwrap().push((self.0, changes.to_vec()));
+    }
+}
+
 /// The loads of the plugin with uid [`COUNTED`], which only the test that counts them uses: the
 /// other tests load theirs at the same time.
 static LOADS: AtomicUsize = AtomicUsize::new(0);
@@ -148,6 +177,7 @@ impl Loader for Stand {
             "saving" => Ok(Box::new(Saving)),
             "cued" => Ok(Box::new(Cued)),
             "rated" => Ok(Box::new(Rated(rate))),
+            "knobs" => Ok(Box::new(Knobs(entry.uid))),
             "late" => Ok(Box::new(Late(std::iter::repeat_n((0.0, 0.0), LATE).collect()))),
             _ => Err(format!("no plugin {}", entry.id)),
         }
@@ -291,6 +321,47 @@ fn the_time_a_hosted_plugin_is_told_runs_on_through_a_tempo_change() {
     }
     let last = told.last().map(|(_, t)| *t).unwrap_or_default();
     assert!(last.quarters > 9.5 && (last.tempo - 60.0).abs() < 0.01, "past the change: {last:?}");
+}
+
+#[test]
+fn a_hosted_plugin_is_told_the_loop_region_playback_goes_round() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    // 120 BPM for two bars, then 60: a loop over the third bar starts 4 s in and ends 8 s in.
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 90), true);
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    for (track, (start, source)) in [(0, ClipSource::Pattern { index: 0 }), (8 * PPQ, ClipSource::Automation { index: 0 })].into_iter().enumerate() {
+        p.clips.push(Clip { track, start, len: 16 * PPQ - start, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.set_loop(Some((8 * PPQ, 12 * PPQ)));
+    let mut out = vec![0.0; 2 * 256];
+    let mut told = |r: &mut Renderer| {
+        r.render(&mut out);
+        clocked(90).into_iter().map(|(_, t)| t.cycle).collect::<Vec<_>>()
+    };
+    // Standing still and playing alike, each block is told the region.
+    let still = told(&mut r);
+    let [Some(cycle)] = still[..] else { panic!("one block, told a loop: {still:?}") };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(cycle.start, 8.0) && near(cycle.end, 12.0) && near(cycle.start_seconds, 4.0) && near(cycle.end_seconds, 8.0), "{cycle:?}");
+    r.play();
+    let played = told(&mut r);
+    assert!(!played.is_empty() && played.iter().all(|c| *c == Some(cycle)), "{played:?}");
+    // With looping off, a pattern played or no region set, playback goes round none: none is told.
+    r.looping = false;
+    let unlooped = told(&mut r);
+    r.looping = true;
+    r.mode = PlayMode::Pattern(0);
+    let pattern = told(&mut r);
+    r.mode = PlayMode::Song;
+    r.set_loop(None);
+    let unset = told(&mut r);
+    for (what, cycles) in [("looping off", unlooped), ("a pattern", pattern), ("no region", unset)] {
+        assert!(!cycles.is_empty() && cycles.iter().all(Option::is_none), "{what}: {cycles:?}");
+    }
 }
 
 #[test]
@@ -1122,4 +1193,138 @@ fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     // Both arrive together, where the note is: the export cuts what the mix is late by.
     assert_eq!(left[1999], 0.0);
     assert!((left[2000] - 1.0).abs() < 1e-4, "both notes from the same frame: {}", left[2000]);
+}
+
+#[test]
+fn a_curve_on_an_installed_plugins_parameter_reaches_the_plugin_as_each_block_starts() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("knobs", 130), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 131), false), ..EffectSlot::default() });
+    let channel = p.channels[0].id;
+    let curves = [
+        (Target::ChannelPluginParam { channel, id: 4 }, 0.25, 0),
+        (Target::EffectPluginParam { insert: 0, slot: 0, id: 5 }, 0.75, 0),
+        // Over the first: the curve read last is where the parameter is left.
+        (Target::ChannelPluginParam { channel, id: 4 }, 0.5, 0),
+        // Not under the playhead yet.
+        (Target::ChannelPluginParam { channel, id: 6 }, 1.0, 768),
+    ];
+    for (index, (target, value, start)) in curves.into_iter().enumerate() {
+        p.automation.push(AutomationClip { target, points: vec![AutoPoint::at(0, value), AutoPoint::at(768, value)], ..AutomationClip::default() });
+        p.clips.push(Clip {
+            track: index,
+            start,
+            len: 768,
+            offset: 0,
+            source: ClipSource::Automation { index },
+            muted: false,
+            group: 0,
+            audio: Default::default(),
+        });
+    }
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let ids = |uid: u64| r.hosts().params(uid).iter().map(|param| param.id).collect::<Vec<_>>();
+    assert_eq!((ids(130), ids(131), ids(99)), (vec![4, 5, 6], vec![4, 5, 6], vec![]), "the parameters each copy said it has");
+    let mut out = vec![0.0; 2 * 256];
+    // Stopped in song mode, at the start of the curves, they send nothing.
+    r.mode = PlayMode::Song;
+    r.render(&mut out);
+    r.play();
+    for _ in 0..3 {
+        r.render(&mut out);
+    }
+    // Stopped again (back at the start, under the same curves): nothing more.
+    r.stop();
+    r.render(&mut out);
+    let of = turned;
+    let change = |id: u32, value: f32| hosted::Change { id, at: 0, value };
+    assert_eq!(of(130), vec![vec![change(4, 0.25), change(4, 0.5)]; 3], "a block's curves in one call, in the order they are read");
+    assert_eq!(of(131), vec![vec![change(5, 0.75)]; 3]);
+}
+
+#[test]
+fn an_installed_effect_switched_off_under_a_curve_is_not_left_holding_its_values() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    let mut p = project();
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 132), false), enabled: false, ..EffectSlot::default() });
+    // A beat-long curve: half a second, 4000 frames.
+    p.automation.push(AutomationClip {
+        target: Target::EffectPluginParam { insert: 0, slot: 0, id: 4 },
+        points: vec![AutoPoint::at(0, 0.3)],
+        ..AutomationClip::default()
+    });
+    p.clips.push(Clip {
+        track: 0,
+        start: 0,
+        len: 96,
+        offset: 0,
+        source: ClipSource::Automation { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    // The song goes on past it for two bars (it would go round at the curve's end otherwise).
+    let pattern = ClipSource::Pattern { index: 0 };
+    p.clips.push(Clip { track: 1, start: 0, len: 768, offset: 0, source: pattern, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut out = vec![0.0; 2 * 4096];
+    // Off all through the curve...
+    for _ in 0..2 {
+        r.render(&mut out);
+    }
+    // ...and switched on past its end: the first block it processes is handed nothing.
+    p.mixer[0].effects[0].enabled = true;
+    r.set_project(Arc::new(p));
+    r.render(&mut out);
+    assert_eq!(turned(132), Vec::<Vec<hosted::Change>>::new());
+}
+
+#[test]
+fn a_curve_meant_for_a_plugin_not_loaded_yet_never_reaches_the_one_it_replaces_under_its_uid() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("knobs", 133), true);
+    let channel = p.channels[0].id;
+    p.automation.push(AutomationClip {
+        target: Target::ChannelPluginParam { channel, id: 4 },
+        points: vec![AutoPoint::at(0, 0.5), AutoPoint::at(768, 0.5)],
+        ..AutomationClip::default()
+    });
+    p.clips.push(Clip {
+        track: 0,
+        start: 0,
+        len: 768,
+        offset: 0,
+        source: ClipSource::Automation { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    assert_eq!(turned(133).len(), 1, "its own copy is handed the curve");
+
+    // Another plugin under the same uid: until its copy is loaded, the old one plays on, and
+    // neither its parameters nor the curve meant for the new one are taken for the new one's.
+    let (old, new) = (entry("knobs", 133), Entry { path: "other.clap".into(), ..entry("knobs", 133) });
+    p.channels[0].plugin = Plugin::of_hosted(new.clone(), true);
+    r.set_project(Arc::new(p.clone()));
+    let hosts = r.hosts();
+    assert!(hosts.get(133).is_some() && hosts.params_of(&old).is_some_and(|params| params.len() == 3));
+    assert!(!hosts.plays(&new) && hosts.params_of(&new).is_none());
+    for _ in 0..2 {
+        r.render(&mut out);
+    }
+    assert_eq!(turned(133), Vec::<Vec<hosted::Change>>::new(), "the old copy is handed nothing meant for the new");
+    // Loaded, the new copy takes the curve.
+    drop(r.set_hosts(Arc::new(Hosts::build(&p, 8000.0, &hosts))));
+    assert!(r.hosts().plays(&new));
+    r.render(&mut out);
+    assert_eq!(turned(133), vec![vec![hosted::Change { id: 4, at: 0, value: 0.5 }]]);
 }

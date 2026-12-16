@@ -226,6 +226,8 @@ const TARGETS: &[&str] = &[
     "effect-param",
     "effect-enabled",
     "send-level",
+    "channel-plugin-param",
+    "effect-plugin-param",
     "tempo",
     "nonsense",
 ];
@@ -353,6 +355,7 @@ impl Maker<'_> {
         json!({
             "type": *self.rng.pick(TARGETS), "channel": channel, "insert": place(self.rng, p.mixer.len().min(6)), "slot": place(self.rng, 2),
             "param": place(self.rng, 12), "to": place(self.rng, p.mixer.len().min(6)), "setting": setting,
+            "id": place(self.rng, 12),
         })
     }
 

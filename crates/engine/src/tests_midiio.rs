@@ -1126,6 +1126,13 @@ fn an_export_writes_what_is_written_or_what_is_heard() {
     let (out, smf) = read(&mut s, json!({"what": "pattern", "split": "single"}));
     assert_eq!((smf.format, smf.tracks.len(), smf.tracks[0].notes.len(), &out["tracks"]), (0, 1, 7, &json!(4)));
     assert_eq!(read(&mut s, json!({"what": "song"})).0["notes"], 0);
+    // file.export, the export dialog's command, takes both as options of its own: the same file.
+    for (expand, one_track) in [(false, false), (true, false), (false, true), (true, true)] {
+        run(&mut s, "file.export", json!({"path": path, "format": "midi", "mode": "pattern", "expand": expand, "one_track": one_track}));
+        let exported = std::fs::read(&path).unwrap();
+        read(&mut s, json!({"what": "pattern", "expand": expand, "split": if one_track { "single" } else { "byChannel" }}));
+        assert!(std::fs::read(&path).unwrap() == exported, "expand {expand}, one track {one_track}");
+    }
     for bad in [json!({"what": "loop"}), json!({"split": "tracks"}), json!({})] {
         assert!(s.execute("file.exportMidi", &bad).is_err() || bad.get("path").is_some(), "{bad}");
     }
@@ -1154,6 +1161,88 @@ fn an_export_writes_what_is_written_or_what_is_heard() {
     assert!(out["tempo_changes"].as_u64().unwrap() >= 31 && smf.tempos[1].tick == 396, "{out}");
     assert!(smf.tempos.windows(2).take(31).all(|w| (w[1].bpm - w[0].bpm - 1.5).abs() < 1e-3), "{:?}", smf.tempos);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_piano_roll_exports_its_own_score_alone() {
+    let dir = folder("channel");
+    let path = dir.join("melody.mid").to_str().unwrap().to_string();
+    let mut p = Project::default();
+    let synth = |name: &str| Channel { name: name.into(), plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+    let bass = p.add_channel(synth("Bass")).unwrap();
+    // Fifteen melodic MIDI channels later, the melody uses the same MIDI channel as the bass.
+    for _ in 0..14 {
+        p.add_channel(synth("Unused")).unwrap();
+    }
+    let melody = p.add_channel(synth("Melody")).unwrap();
+    let n = |start: u32, len: u32, key: u8, vel: u8| Note { start, len, key, vel: f32::from(vel) / 127.0, ..Note::default() };
+    p.patterns[0].notes.insert(p.channels[bass].id, vec![n(0, 96, 36, 120), n(96, 96, 43, 110)]);
+    // The melody waits a beat and a step before it starts.
+    p.patterns[0].notes.insert(p.channels[melody].id, vec![n(120, 48, 72, 90), n(168, 24, 74, 64), n(288, 96, 76, 127)]);
+    p.patterns.push(Pattern::default());
+    let mut s = Session::new(p);
+    s.channel = melody;
+    let source = s.project.patterns[0].clone();
+
+    let out = run(&mut s, "file.exportMidi", json!({"path": path, "what": "channel"}));
+    assert_eq!((&out["tracks"], &out["notes"]), (&json!(1), &json!(3)));
+    assert_eq!(out["warnings"], json!([]));
+    assert_eq!(s.project.patterns[0], source, "the source pattern is left as it was");
+    // Back into an empty pattern: the melody, rest and all, and nothing of the bass.
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "pattern": 1, "channel": melody}));
+    assert_eq!(notes_of(&s, 1, melody), notes_of(&s, 0, melody));
+    assert_eq!(notes_of(&s, 1, melody)[0], (120, 48, 72, 90));
+    assert!(notes_of(&s, 1, bass).is_empty());
+
+    let both = run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    assert!(both["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("share")));
+
+    // Another channel by its index; one that is not there is an error.
+    assert_eq!(run(&mut s, "file.exportMidi", json!({"path": path, "what": "channel", "channel": bass}))["notes"], 2);
+    assert!(s.execute("file.exportMidi", &json!({"path": path, "what": "channel", "channel": 99})).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_drum_score_returns_to_the_piano_roll_at_its_written_pitches() {
+    let dir = folder("drum-score");
+    let path = dir.join("score.mid");
+    for kind in [PluginKind::DrumSynth, PluginKind::DrumMachine, PluginKind::DrumPads] {
+        let mut s = Session::default();
+        let ch = s.edit().add_channel(Channel { plugin: Plugin::new(kind), ..Channel::default() }).unwrap();
+        s.channel = ch;
+        for (start, key) in [(120, 60), (168, 64)] {
+            run(&mut s, "note.add", json!({"start": start, "key": key, "len": 24}));
+        }
+        s.edit().patterns.push(Pattern::default());
+        run(&mut s, "file.exportMidi", json!({"what": "channel", "path": path}));
+        run(&mut s, "file.importMidi", json!({"mode": "intoPattern", "pattern": 1, "path": path}));
+        assert_eq!(notes_of(&s, 1, ch), notes_of(&s, 0, ch), "{kind:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deeply_nested_score_notes_use_another_track_when_the_midi_channels_run_out() {
+    let dir = folder("nested-score");
+    let path = dir.join("score.mid");
+    for kind in [PluginKind::TripleOsc, PluginKind::DrumSynth] {
+        let mut s = Session::default();
+        let ch = s.edit().add_channel(Channel { plugin: Plugin::new(kind), ..Channel::default() }).unwrap();
+        let id = s.project.channels[ch].id;
+        let score = (0..16).map(|i| Note { key: 36, start: 120 + i, len: 40 - 2 * i, vel: 1.0, ..Note::default() }).collect();
+        s.edit().patterns[0].notes.insert(id, score);
+        s.edit().patterns.push(Pattern::default());
+        s.channel = ch;
+        let out = run(&mut s, "file.exportMidi", json!({"what": "channel", "path": path}));
+        assert_eq!(out["tracks"], 2);
+        assert_eq!(out["warnings"], json!([]));
+        // A single-track request cannot represent this score. The file already saved still imports.
+        assert!(s.execute("file.exportMidi", &json!({"what": "channel", "path": path, "split": "single"})).is_err());
+        run(&mut s, "file.importMidi", json!({"mode": "intoPattern", "pattern": 1, "path": path}));
+        assert_eq!(notes_of(&s, 1, ch), notes_of(&s, 0, ch));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// What a file holds of the song, for every channel: (start, length, key, velocity) in order.

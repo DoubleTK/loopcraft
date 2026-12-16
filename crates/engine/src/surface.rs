@@ -13,7 +13,7 @@
 use loopcraft_project::{ControlKind, MAX_SURFACE, MAX_SURFACE_NAME, SurfaceControl, Target};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, describe_target, index, missing, need, parse_target, text, toggle};
+use crate::commands::{Command, cmd, describe, index, missing, need, parse_target, text, toggle};
 use crate::controllers::last_tweaked;
 use crate::{Error, Result, Session};
 
@@ -125,10 +125,15 @@ fn name(p: &Value, target_label: Option<&str>) -> Option<String> {
     text(p, "name").map(str::trim).filter(|name| !name.is_empty()).or(target_label).map(|name| name.chars().take(MAX_SURFACE_NAME).collect())
 }
 
-/// The parameter a command links to, checked against the project, and what it is called.
+/// The parameter a command links to, checked against the project, and what it is called. A
+/// control does not drive an installed plugin's parameter: its moves are written into the
+/// project, which keeps no value for one.
 fn target(s: &Session, p: &Value) -> Result<(Target, String)> {
     let target = parse_target(p)?;
-    let label = describe_target(&s.project, &target)?.0;
+    if matches!(target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. }) {
+        return Err(Error::BadParam("a control-surface control cannot drive an installed plugin's parameter: use an automation clip".into()));
+    }
+    let label = describe(s, &target)?.0;
     Ok((target, label))
 }
 

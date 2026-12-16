@@ -11,7 +11,7 @@ use crate::theme as t;
 use crate::widgets;
 use crate::{FileDialog, LoopcraftApp};
 
-const SIZE: egui::Vec2 = vec2(500.0, 406.0);
+const SIZE: egui::Vec2 = vec2(500.0, 436.0 + 3.0 * ROW);
 const PAD: f32 = 12.0;
 const ROW: f32 = 30.0;
 const LABEL_W: f32 = 112.0;
@@ -37,7 +37,7 @@ pub fn open(app: &mut LoopcraftApp, id: &str) -> bool {
 }
 
 fn window_id() -> egui::Id {
-    egui::Id::new("export")
+    egui::Id::unique("export")
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
@@ -52,7 +52,19 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
 /// cancelled file dialog or an export that is refused (its reason is in the hint bar) keeps the
 /// dialog open.
 fn export(app: &mut LoopcraftApp, options: &RenderOptions) -> bool {
-    let dialog = match (options.format, options.split) {
+    let Some(path) = pick_path(app, options.format, options.split) else { return false };
+    let mut params = json!(options);
+    if options.format == Format::Midi {
+        params["split"] = json!(Split::Single);
+    }
+    params["path"] = json!(path);
+    // (A MIDI file is written at once: there is nothing to render.)
+    params["background"] = json!(true);
+    app.exec("file.export", params).is_some()
+}
+
+fn pick_path(app: &mut LoopcraftApp, format: Format, split: Split) -> Option<String> {
+    let dialog = match (format, split) {
         (Format::Midi, _) => FileDialog::ExportMidi,
         (Format::Wav, Split::Single) => FileDialog::ExportWav,
         (Format::Flac, Split::Single) => FileDialog::ExportFlac,
@@ -60,11 +72,11 @@ fn export(app: &mut LoopcraftApp, options: &RenderOptions) -> bool {
         (Format::Ogg, Split::Single) => FileDialog::ExportOgg,
         _ => FileDialog::ExportFolder,
     };
-    let Some(mut path) = app.picker.as_mut().and_then(|pick| pick(dialog)) else { return false };
+    let mut path = app.picker.as_mut()?(dialog)?;
     // A name typed without an extension gets the format's, as a saved project gets its own: not
     // every host's file dialog adds it.
     if dialog != FileDialog::ExportFolder && std::path::Path::new(&path).extension().is_none() {
-        let extension = match options.format {
+        let extension = match format {
             Format::Wav => "wav",
             Format::Flac => "flac",
             Format::Mp3 => "mp3",
@@ -73,11 +85,13 @@ fn export(app: &mut LoopcraftApp, options: &RenderOptions) -> bool {
         };
         path = format!("{path}.{extension}");
     }
-    let mut params = json!(options);
-    params["path"] = json!(path);
-    // (A MIDI file is written at once: there is nothing to render.)
-    params["background"] = json!(true);
-    app.exec("file.export", params).is_some()
+    Some(path)
+}
+
+pub(crate) fn piano_score(app: &mut LoopcraftApp) {
+    if let Some(path) = pick_path(app, Format::Midi, Split::Single) {
+        app.exec("file.exportMidi", json!({"path": path, "what": "channel"}));
+    }
 }
 
 /// The rows of a dialog of options: a caption on the left, the control's rect on the right. Its
@@ -197,8 +211,19 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, o: &mut RenderOptions) -> bool {
     rows.pick(app, ui, "mode", "Range", &mut o.mode, ranges, "The whole playlist, the selected pattern or the loop region");
 
     let u = when(audio);
-    let splits = [(Split::Single, "single", "One file"), (Split::Tracks, "tracks", "Mixer tracks"), (Split::Channels, "channels", "Channels")];
-    rows.pick(app, u, "split", "Files", &mut o.split, &splits, "The mix in one file, or a folder with a file per mixer track or channel");
+    // A pattern has no playlist tracks to split.
+    let song = o.mode != Range::Pattern;
+    if !song && o.split == Split::Lanes {
+        o.split = Split::Single;
+    }
+    let splits = [
+        (Split::Single, "single", "One file"),
+        (Split::Tracks, "tracks", "Mixer tracks"),
+        (Split::Channels, "channels", "Channels"),
+        (Split::Lanes, "lanes", "Playlist tracks"),
+    ];
+    let splits = splits.get(..if song { 4 } else { 3 }).unwrap_or_default();
+    rows.pick(app, u, "split", "Files", &mut o.split, splits, "The mix in one file, or a folder with a file per mixer track, channel or playlist track");
     let rates = [(44100, "44100", "44.1 kHz"), (48000, "48000", "48 kHz"), (88200, "88200", "88.2 kHz"), (96000, "96000", "96 kHz")];
     let rates = rates.get(..if mp3 { 2 } else { 4 }).unwrap_or_default();
     rows.pick(app, u, "rate", "Sample rate", &mut o.sample_rate, rates, "44.1 kHz is the standard for music, 48 kHz for video");
@@ -225,7 +250,27 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, o: &mut RenderOptions) -> bool {
     rows.pick(app, when(audio && o.tail_mode != Tail::Cut), "tailSecs", "Longest tail", &mut o.tail, &lengths, "The tail ends at silence, or after this long");
     let peaks = [(None, "off", "Off"), (Some(0.0), "0", "0 dB"), (Some(-0.3), "0.3", "-0.3 dB"), (Some(-1.0), "1", "-1 dB"), (Some(-3.0), "3", "-3 dB")];
     rows.pick(app, u, "normalize", "Normalise", &mut o.normalize, &peaks, "Brings the loudest peak of each file to this level");
-    rows.toggle(app, u, "masterFx", "Master effects", &mut o.master_fx, "Off exports without the effects on the master track");
+    rows.toggle(
+        app,
+        when(audio && o.split == Split::Tracks),
+        "includeMaster",
+        "Include master",
+        &mut o.include_master,
+        "Write the full mix alongside the mixer tracks",
+    );
+    rows.toggle(app, u, "insertFx", "Insert effects", &mut o.insert_fx, "Off bypasses effects on every mixer track except the master for this export");
+    rows.toggle(
+        app,
+        when(audio && (o.split != Split::Tracks || o.include_master)),
+        "masterFx",
+        "Master effects",
+        &mut o.master_fx,
+        "Off exports without the effects on the master track",
+    );
+    // A MIDI file's own choices, out of reach for sound.
+    let m = when(!audio);
+    rows.toggle(app, m, "expand", "As heard", &mut o.expand, "Write arpeggios, echoes, layers and swing as they play, not the notes as written");
+    rows.toggle(app, m, "oneTrack", "One track", &mut o.one_track, "All channels in one track (a format 0 file), for players that read only one");
 
     let estimate = estimate(app, o);
     let line = Rect::from_min_max(pos2(inner.left() + 2.0, panel.bottom() + 4.0), pos2(inner.right(), panel.bottom() + 28.0));
@@ -321,9 +366,45 @@ mod tests {
         ] {
             *answer.borrow_mut() = Some(dir.join(name).to_str().unwrap().to_string());
             let options = if format == Format::Mp3 { mp3 } else { options };
-            let single = RenderOptions { format, split: if format == Format::Midi { Split::Channels } else { Split::Single }, ..options };
+            let single = RenderOptions { format, split: if format == Format::Midi { Split::Lanes } else { Split::Single }, ..options };
             assert!(exported(&mut app, &single) && asked.borrow().last() == Some(&dialog) && dir.join(name).is_file(), "{name}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn insert_effects_can_be_toggled_independently_for_audio() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.h.state_mut().invoke("file.export");
+        rig.frames(2);
+        let effects = |rig: &crate::rig::Rig| rig.app().session.view.export.map(|o| (o.insert_fx, o.master_fx));
+        assert_eq!(effects(&rig), Some((true, true)));
+        rig.click("export.insertFx");
+        assert_eq!(effects(&rig), Some((false, true)));
+        rig.click("export.format.midi");
+        rig.click("export.insertFx");
+        assert_eq!(effects(&rig), Some((false, true)));
+        rig.click("export.format.wav");
+        rig.click("export.masterFx");
+        rig.click("export.insertFx");
+        assert_eq!(effects(&rig), Some((true, false)));
+    }
+
+    #[test]
+    fn a_midi_files_own_choices_are_in_the_dialog_and_out_of_reach_for_sound() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        let options = |rig: &crate::rig::Rig| rig.app().session.view.export.map(|o| (o.format, o.expand, o.one_track));
+        rig.h.state_mut().invoke("file.exportMidi");
+        rig.frames(2);
+        rig.click("export.expand");
+        rig.click("export.oneTrack");
+        assert_eq!(options(&rig), Some((Format::Midi, true, true)));
+        // The two rows sit under the others, inside the dialog, above its buttons.
+        let (above, last) = (rig.rect("export.masterFx"), rig.rect("export.oneTrack"));
+        assert!(rig.rect("export.expand").top() > above.bottom() && last.bottom() < rig.rect("export.go").top(), "{above:?} {last:?}");
+        // For sound they stay as set, and out of reach.
+        rig.click("export.format.wav");
+        rig.click("export.oneTrack");
+        assert_eq!(options(&rig), Some((Format::Wav, true, true)));
     }
 }

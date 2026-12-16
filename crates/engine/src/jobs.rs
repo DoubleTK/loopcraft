@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 
 use loopcraft_audio::{Offline, PlayMode, SampleBank};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::Project;
+use loopcraft_project::{ClipSource, Project};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -109,10 +109,13 @@ pub struct Output {
     pub audio: Option<AudioBuffer>,
 }
 
-/// One render of a job: the file it becomes and, for a stem, the channels that sound in it.
+/// One file and the channel, insert output or playlist lane it renders.
+#[derive(Default)]
 pub(crate) struct Part {
     pub file: String,
     pub solo: Option<Vec<usize>>,
+    pub lane: Option<usize>,
+    pub insert: Option<usize>,
 }
 
 /// What a job renders, of which project.
@@ -163,7 +166,7 @@ impl RenderJob {
 
     /// A job that hands back the audio as rendered.
     pub(crate) fn audio(source: Source) -> Self {
-        Self::new(source, None, vec![Part { file: String::new(), solo: None }], None)
+        Self::new(source, None, vec![Part::default()], None)
     }
 
     fn new(source: Source, write: Option<RenderOptions>, parts: Vec<Part>, folder: Option<String>) -> Self {
@@ -199,10 +202,23 @@ impl RenderJob {
                 (channel.muted, channel.solo) = (!sounding.contains(&i), false);
             }
         }
+        // Only the lane's clips sound; automation clips on every lane go on moving what they move.
+        if let Some(lane) = part.lane {
+            for clip in project.clips.iter_mut().filter(|c| c.track != lane && !matches!(c.source, ClipSource::Automation { .. })) {
+                clip.muted = true;
+            }
+        }
+        if part.insert.unwrap_or(0) == 0
+            && self.write.is_some_and(|o| !o.master_fx)
+            && let Some(master) = project.mixer.first_mut()
+        {
+            master.effects.clear();
+        }
         let (project, bank) = (Arc::new(project), bank.clone());
-        match *span {
-            Some(span) => Offline::span(project, bank, *sample_rate, *mode, span, *tail),
-            None => Offline::whole(project, bank, *sample_rate, *mode, *tail),
+        match (*span, part.insert) {
+            (Some(span), Some(insert)) => Offline::span_output(project, bank, *sample_rate, *mode, span, *tail, insert),
+            (Some(span), None) => Offline::span(project, bank, *sample_rate, *mode, span, *tail),
+            (None, _) => Offline::whole(project, bank, *sample_rate, *mode, *tail),
         }
     }
 
@@ -251,7 +267,7 @@ impl RenderJob {
         let (frames, peak) = (audio.frames(), audio.peak());
         if o.split == Split::Single {
             self.out.value = json!({"path": file, "frames": frames, "seconds": frames as f64 / f64::from(o.sample_rate), "peak": peak});
-        } else if peak < 1e-5 {
+        } else if peak == 0.0 || (o.split != Split::Lanes && peak < 1e-5) {
             // What is silent in the mix gets no file.
             return Ok(None);
         }

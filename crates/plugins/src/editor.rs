@@ -1,10 +1,10 @@
 //! The windows plugin editors show in. On Windows each editor is embedded in a window of ours,
-//! owned by the app's window so that it stays in front of it; elsewhere an editor shows in a
-//! window of its own when the plugin can make one.
+//! owned by the app's window so that it stays in front of it; on macOS it is embedded in the
+//! content view of a window of ours; elsewhere an editor shows in a window of its own when the
+//! plugin can make one.
 //!
-//! shortcut: editors are embedded on Windows only. A plugin on macOS or Linux that can only be
-//! embedded (in an NSView, an X11 window) says it has no editor here; add those windows when a
-//! user of either reports one.
+//! shortcut: editors are embedded on Windows and macOS only. A plugin on Linux that can only be
+//! embedded (in an X11 window) says it has no editor here; add that window when a user reports one.
 
 use std::ffi::{CStr, c_void};
 
@@ -17,7 +17,7 @@ pub const API: &CStr = if cfg!(windows) {
 };
 
 /// Whether editors are embedded in windows of ours here.
-pub const EMBEDS: bool = cfg!(windows);
+pub const EMBEDS: bool = cfg!(any(windows, target_os = "macos"));
 
 #[cfg(windows)]
 mod win32 {
@@ -135,6 +135,13 @@ mod win32 {
         pub fn closed(&self) -> bool {
             self.closed.load(Ordering::Acquire)
         }
+
+        /// shortcut: a drag of this window's edges is not passed on to the editor yet.
+        pub fn user_size(&self) -> Option<(u32, u32)> {
+            None
+        }
+
+        pub fn revert(&mut self) {}
     }
 
     impl Drop for Window {
@@ -186,10 +193,167 @@ pub fn set_owner(window: *mut c_void) {
     let _ = window;
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod cocoa {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask};
+    use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; the delegate adds no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "LoopcraftPluginEditorDelegate"]
+        #[ivars = Arc<AtomicBool>]
+        struct Delegate;
+
+        unsafe impl NSObjectProtocol for Delegate {}
+
+        unsafe impl NSWindowDelegate for Delegate {
+            // The close button hides the window; it is taken down on the next idle, after the
+            // plugin's editor in it.
+            #[unsafe(method(windowShouldClose:))]
+            fn window_should_close(&self, sender: &NSWindow) -> bool {
+                self.ivars().store(true, Ordering::Release);
+                sender.orderOut(None);
+                crate::wake();
+                false
+            }
+
+            // A drag of its edges: the interface is woken to pass the new size on to the editor
+            // (`Window::user_size`), which it would otherwise do only at its next frame.
+            #[unsafe(method(windowDidResize:))]
+            fn window_did_resize(&self, _notification: &NSNotification) {
+                crate::wake();
+            }
+        }
+    );
+
+    impl Delegate {
+        fn new(mtm: MainThreadMarker, closed: Arc<AtomicBool>) -> Retained<Delegate> {
+            let this = Delegate::alloc(mtm).set_ivars(closed);
+            // SAFETY: NSObject's plain initialiser.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    pub struct Window {
+        window: Retained<NSWindow>,
+        _delegate: Retained<Delegate>,
+        closed: Arc<AtomicBool>,
+        /// The size the editor in it was last given, in points.
+        size: Cell<(u32, u32)>,
+    }
+
+    impl Window {
+        pub fn open(title: &str, width: u32, height: u32, resizable: bool) -> Result<Window, String> {
+            let mtm = MainThreadMarker::new().ok_or("plugin editors are shown from the main thread")?;
+            let mut style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
+            if resizable {
+                style |= NSWindowStyleMask::Resizable;
+            }
+            let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(f64::from(width.min(16384)), f64::from(height.min(16384))));
+            // SAFETY: a plain window of ours, on the main thread; it is not released when closed,
+            // so it lives as long as `window` holds it.
+            let window = unsafe {
+                let window = NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false);
+                window.setReleasedWhenClosed(false);
+                // In front of the app's window while the app is in front, as the editor's owner.
+                window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+                window
+            };
+            window.setHidesOnDeactivate(true);
+            window.setTitle(&NSString::from_str(title));
+            window.center();
+            let closed = Arc::new(AtomicBool::new(false));
+            let delegate = Delegate::new(mtm, closed.clone());
+            window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            if window.contentView().is_none() {
+                return Err("macOS would not make a window for the editor".into());
+            }
+            Ok(Window { window, _delegate: delegate, closed, size: Cell::new((width.min(16384), height.min(16384))) })
+        }
+
+        /// The window's content view, an `NSView`, that the editor is embedded in.
+        pub fn handle(&self) -> *mut c_void {
+            self.window.contentView().map_or(std::ptr::null_mut(), |view| Retained::as_ptr(&view).cast_mut().cast())
+        }
+
+        pub fn show(&self) {
+            self.window.makeKeyAndOrderFront(None);
+        }
+
+        pub fn raise(&self) {
+            if self.window.isMiniaturized() {
+                self.window.deminiaturize(None);
+            }
+            self.show();
+        }
+
+        /// The editor in it is now `width` × `height`.
+        pub fn resize(&mut self, width: u32, height: u32) {
+            resize_window(&self.window, width, height);
+            self.size.set((width.clamp(1, 16384), height.clamp(1, 16384)));
+        }
+
+        pub fn closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+
+        /// Puts the window back to the size the editor was last given.
+        pub fn revert(&mut self) {
+            let (width, height) = self.size.get();
+            resize_window(&self.window, width, height);
+        }
+
+        /// The size the user dragged the window to, when it is not the one the editor was given.
+        pub fn user_size(&self) -> Option<(u32, u32)> {
+            let frame = self.window.contentView()?.frame();
+            let now = (frame.size.width.round().clamp(1.0, 16384.0) as u32, frame.size.height.round().clamp(1.0, 16384.0) as u32);
+            (now != self.size.get()).then_some(now)
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            self.window.setDelegate(None);
+            self.window.close();
+        }
+    }
+
+    fn resize_window(window: &NSWindow, width: u32, height: u32) {
+        window.setContentSize(NSSize::new(f64::from(width.clamp(1, 16384)), f64::from(height.clamp(1, 16384))));
+    }
+
+    /// Makes the window whose content view is `handle` the size that holds an editor of `width` × `height`.
+    pub fn resize_handle(handle: *mut c_void, width: u32, height: u32) {
+        // SAFETY: `handle` is the content view of one of our windows, alive while its editor is.
+        let view = unsafe { handle.cast::<objc2_app_kit::NSView>().as_ref() };
+        if let Some(window) = view.and_then(|view| view.window()) {
+            resize_window(&window, width, height);
+        }
+    }
+
+    /// Cocoa sizes are in points, which editors are told in too.
+    pub fn scale() -> f64 {
+        1.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use cocoa::{Window, resize_handle, scale};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct Window;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Window {
     pub fn open(_title: &str, _width: u32, _height: u32, _resizable: bool) -> Result<Window, String> {
         Err("plugin editors are shown in windows of their own on this system".into())
@@ -203,12 +367,16 @@ impl Window {
     pub fn closed(&self) -> bool {
         true
     }
+    pub fn user_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    pub fn revert(&mut self) {}
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn resize_handle(_handle: *mut c_void, _width: u32, _height: u32) {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn scale() -> f64 {
     1.0
 }

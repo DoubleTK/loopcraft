@@ -6,6 +6,7 @@
 //! which the audio thread calls. Every call into the plugin's code runs under the crash guard.
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -14,15 +15,18 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_TRANSPORT,
-    CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
-    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, clap_event_header, clap_event_midi, clap_event_note, clap_event_note_expression,
-    clap_event_transport, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
+    CLAP_EVENT_TRANSPORT, CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING, clap_event_header, clap_event_midi, clap_event_note,
+    clap_event_note_expression, clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle};
 use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency};
-use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_host_params};
+use clap_sys::ext::params::{
+    CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED, CLAP_PARAM_RESCAN_ALL, clap_host_params,
+    clap_param_info, clap_plugin_params,
+};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
@@ -32,7 +36,7 @@ use clap_sys::plugin::clap_plugin;
 use clap_sys::process::clap_process;
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
-use loopcraft_audio::hosted::{Note, Plugin as Played, Saver, Touch, Transport};
+use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Saver, Touch, Transport};
 
 use crate::{guard, main_thread};
 
@@ -206,6 +210,32 @@ struct HostData {
     /// And the plugin destroyed it itself (`was_destroyed`): it is only acknowledged with
     /// `destroy`, never hidden.
     destroyed: AtomicBool,
+    /// It rescanned all its parameters (`CLAP_PARAM_RESCAN_ALL`), which invalidates the cookies
+    /// it gave them: changes go out with none from then on.
+    rescanned: AtomicBool,
+    /// Which host this is, for the tests to tell whether it was let go of.
+    #[cfg(test)]
+    serial: u64,
+}
+
+/// The hosts let go of, by serial.
+#[cfg(test)]
+pub(crate) static RELEASED_HOSTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+#[cfg(test)]
+static SERIALS: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+impl Drop for HostData {
+    fn drop(&mut self) {
+        RELEASED_HOSTS.lock().unwrap_or_else(PoisonError::into_inner).push(self.serial);
+    }
+}
+
+/// The serial of the host a plugin was given. The plugin calls with it while it is alive.
+#[cfg(test)]
+pub(crate) fn host_serial(host: *const clap_host) -> u64 {
+    // SAFETY: as the function says.
+    unsafe { data(host) }.serial
 }
 
 static HOST_NAME: &CStr = c"LoopCraft";
@@ -303,7 +333,12 @@ static GUI: clap_host_gui = clap_host_gui {
 
 static LATENCY: clap_host_latency = clap_host_latency { changed: Some(host_nothing) };
 
-unsafe extern "C" fn params_rescan(_host: *const clap_host, _flags: u32) {}
+unsafe extern "C" fn params_rescan(host: *const clap_host, flags: u32) {
+    if flags & CLAP_PARAM_RESCAN_ALL != 0 {
+        // SAFETY: the plugin calls back with the host it was given.
+        unsafe { data(host) }.rescanned.store(true, Ordering::Release);
+    }
+}
 unsafe extern "C" fn params_clear(_host: *const clap_host, _id: u32, _flags: u32) {}
 
 static PARAMS: clap_host_params = clap_host_params { rescan: Some(params_rescan), clear: Some(params_clear), request_flush: Some(host_nothing) };
@@ -314,9 +349,11 @@ pub struct Instance {
     plugin: *const clap_plugin,
     gui: *const clap_plugin_gui,
     state: *const clap_plugin_state,
-    /// Kept alive for the plugin, which holds pointers to them.
-    _host: Box<clap_host>,
-    data: Box<HostData>,
+    /// Kept alive for the plugin, which holds pointers to them: let go of after it is destroyed,
+    /// and never once it crashed (it is not destroyed then, and a thread of its own may still
+    /// call the host).
+    _host: ManuallyDrop<Box<clap_host>>,
+    data: ManuallyDrop<Box<HostData>>,
     pub name: String,
     /// Channels of its main input and output, read as it was set up (0: none).
     ins: usize,
@@ -331,6 +368,19 @@ pub struct Instance {
     pub(crate) editor: Mutex<Option<crate::editor::Window>>,
     /// Its editor was made floating, in a window of its own, and not destroyed yet (main thread).
     floating: AtomicBool,
+    /// Its parameters as it described them once set up, by id, with the cookie each is sent with.
+    params: Vec<(Param, usize)>,
+}
+
+/// The most parameters read of one plugin.
+const MOST_PARAMS: u32 = 1 << 16;
+
+/// A CLAP parameter's value for `value` (0..1 across its range): a whole step for a stepped one.
+/// Weighed between the two ends, so that no range of finite ends overflows.
+fn plain(param: &Param, value: f32) -> f64 {
+    let v = f64::from(value.clamp(0.0, 1.0));
+    let x = (param.min * (1.0 - v) + param.max * v).clamp(param.min, param.max);
+    if param.steps > 0 { x.round() } else { x }
 }
 
 // SAFETY: CLAP has a copy called from the main thread and the audio thread; which call is made on
@@ -360,7 +410,12 @@ impl Instance {
     /// `rate` in blocks of at most `max_block`. Main thread.
     pub fn new(lib: &Arc<Library>, id: &str, state: &[u8], rate: f32, max_block: usize) -> Result<Instance, String> {
         let name = lib.plugins.iter().find(|d| d.id == id).map_or_else(|| id.to_string(), |d| d.name.clone());
-        let data = Box::new(HostData::default());
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut data = Box::new(HostData::default());
+        #[cfg(test)]
+        {
+            data.serial = SERIALS.fetch_add(1, Ordering::Relaxed);
+        }
         let host = Box::new(clap_host {
             clap_version: CLAP_VERSION,
             host_data: (&raw const *data).cast_mut().cast(),
@@ -379,15 +434,23 @@ impl Instance {
             lib.crashed.store(code, Ordering::Release);
             format!("{name} crashed as it started: {}", guard::describe(code))
         };
+        // A plugin that crashed may still call the host from a thread of its own: what the host
+        // is made of is left for it, never let go of.
+        let leave = |host: Box<clap_host>, data: Box<HostData>, code| {
+            std::mem::forget((host, data));
+            stopped(code)
+        };
         // SAFETY: the factory is the file's; `host` and `cid` outlive the call, and the host
         // outlives the plugin (it is kept in the instance, which destroys the plugin first).
-        let plugin =
-            guard::call(|| unsafe { (*factory).create_plugin.map_or(ptr::null(), |create| create(factory, &*host, cid.as_ptr())) }).map_err(&stopped)?;
+        let plugin = match guard::call(|| unsafe { (*factory).create_plugin.map_or(ptr::null(), |create| create(factory, &*host, cid.as_ptr())) }) {
+            Ok(plugin) => plugin,
+            Err(code) => return Err(leave(host, data, code)),
+        };
         if plugin.is_null() {
             return Err(format!("{} has no plugin {id}", lib.path.display()));
         }
         // SAFETY: a plugin the factory made, used as CLAP says: init first, then its extensions.
-        let (ok, gui, state_ext, ports) = guard::call(|| unsafe {
+        let started = guard::call(|| unsafe {
             let ok = (*plugin).init.is_some_and(|init| init(plugin));
             let ext = |id: &CStr| (*plugin).get_extension.map_or(ptr::null(), |get| get(plugin, id.as_ptr()));
             (
@@ -395,16 +458,20 @@ impl Instance {
                 ext(CLAP_EXT_GUI).cast::<clap_plugin_gui>(),
                 ext(CLAP_EXT_STATE).cast::<clap_plugin_state>(),
                 ext(CLAP_EXT_AUDIO_PORTS).cast::<clap_plugin_audio_ports>(),
+                ext(CLAP_EXT_PARAMS).cast::<clap_plugin_params>(),
             )
-        })
-        .map_err(&stopped)?;
+        });
+        let (ok, gui, state_ext, ports, params) = match started {
+            Ok(started) => started,
+            Err(code) => return Err(leave(host, data, code)),
+        };
         let mut made = Instance {
             lib: lib.clone(),
             plugin,
             gui,
             state: state_ext,
-            _host: host,
-            data,
+            _host: ManuallyDrop::new(host),
+            data: ManuallyDrop::new(data),
             name,
             ins: 2,
             outs: 2,
@@ -413,6 +480,7 @@ impl Instance {
             latency: AtomicU32::new(0),
             editor: Mutex::new(None),
             floating: AtomicBool::new(false),
+            params: Vec::new(),
         };
         if !ok {
             return Err(format!("{} would not start", made.name));
@@ -421,6 +489,7 @@ impl Instance {
             log::warn!("{} did not take its saved state: it starts from its defaults", made.name);
         }
         (made.ins, made.outs) = made.channels(ports);
+        made.params = made.read_params(params)?;
         let max = u32::try_from(max_block).unwrap_or(u32::MAX);
         // SAFETY: an initialised plugin, not active yet.
         let active = made.call(|plugin| unsafe { (*plugin).activate.is_some_and(|activate| activate(plugin, f64::from(rate), 1, max)) })?;
@@ -457,6 +526,44 @@ impl Instance {
     /// The exception code of the crash that stopped it.
     pub fn crash(&self) -> Option<u32> {
         Some(self.crashed.load(Ordering::Acquire)).filter(|code| *code != 0)
+    }
+
+    /// Its parameters, those it hides left out, in order of id; an error if it crashed telling them. Main thread.
+    fn read_params(&self, ext: *const clap_plugin_params) -> Result<Vec<(Param, usize)>, String> {
+        // SAFETY: the plugin's own extension, asked as CLAP says; `info` is plain data it fills.
+        let mut params = self.call(|plugin| unsafe {
+            let Some((count, get)) = ext.as_ref().and_then(|ext| ext.count.zip(ext.get_info)) else { return Vec::new() };
+            (0..count(plugin).min(MOST_PARAMS))
+                .filter_map(|i| {
+                    let mut info: clap_param_info = std::mem::zeroed();
+                    if !get(plugin, i, &mut info) || info.flags & CLAP_PARAM_IS_HIDDEN != 0 {
+                        return None;
+                    }
+                    let name: Vec<u8> = info.name.iter().take_while(|c| **c != 0).map(|c| u8::from_ne_bytes(c.to_ne_bytes())).collect();
+                    let (min, max) = (info.min_value, info.max_value);
+                    if !(min.is_finite() && max.is_finite() && min <= max) {
+                        return None;
+                    }
+                    let default = if info.default_value.is_finite() { info.default_value.clamp(min, max) } else { min };
+                    let param = Param {
+                        id: info.id,
+                        name: String::from_utf8_lossy(&name).into_owned(),
+                        min,
+                        max,
+                        default,
+                        // CLAP's values are its units: a change's 0..1 is laid evenly across them ([`plain`]).
+                        normal_default: if max > min { (default - min) / (max - min) } else { 0.0 },
+                        // A stepped parameter takes whole values (CLAP), one a step.
+                        steps: if info.flags & CLAP_PARAM_IS_STEPPED != 0 { (max - min).round().clamp(1.0, f64::from(u32::MAX)) as u32 } else { 0 },
+                        automatable: info.flags & CLAP_PARAM_IS_AUTOMATABLE != 0 && info.flags & CLAP_PARAM_IS_READONLY == 0,
+                    };
+                    Some((param, info.cookie as usize))
+                })
+                .collect::<Vec<_>>()
+        })?;
+        params.sort_by_key(|(p, _)| p.id);
+        params.dedup_by_key(|(p, _)| p.id);
+        Ok(params)
     }
 
     /// Channels of its main input and output (stereo for a plugin that does not say). Main thread, inactive.
@@ -540,11 +647,32 @@ impl Instance {
         }
         let resize = self.data.resize.lock().unwrap_or_else(PoisonError::into_inner).take();
         let mut editor = self.editor.lock().unwrap_or_else(PoisonError::into_inner);
-        if let (Some((width, height)), Some(window)) = (resize, editor.as_mut()) {
+        if let Some(window) = editor.as_mut() {
             let gui = self.gui;
-            // SAFETY: its own editor extension, on the main thread, while the editor shows.
-            if self.call(|plugin| unsafe { (*gui).set_size.is_some_and(|set| set(plugin, width, height)) }).unwrap_or(false) {
+            if let Some((width, height)) = resize {
+                // The plugin has resized itself: CLAP has the host resize the window around it,
+                // without telling the plugin back through `set_size`.
                 window.resize(width, height);
+            } else if let Some((mut width, mut height)) = window.user_size() {
+                // The user dragged the window's edges: the plugin is offered that size, rounded
+                // to one it can take, and the window is fitted to what it settled on.
+                // SAFETY: its own editor extension, on the main thread, while the editor shows.
+                // A size it will not adjust to, or will not take, leaves it at the size it has,
+                // which the window goes back to.
+                let taken = self
+                    .call(|plugin| unsafe {
+                        let adjusted = (*gui).adjust_size.is_some_and(|f| f(plugin, &mut width, &mut height));
+                        if adjusted && (*gui).set_size.is_some_and(|set| set(plugin, width, height)) {
+                            return true;
+                        }
+                        (*gui).get_size.is_some_and(|f| f(plugin, &mut width, &mut height))
+                    })
+                    .unwrap_or(false);
+                if taken {
+                    window.resize(width, height);
+                } else {
+                    window.revert();
+                }
             }
         }
         // Closed by the user, or stopped by a crash: the editor goes.
@@ -595,16 +723,20 @@ impl Instance {
         if !made {
             return Err(format!("{} could not make its editor", self.name));
         }
+        // From here on a failure takes the editor down again, as CLAP has it destroyed.
+        let destroy = || {
+            // SAFETY: its own editor extension, on the main thread, after a successful `create`.
+            let _ = self.call(|plugin| unsafe { (*gui).destroy.inspect(|f| f(plugin)) });
+        };
         if floating {
             let title = CString::new(title).unwrap_or_default();
             // SAFETY: as above; `title` outlives the calls.
             let shown = self.call(|plugin| unsafe {
                 (*gui).suggest_title.inspect(|f| f(plugin, title.as_ptr()));
                 (*gui).show.is_some_and(|f| f(plugin))
-            })?;
-            if !shown {
-                // SAFETY: as above.
-                let _ = self.call(|plugin| unsafe { (*gui).destroy.inspect(|f| f(plugin)) });
+            });
+            if !shown.unwrap_or(false) {
+                destroy();
                 return Err(format!("{} would not show its editor", self.name));
             }
             self.floating.store(true, Ordering::Release);
@@ -612,23 +744,30 @@ impl Instance {
         }
         let (mut width, mut height) = (640u32, 480u32);
         let scale = crate::editor::scale();
-        // SAFETY: as above.
+        // SAFETY: as above. Cocoa sizes are logical and the plugin reads its scale from AppKit:
+        // CLAP has the host leave `set_scale` out there.
         let resizable = self.call(|plugin| unsafe {
-            (*gui).set_scale.map(|f| f(plugin, scale));
+            if !cfg!(target_os = "macos") {
+                (*gui).set_scale.map(|f| f(plugin, scale));
+            }
             (*gui).get_size.map(|f| f(plugin, &mut width, &mut height));
             (*gui).can_resize.is_some_and(|f| f(plugin))
-        })?;
-        let window = crate::editor::Window::open(title, width.clamp(16, 8192), height.clamp(16, 8192), resizable)?;
+        });
+        let resizable = resizable.inspect_err(|_| destroy())?;
+        let window = crate::editor::Window::open(title, width.clamp(16, 8192), height.clamp(16, 8192), resizable).inspect_err(|_| destroy())?;
         let parent = clap_window { api, specific: clap_window_handle { win32: window.handle() } };
         // SAFETY: as above; `parent` names a window that outlives the editor in it.
-        let parented = self.call(|plugin| unsafe { (*gui).set_parent.is_some_and(|f| f(plugin, &parent)) })?;
-        if !parented {
-            // SAFETY: as above.
-            let _ = self.call(|plugin| unsafe { (*gui).destroy.inspect(|f| f(plugin)) });
+        let parented = self.call(|plugin| unsafe { (*gui).set_parent.is_some_and(|f| f(plugin, &parent)) });
+        if !parented.unwrap_or(false) {
+            destroy();
             return Err(format!("{} would not show its editor in a window of ours", self.name));
         }
         // SAFETY: as above.
-        self.call(|plugin| unsafe { (*gui).show.map(|f| f(plugin)) })?;
+        let shown = self.call(|plugin| unsafe { (*gui).show.is_some_and(|f| f(plugin)) });
+        if !shown.unwrap_or(false) {
+            destroy();
+            return Err(format!("{} would not show its editor", self.name));
+        }
         window.show();
         *self.editor.lock().unwrap_or_else(PoisonError::into_inner) = Some(window);
         Ok(())
@@ -671,6 +810,13 @@ impl Drop for Instance {
             }
             (*plugin).destroy.inspect(|f| f(plugin));
         });
+        if self.crash().is_none() {
+            // SAFETY: the plugin is destroyed and holds them no more; never used again.
+            unsafe {
+                ManuallyDrop::drop(&mut self._host);
+                ManuallyDrop::drop(&mut self.data);
+            }
+        }
     }
 }
 
@@ -686,6 +832,9 @@ pub struct Clap {
     pressures: Vec<clap_event_note_expression>,
     midi: Vec<clap_event_midi>,
     order: Vec<*const clap_event_header>,
+    /// The parameter changes of the next block, and the same as CLAP events.
+    pending: Vec<Change>,
+    values: Vec<clap_event_param_value>,
     /// The sound handed to an effect, and room for channels past the two the render has.
     input: Vec<Vec<f32>>,
     extra: Vec<Vec<f32>>,
@@ -725,7 +874,9 @@ impl Clap {
             notes: Vec::with_capacity(512),
             pressures: Vec::with_capacity(512),
             midi: Vec::with_capacity(512),
-            order: Vec::with_capacity(512),
+            order: Vec::with_capacity(1024),
+            pending: Vec::with_capacity(512),
+            values: Vec::with_capacity(512),
             input: room(ins),
             extra: room(outs.saturating_sub(2)),
             in_ptrs: Vec::with_capacity(ins),
@@ -752,9 +903,11 @@ fn fixed(x: f64, factor: i64) -> i64 {
 }
 
 /// Where the song is, as CLAP tells a plugin: its tempo, signature, play state and position in
-/// quarter notes and in seconds. No loop is told.
+/// quarter notes and in seconds, and the loop region playback goes round, when it does.
 fn transport_of(t: &Transport) -> clap_event_transport {
     let playing = if t.playing { CLAP_TRANSPORT_IS_PLAYING } else { 0 };
+    let looped = if t.cycle.is_some() { CLAP_TRANSPORT_IS_LOOP_ACTIVE } else { 0 };
+    let cycle = t.cycle.unwrap_or(Cycle { start: 0.0, end: 0.0, start_seconds: 0.0, end_seconds: 0.0 });
     clap_event_transport {
         header: clap_event_header {
             size: size_of::<clap_event_transport>() as u32,
@@ -763,15 +916,20 @@ fn transport_of(t: &Transport) -> clap_event_transport {
             type_: CLAP_EVENT_TRANSPORT,
             flags: 0,
         },
-        flags: CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE | playing,
+        flags: CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+            | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
+            | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+            | playing
+            | looped,
         song_pos_beats: fixed(t.quarters, CLAP_BEATTIME_FACTOR),
         song_pos_seconds: fixed(t.seconds, CLAP_SECTIME_FACTOR),
         tempo: if t.tempo.is_finite() && t.tempo > 0.0 { t.tempo } else { 120.0 },
         tempo_inc: 0.0,
-        loop_start_beats: 0,
-        loop_end_beats: 0,
-        loop_start_seconds: 0,
-        loop_end_seconds: 0,
+        loop_start_beats: fixed(cycle.start, CLAP_BEATTIME_FACTOR),
+        loop_end_beats: fixed(cycle.end, CLAP_BEATTIME_FACTOR),
+        loop_start_seconds: fixed(cycle.start_seconds, CLAP_SECTIME_FACTOR),
+        loop_end_seconds: fixed(cycle.end_seconds, CLAP_SECTIME_FACTOR),
         bar_start: fixed(t.bar_start, CLAP_BEATTIME_FACTOR),
         bar_number: i32::try_from(t.bar).unwrap_or(i32::MAX),
         tsig_num: u16::try_from(t.beats.max(1)).unwrap_or(u16::MAX),
@@ -803,10 +961,12 @@ impl Played for Clap {
                 l.fill(0.0);
                 r.fill(0.0);
             }
+            self.pending.clear();
             return;
         };
         let frames = l.len().min(r.len()).min(self.input.first().map_or(usize::MAX, Vec::len)).min(self.extra.first().map_or(usize::MAX, Vec::len));
         if frames == 0 {
+            self.pending.clear();
             return;
         }
         AUDIO.with(|audio| audio.set(true));
@@ -844,10 +1004,42 @@ impl Played for Clap {
                 }
             }
         }
-        // In the order they were handed over, which is the order they sound in.
+        // The parameter changes, on the block's frames, each sent with its cookie.
+        self.values.clear();
+        let last = frames as u32 - 1;
+        let cookies = !instance.data.rescanned.load(Ordering::Acquire);
+        for c in self.pending.drain(..) {
+            let Ok(at) = instance.params.binary_search_by_key(&c.id, |(p, _)| p.id) else { continue };
+            let (param, cookie) = &instance.params[at];
+            if !c.value.is_finite() || !param.automatable {
+                continue;
+            }
+            self.values.push(clap_event_param_value {
+                header: clap_event_header {
+                    size: size_of::<clap_event_param_value>() as u32,
+                    time: c.at.min(last),
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_: CLAP_EVENT_PARAM_VALUE,
+                    flags: 0,
+                },
+                param_id: c.id,
+                cookie: if cookies { *cookie as *mut c_void } else { ptr::null_mut() },
+                note_id: -1,
+                port_index: -1,
+                channel: -1,
+                key: -1,
+                value: plain(param, c.value),
+            });
+        }
+        // In the order they were handed over, which is the order they sound in, a parameter
+        // change before the notes of its frame.
         let (mut kept, mut pressed, mut sent) = (self.notes.iter(), self.pressures.iter(), self.midi.iter());
+        let mut values = self.values.iter().peekable();
         self.order.clear();
         for n in notes {
+            while let Some(v) = values.next_if(|v| v.header.time <= n.at) {
+                self.order.push(&raw const v.header);
+            }
             let next = match n.touch {
                 Touch::Key => kept.next().map(|e| &raw const e.header),
                 Touch::Pressure => pressed.next().map(|e| &raw const e.header),
@@ -855,6 +1047,7 @@ impl Played for Clap {
             };
             self.order.extend(next);
         }
+        self.order.extend(values.map(|v| &raw const v.header));
         let events_in = clap_input_events { ctx: (&raw mut self.order).cast(), size: Some(events_size), get: Some(events_get) };
 
         // The sound in: the render's two sides, a mono input their mix.
@@ -948,6 +1141,16 @@ impl Played for Clap {
 
     fn latency(&self) -> usize {
         self.instance.as_ref().map_or(0, |instance| instance.latency.load(Ordering::Acquire) as usize)
+    }
+
+    fn params(&self) -> Vec<Param> {
+        self.instance.as_ref().map_or_else(Vec::new, |instance| instance.params.iter().map(|(p, _)| p.clone()).collect())
+    }
+
+    fn automate(&mut self, changes: &[Change]) {
+        self.pending.clear();
+        let room = self.pending.capacity();
+        self.pending.extend(changes.iter().take(room).copied());
     }
 }
 

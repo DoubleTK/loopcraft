@@ -220,7 +220,7 @@ struct State {
 
 impl State {
     fn id() -> egui::Id {
-        egui::Id::new("browser.state")
+        egui::Id::unique("browser.state")
     }
 }
 
@@ -1016,7 +1016,7 @@ fn apply(app: &mut LoopcraftApp, st: &mut State, node: &Node, act: Act) {
 /// The search field, in the well `well` of the footer: typing narrows the tree, Esc or the cross
 /// clears it. Returns whether it has the keyboard.
 fn search(app: &mut LoopcraftApp, ui: &mut Ui, well: Rect, st: &mut State, hovered: bool) -> bool {
-    let id = egui::Id::new("browser.search");
+    let id = egui::Id::unique("browser.search");
     let p = ui.painter().clone();
     widgets::sunken(&p, well, 1.0, t::INSET_DARK());
 
@@ -1300,7 +1300,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     if widgets::bare_button(app, ui, "browser.find", find, widgets::Icon::Search, false, t::TEXT_DIM(), &widgets::shortcut_hint("Search", "tools.browserFind"))
         .clicked()
     {
-        ui.memory_mut(|m| m.request_focus(egui::Id::new("browser.search")));
+        ui.memory_mut(|m| m.request_focus(egui::Id::unique("browser.search")));
     }
     let favorites = library::favorites();
     let nodes = tree(app, &mut st, &favorites);

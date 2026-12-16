@@ -8,8 +8,8 @@
 //! delays to make up: of the notes played straight into a track, of every send, and of every
 //! route to the master. They are worked out and their memory made when a project is staged
 //! ([`Plan::of`], [`Pdc::new`], off the audio thread), and kept for as long as the delays stay the
-//! same; a block only passes its sound through them. The master's own delay ([`Pdc::total`]) is
-//! what an offline render cuts from its start, and what the metronome and a preview wait.
+//! same. An offline render cuts the selected output's delay ([`Pdc::output`]) from its start.
+//! The metronome and preview wait for the master's delay.
 //!
 //! shortcut: the delays are those of the stored project. An automation clip or a Peak Controller
 //! that switches a looking-ahead effect, or turns its look-ahead, moves that track against the
@@ -81,8 +81,8 @@ pub(crate) struct Plan {
     master: Vec<usize>,
     /// Per mixer track and send, as the project lists them.
     sends: Vec<Vec<usize>>,
-    /// The delay of the master's output.
-    total: usize,
+    /// The delay at each post-fader output, including the master at zero.
+    output: Vec<usize>,
 }
 
 impl Plan {
@@ -122,7 +122,7 @@ impl Plan {
         let plan = Plan {
             master: (0..own.len()).map(|i| if goes(i).any(|to| to == 0) { wait(i, 0) } else { 0 }).collect(),
             sends: (0..own.len()).map(sends).collect(),
-            total: out(&arrive, 0),
+            output: (0..own.len()).map(|i| out(&arrive, i)).collect(),
             direct: arrive,
         };
         let held = plan.direct.iter().chain(&plan.master).chain(plan.sends.iter().flatten()).fold(0usize, |sum, frames| sum.saturating_add(*frames));
@@ -136,15 +136,14 @@ pub(crate) struct Pdc {
     pub direct: Vec<Hold>,
     pub master: Vec<Hold>,
     pub sends: Vec<Vec<Hold>>,
-    /// The frames by which the master's output is late.
-    pub total: usize,
+    pub output: Vec<usize>,
 }
 
 impl Pdc {
     /// This allocates: it is made when a project is staged, never in a block.
     pub fn new(plan: &Plan) -> Self {
         let holds = |frames: &Vec<usize>| frames.iter().map(|frames| Hold::new(*frames)).collect();
-        Pdc { direct: holds(&plan.direct), master: holds(&plan.master), sends: plan.sends.iter().map(holds).collect(), total: plan.total }
+        Pdc { direct: holds(&plan.direct), master: holds(&plan.master), sends: plan.sends.iter().map(holds).collect(), output: plan.output.clone() }
     }
 
     /// The hold of track `from`'s send number `send`, if it delays.

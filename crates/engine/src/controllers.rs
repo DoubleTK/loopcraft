@@ -26,7 +26,7 @@ use loopcraft_project::{ChannelSettings, ControllerLink, PITCH_BEND, Project, ST
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, automation_add, cmd, describe_target, flag, index, missing, need, no_history, num, param_index, parse_target, text, toggle};
+use crate::commands::{Command, automation_add, cmd, describe, flag, index, missing, need, no_history, num, param_index, parse_target, text, toggle};
 use crate::{Error, Result, Session};
 
 const ON: &str = "on? (toggles when omitted)";
@@ -186,7 +186,7 @@ pub fn source_name(link: &ControllerLink) -> String {
 
 /// What a target is called, or that the project no longer has it.
 pub fn target_name(s: &Session, target: &Target) -> String {
-    describe_target(&s.project, target).map_or_else(|_| "(gone)".to_string(), |described| described.0)
+    describe(s, target).map_or_else(|_| "(gone)".to_string(), |described| described.0)
 }
 
 /// The parameter that the command `id` with `p` sets, when it is one a curve or a controller can drive.
@@ -233,7 +233,7 @@ pub(crate) fn target_of(s: &Session, id: &str, p: &Value) -> Option<Target> {
 /// multilink on it waits for a controller.
 pub(crate) fn tweaked(s: &mut Session, id: &str, p: &Value) {
     let Some(target) = target_of(s, id, p) else { return };
-    let Ok((label, _)) = describe_target(&s.project, &target) else { return };
+    let Ok((label, _)) = describe(s, &target) else { return };
     if s.controllers.multilink {
         s.controllers.wait_for(target.clone());
     }
@@ -325,10 +325,17 @@ fn multilink(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The target a command names, checked against the project.
+/// The target a command names, checked against the project. A MIDI controller does not drive an
+/// installed plugin's parameter: its moves are written into the project, which keeps no value
+/// for one ([`loopcraft_project::Project::plugin_param`]).
 fn target(s: &Session, p: &Value) -> Result<(Target, String)> {
     let target = parse_target(p)?;
-    let label = describe_target(&s.project, &target)?.0;
+    if matches!(target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. }) {
+        return Err(Error::BadParam(
+            "a MIDI controller cannot drive an installed plugin's parameter: use an automation clip, or a Peak or Envelope Controller".into(),
+        ));
+    }
+    let label = describe(s, &target)?.0;
     Ok((target, label))
 }
 

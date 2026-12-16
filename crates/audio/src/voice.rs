@@ -1095,6 +1095,20 @@ impl Voice {
         self.follow(ch);
     }
 
+    /// Makes the release of the note's amplitude envelope (the instrument's, or the Sampler's own)
+    /// `2^(2 × release)` times as long: `release` is -1..1, a quarter to four times
+    /// ([`loopcraft_project::Note::release`]). A voice without a release stage takes no notice.
+    pub fn stretch_release(&mut self, release: f32) {
+        let release = if release.is_finite() { release.clamp(-1.0, 1.0) } else { 0.0 };
+        let by = 2f32.powf(2.0 * release);
+        if let Some(env) = &mut self.env {
+            env.stretch_release(by);
+        }
+        if let Some(sculpt) = &mut self.sculpt {
+            sculpt.stretch_release(by);
+        }
+    }
+
     /// The pitch it plays, in semitones (its key and the bend it has, as it sounds).
     pub fn pitch(&self) -> f32 {
         f32::from(self.key) + self.tuned + self.bend

@@ -19,7 +19,7 @@ fn channel(set: &[(&str, f32)]) -> Channel {
 }
 
 fn note(key: u8, len: f64) -> Played {
-    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len, seed: 7, porta: false }
+    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len, seed: 7, porta: false }
 }
 
 fn expanded(channels: &[Channel], note: &Played, chord: &[u8]) -> Vec<Event> {
@@ -42,10 +42,10 @@ fn keys(set: &[(&str, f32)], note: &Played, chord: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_plain_channel_plays_the_note_as_written() {
-    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0, seed: 0, porta: false };
+    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, release: 0.0, len: 48.0, seed: 0, porta: false };
     assert_eq!(
         expanded(&[channel(&[])], &played, &[]),
-        [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0, porta: false }]
+        [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, release: 0.0, len: 48.0, porta: false }]
     );
     assert!(expanded(&[], &played, &[]).is_empty(), "a channel that is not there plays nothing");
 }
@@ -76,7 +76,10 @@ fn the_arpeggiator_walks_the_chord_in_its_direction_at_its_rate() {
 
 #[test]
 fn each_arpeggiated_tone_keeps_its_own_notes_filter_through_octaves_and_echoes() {
-    let chord = [Tone { key: 60, cutoff: -0.5, resonance: 0.25, porta: false }, Tone { key: 64, cutoff: 0.5, resonance: -0.25, porta: true }];
+    let chord = [
+        Tone { key: 60, cutoff: -0.5, resonance: 0.25, release: 0.0, porta: false },
+        Tone { key: 64, cutoff: 0.5, resonance: -0.25, release: 0.0, porta: true },
+    ];
     let set = [("arp", 1.0), ("arp_range", 2.0), ("echoes", 1.0)];
     let bar = Played { cutoff: -0.5, resonance: 0.25, ..note(60, 4.0 * f64::from(STEP)) };
     let played: Vec<(u8, f32, f32, bool)> = expanded_tones(&[channel(&set)], &bar, &chord).iter().map(|e| (e.key, e.cutoff, e.resonance, e.porta)).collect();

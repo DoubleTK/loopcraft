@@ -79,9 +79,14 @@ an effect from the [browser](browser.md) onto a strip.
 ## The track menu
 
 Right-click a strip's name: **Rename…**, **Color…**, **Route *channel* here** (the channel selected
-in the rack), **Copy state to** (name, colour, level, pan and effects to another track; routing
-stays), **Move left**, **Move right**, **Add track after**, **Save state…** and **Load state…**
-(a `.loopmix` file), **Reset**, **Delete track**.
+in the rack), **Copy state to** (name, colour, level, pan, polarity and effects to another track;
+routing stays), **Reverse polarity**, **Move left**, **Move right**, **Add track after**,
+**Save state…** and **Load state…** (a `.loopmix` file), **Reset**, **Delete track**.
+
+**Reverse polarity** flips both channels after the track's level and pan controls. If two aligned
+recordings of the same signal have opposite polarity, reversing one makes them add together. If the
+recordings are identical, aligned and at equal levels, reversing one makes them cancel to silence.
+A tick shows that polarity is reversed. The project saves this setting. Choose it again to turn it off.
 
 Deleting a track sends its channels to the master and removes the sends to it, its automation clips
 and its controller links. Moving a track keeps everything that points at it pointing at it. An

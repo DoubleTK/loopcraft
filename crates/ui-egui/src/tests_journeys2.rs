@@ -1479,3 +1479,78 @@ fn journey_19_the_windows_layout_and_a_pattern_clip_opened_in_the_piano_roll() {
     assert_eq!((app.session.pattern, app.session.channel), (long, channel));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn journey_20_a_clip_placed_moved_and_trimmed_with_the_keyboard_alone() {
+    let (mut rig, dir) = start("journey20", |_| {});
+    let clip = |rig: &Rig| rig.app().session.project.clips.iter().map(|c| (c.track, c.start, c.len, c.offset)).collect::<Vec<_>>();
+    // Ctrl+F6 to the playlist, Tab to its grid: the cursor stands on the first track at the song's start.
+    walk(&mut rig, "ctrl", "F6", "panel.playlist");
+    walk(&mut rig, "", "Tab", "playlist.grid");
+    // Two beats on, Enter places the selected pattern there; Enter on it selects it.
+    rig.key("ArrowRight");
+    rig.key("ArrowRight");
+    rig.key("Enter");
+    assert_eq!(clip(&rig), [(0, 192, 384, 0)], "{}", rig.app().status);
+    // Nothing is selected: Alt+− shortens the start of the clip under the cursor, which follows it
+    // there, so the next Alt+− (and Alt++) finds the same clip.
+    chord(&mut rig, "alt", "Minus");
+    chord(&mut rig, "alt", "Minus");
+    assert_eq!((clip(&rig), rig.app().playlist.cursor), (vec![(0, 384, 192, 192)], (384, 0)));
+    chord(&mut rig, "alt", "Plus");
+    chord(&mut rig, "alt", "Plus");
+    assert_eq!(clip(&rig), [(0, 192, 384, 0)]);
+    rig.key("Enter");
+    assert_eq!(rig.app().playlist.selected, [0]);
+
+    // Alt and the arrows move it a beat and a track, with Ctrl a bar; the cursor goes along.
+    chord(&mut rig, "alt", "ArrowRight");
+    chord(&mut rig, "alt", "ArrowDown");
+    chord(&mut rig, "ctrl+alt", "ArrowRight");
+    assert_eq!((clip(&rig), rig.app().playlist.cursor), (vec![(1, 672, 384, 0)], (864, 1)));
+    // − and + move its end, Alt with − and + its start (what it plays stays where it is).
+    rig.key("Minus");
+    chord(&mut rig, "alt", "Minus");
+    assert_eq!(clip(&rig), [(1, 768, 192, 96)]);
+    chord(&mut rig, "alt", "Plus");
+    rig.key("Plus");
+    assert_eq!(clip(&rig), [(1, 672, 384, 0)]);
+    // Nothing of it was a shortcut of somewhere else: no marker, no channel moved.
+    assert!(project(&rig).markers.is_empty() && rig.app().session.channel == 0);
+
+    // Options > Keyboard shortcuts, the command found and given Q; Escape closes the window.
+    rig.key("Escape");
+    rig.key("F10");
+    walk(&mut rig, "", "ArrowRight", "menu.options");
+    rig.key("ArrowDown");
+    walk(&mut rig, "", "K", "menu.options.keyboard");
+    rig.key("Enter");
+    assert!(on(&rig).starts_with("settings."), "the window takes the keyboard: {}", on(&rig));
+    walk(&mut rig, "", "Tab", "settings.keyboard.search");
+    rig.text("shorten clips at the start");
+    walk(&mut rig, "", "Tab", "settings.keyboard.playlist.cursorStartLater");
+    rig.key("Enter");
+    rig.key("Q");
+    assert_eq!(loopcraft_engine::prefs::shortcut_of("playlist.cursorStartLater"), "Q");
+    rig.key("Escape");
+    rig.key("Escape");
+    assert!(rig.app().session.view.settings.is_none(), "{}", on(&rig));
+
+    // Back on the grid, where the cursor was: Q now shortens the start, Alt+− does nothing, and
+    // Q plays no note there.
+    walk(&mut rig, "ctrl", "F6", "panel.playlist");
+    walk(&mut rig, "", "Tab", "playlist.grid");
+    rig.key("Q");
+    chord(&mut rig, "alt", "Minus");
+    assert_eq!(clip(&rig), [(1, 768, 288, 96)]);
+    assert!(rig.app().held.is_empty());
+    // Each key was one step to undo; Delete takes the clip away.
+    chord(&mut rig, "ctrl", "Z");
+    assert_eq!(clip(&rig), [(1, 672, 384, 0)]);
+    rig.key("Delete");
+    assert!(clip(&rig).is_empty());
+    assert_eq!(undo_all(&mut rig), 13);
+    assert!(clip(&rig).is_empty());
+    rig.run("options.resetShortcuts", json!({}));
+    let _ = std::fs::remove_dir_all(dir);
+}

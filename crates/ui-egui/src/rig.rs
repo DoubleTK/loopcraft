@@ -58,8 +58,13 @@ impl Rig {
 
     /// As [`Rig::hosted`], on the desk `session` has (the windows layout, when it was switched to).
     pub fn windows(session: Session, step: f32, host: impl FnOnce(LoopcraftApp) -> LoopcraftApp + 'static) -> Rig {
+        Rig::sized(session, step, vec2(1400.0, 900.0), 1.0, host)
+    }
+
+    /// As [`Rig::windows`], in a window of `size` points shown at `scale` pixels a point.
+    pub fn sized(session: Session, step: f32, size: egui::Vec2, scale: f32, host: impl FnOnce(LoopcraftApp) -> LoopcraftApp + 'static) -> Rig {
         let (tx, rx) = channel();
-        let harness = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(step);
+        let harness = Harness::builder().with_size(size).with_pixels_per_point(scale).with_step_dt(step);
         let mut rig = Rig { h: harness.build_eframe(|_| host(LoopcraftApp::new(session).with_control(rx))), tx };
         rig.frames(3);
         rig
@@ -70,8 +75,12 @@ impl Rig {
     /// in together: handed to the harness one by one, each would get a frame of its own.
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
-            let events = self.h.state_mut().take_synthetic_input();
-            self.h.input_mut().events.extend(events);
+            // The batch as `raw_input_hook` hands it on: the clipboard's keys with it, then the synthetic input.
+            let ctx = self.h.ctx.clone();
+            let mut events = std::mem::take(&mut self.h.input_mut().events);
+            self.h.state_mut().clipboard_input(&ctx, &mut events);
+            events.extend(self.h.state_mut().take_synthetic_input());
+            self.h.input_mut().events = events;
             self.h.step();
         }
     }

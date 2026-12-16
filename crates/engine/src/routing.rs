@@ -8,7 +8,7 @@ use loopcraft_project::{ClipSource, EffectSlot, Insert, Plugin, PluginKind, Send
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, MAX_EFFECTS, cmd, describe_target, flag, index, insert_mut, missing, need, no_history, parse_target, path_of, plugin_kind};
+use crate::commands::{Command, MAX_EFFECTS, cmd, describe, flag, index, insert_mut, missing, need, no_history, parse_target, path_of, plugin_kind};
 use crate::{Error, Result, Session};
 
 pub use loopcraft_project::MAX_INSERTS;
@@ -50,8 +50,22 @@ pub const COMMANDS: &[Command] = &[
         "insert? (its channels go to the master; sends to it, its automation clips and its controller links go)",
         remove_insert,
     ),
-    cmd("mixer.duplicate", "Copy mixer track state", "", "", "insert?, to (takes the name, colour, level, pan and effects; keeps its own routing)", duplicate),
-    no_history(cmd("mixer.saveState", "Save mixer track state…", "", "", "insert?, path (.loopmix: name, colour, level, pan and effects)", save_state)),
+    cmd(
+        "mixer.duplicate",
+        "Copy mixer track state",
+        "",
+        "",
+        "insert?, to (takes the name, colour, level, pan, polarity and effects; keeps its own routing)",
+        duplicate,
+    ),
+    no_history(cmd(
+        "mixer.saveState",
+        "Save mixer track state…",
+        "",
+        "",
+        "insert?, path (.loopmix: name, colour, level, pan, polarity and effects)",
+        save_state,
+    )),
     cmd("mixer.loadState", "Load mixer track state…", "", "", "insert?, path (.loopmix; the track keeps its own routing)", load_state),
     cmd("mixer.replaceEffect", "Replace effect", "", "", "insert?, slot, kind (plugin id; the slot keeps its mix and switches)", replace_effect),
     no_history(cmd("mixer.copyEffect", "Copy effect", "", "", "insert?, slot", copy_effect)),
@@ -223,7 +237,12 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
 /// went, `None` that its effect is gone, and what named it with it.
 pub(crate) fn reslot(s: &mut Session, at: usize, to: impl Fn(usize) -> Option<usize>) {
     retarget(s, |target| match target {
-        Target::EffectMix { insert, slot } | Target::EffectParam { insert, slot, .. } | Target::EffectEnabled { insert, slot } if *insert == at => {
+        Target::EffectMix { insert, slot }
+        | Target::EffectParam { insert, slot, .. }
+        | Target::EffectEnabled { insert, slot }
+        | Target::EffectPluginParam { insert, slot, .. }
+            if *insert == at =>
+        {
             to(*slot).map(|new| *slot = new).is_some()
         }
         _ => true,
@@ -231,12 +250,15 @@ pub(crate) fn reslot(s: &mut Session, at: usize, to: impl Fn(usize) -> Option<us
 }
 
 /// The effect in `slot` of insert `at` is of kind `now` where it was of kind `was`: what drove a
-/// parameter of the old one drives the parameter of that id of the new one, or goes.
+/// parameter of the old one drives the parameter of that id of the new one, or goes. What drove
+/// a parameter of an installed plugin goes whatever takes its place: the parameters it names
+/// were that plugin's own.
 fn rekind(s: &mut Session, at: (usize, usize), was: PluginKind, now: PluginKind) {
     retarget(s, |target| match target {
         Target::EffectParam { insert, slot, param } if (*insert, *slot) == at => {
             was.params().get(*param).and_then(|d| now.param_index(d.id)).map(|new| *param = new).is_some()
         }
+        Target::EffectPluginParam { insert, slot, .. } => (*insert, *slot) != at,
         _ => true,
     });
 }
@@ -318,8 +340,10 @@ fn target_insert(target: &mut Target) -> Option<&mut usize> {
         | Target::EffectMix { insert, .. }
         | Target::EffectParam { insert, .. }
         | Target::SendLevel { insert, .. }
-        | Target::EffectEnabled { insert, .. } => Some(insert),
+        | Target::EffectEnabled { insert, .. }
+        | Target::EffectPluginParam { insert, .. } => Some(insert),
         Target::ChannelVolume { .. }
+        | Target::ChannelPluginParam { .. }
         | Target::ChannelPan { .. }
         | Target::ChannelParam { .. }
         | Target::ChannelPitch { .. }
@@ -330,8 +354,9 @@ fn target_insert(target: &mut Target) -> Option<&mut usize> {
 
 /// Rebuilds the mixer as `order` lists it (each entry the present index of the insert that goes
 /// there, `None` for a blank one) and renumbers everything that names an insert: channel routes,
-/// sends and sidechains, automation targets, controller links and the selection. What named an
-/// insert that is gone goes with it, except channels, which fall back to the master.
+/// playlist tracks' links, sends and sidechains, automation targets, controller links and the
+/// selection. What named an insert that is gone goes with it, except channels, which fall back to
+/// the master.
 fn renumber(s: &mut Session, order: &[Option<usize>]) {
     let to = |old: usize| order.iter().position(|o| *o == Some(old));
     let project = s.edit();
@@ -339,6 +364,10 @@ fn renumber(s: &mut Session, order: &[Option<usize>]) {
     project.mixer = order.iter().map(|o| o.and_then(|i| old.get(i).cloned()).unwrap_or_default()).collect();
     for ch in &mut project.channels {
         ch.insert = to(ch.insert).unwrap_or(0);
+    }
+    // A playlist track linked to a mixer track that goes is unlinked.
+    for track in project.tracks.iter_mut().chain(project.arrangements.iter_mut().flat_map(|a| &mut a.tracks)) {
+        track.insert = track.insert.and_then(to);
     }
     retarget(s, |target| {
         let moved = |i: &mut usize| to(*i).map(|new| *i = new).is_some();
@@ -408,7 +437,7 @@ fn link_effect(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"linked": false}));
     }
     let target = if p.get("target").is_some_and(|target| !target.is_null()) { parse_target(p)? } else { crate::controllers::last_tweaked(s)? };
-    let label = describe_target(&s.project, &target)?.0;
+    let label = describe(s, &target)?.0;
     if !s.project.can_link(&target) {
         return Err(Error::BadParam(format!("a {} can't drive {}: the length of the song goes by it", kind.label(), label.to_lowercase())));
     }
@@ -459,6 +488,7 @@ fn adopt(dst: &mut Insert, src: Insert) {
     dst.color = src.color;
     dst.volume = within(src.volume, 0.0, 2.0, 1.0);
     dst.pan = within(src.pan, -1.0, 1.0, 0.0);
+    dst.invert = src.invert;
     dst.effects = src
         .effects
         .into_iter()
@@ -757,10 +787,50 @@ mod tests {
     }
 
     #[test]
+    fn reversed_polarity_cancels_aligned_clips_after_reopening() {
+        use loopcraft_audio::{PlayMode, render_offline};
+        use loopcraft_audiofile::{WavFormat, encode_wav};
+        let dir = std::env::temp_dir().join(format!("loopcraft-mixer-polarity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("tone.wav");
+        let tone = loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![(0..8000).map(|i| 0.05 * (i as f32 * 0.07).sin()).collect()] };
+        std::fs::write(&sample, encode_wav(&tone, WavFormat::Float32)).unwrap();
+
+        let mut s = Session::default();
+        for (track, insert) in [(0, 1), (1, 2)] {
+            let added = s.execute("file.importSample", &json!({"path": sample})).unwrap();
+            let channel = &added["channel"];
+            s.execute("channel.set", &json!({"channel": channel, "insert": insert})).unwrap();
+            s.execute("playlist.addClip", &json!({"track": track, "audio": channel, "start": 0})).unwrap();
+        }
+        let render = |s: &Session| render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Song, 0.0);
+        let summed = render(&s);
+        assert!(summed.channels.iter().all(|ch| ch.iter().any(|x| x.abs() > 0.02)));
+        s.execute("mixer.set", &json!({"insert": 2, "invert": true})).unwrap();
+        let assert_cancelled = |s: &Session| {
+            let master = render(s);
+            assert_eq!(master.frames(), summed.frames());
+            assert_eq!(master.channels.len(), 2);
+            assert!(master.channels.iter().flatten().all(|x| x.abs() < 1e-6));
+        };
+        assert_cancelled(&s);
+
+        let path = dir.join("mix.loopproj");
+        s.execute("file.save", &json!({"path": path})).unwrap();
+        let mut reopened = Session::default();
+        assert_eq!(reopened.execute("file.open", &json!({"path": path})).unwrap()["warnings"], json!([]));
+        assert_cancelled(&reopened);
+        reopened.execute("mixer.set", &json!({"insert": 2, "invert": false})).unwrap();
+        assert_eq!(render(&reopened).channels, summed.channels);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_track_state_is_copied_saved_and_loaded_without_its_routing() {
         let mut s = Session::default();
         let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        run(&mut s, "mixer.set", json!({"insert": 1, "name": "Drums", "volume": 0.5, "pan": -0.25, "color": "#102030", "muted": true}));
+        run(&mut s, "mixer.set", json!({"insert": 1, "name": "Drums", "volume": 0.5, "pan": -0.25, "color": "#102030", "muted": true, "invert": true}));
+        assert!(s.project.mixer[1].invert);
         run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "delay"}));
         run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "mix": 0.4, "param": "feedback", "value": 0.7}));
         send(&mut s, 1, 4, 1.0).unwrap();
@@ -769,7 +839,7 @@ mod tests {
 
         run(&mut s, "mixer.duplicate", json!({"insert": 1, "to": 2}));
         let (from, to) = (&s.project.mixer[1], &s.project.mixer[2]);
-        assert_eq!((&to.name, to.color, to.volume, to.pan, &to.effects), (&from.name, from.color, from.volume, from.pan, &from.effects));
+        assert_eq!((&to.name, to.color, to.volume, to.pan, to.invert, &to.effects), (&from.name, from.color, from.volume, from.pan, true, &from.effects));
         assert_eq!((to.muted, to.to_master, &to.sends), (false, false, &vec![Send { to: 3, level: 0.5, sidechain: false }]), "routing and mute are its own");
         for bad in [json!({"insert": 1, "to": 1}), json!({"insert": 1, "to": 999}), json!({"insert": 999, "to": 1}), json!({"insert": 1})] {
             assert!(s.execute("mixer.duplicate", &bad).is_err(), "{bad}");
@@ -784,7 +854,7 @@ mod tests {
         s.insert = 6;
         assert_eq!(run(&mut s, "mixer.loadState", json!({"path": path})), json!({"effects": 1, "warnings": []}));
         let (from, to) = (&s.project.mixer[1], &s.project.mixer[6]);
-        assert_eq!((&to.name, to.volume, &to.effects, to.muted, &to.sends), (&from.name, from.volume, &from.effects, false, &Vec::new()));
+        assert_eq!((&to.name, to.volume, to.invert, &to.effects, to.muted, &to.sends), (&from.name, from.volume, true, &from.effects, false, &Vec::new()));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project.mixer[6], Insert::default());
 
@@ -940,6 +1010,100 @@ mod tests {
             run(&mut s, "mixer.pasteEffect", json!({"insert": 3}));
         }
         assert!(s.execute("mixer.pasteEffect", &json!({"insert": 3})).is_err(), "the track is full");
+    }
+
+    #[test]
+    fn a_curve_on_an_installed_plugins_parameter_follows_its_plugin_and_goes_with_it() {
+        use loopcraft_project::Hosted;
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let installed =
+            |name: &str, uid: u64, instrument: bool| Plugin::of_hosted(Hosted { id: name.into(), name: name.into(), uid, ..Hosted::default() }, instrument);
+        let project = s.edit();
+        project.mixer[2].effects =
+            [("Verb", 9101), ("Echo", 9102)].map(|(name, uid)| EffectSlot { plugin: installed(name, uid, false), ..EffectSlot::default() }).to_vec();
+        project.channels[1].plugin = installed("Synth", 9103, true);
+        let synth = project.channels[1].id;
+        run(&mut s, "automation.add", json!({"target": {"type": "effect-plugin-param", "insert": 2, "slot": 1, "id": 9}, "place": true}));
+        run(&mut s, "automation.add", json!({"target": {"type": "channel-plugin-param", "channel": synth, "id": 4}, "place": true}));
+        let automated = |s: &Session| s.project.automation.iter().map(|a| (a.name.clone(), a.target.clone())).collect::<Vec<_>>();
+        let echo = |slot: usize| ("Echo parameter 9".to_string(), Target::EffectPluginParam { insert: 2, slot, id: 9 });
+        let synth_curve = ("Synth parameter 4".to_string(), Target::ChannelPluginParam { channel: synth, id: 4 });
+        assert_eq!(automated(&s), [echo(1), synth_curve.clone()], "named by the plugin, and by the id while its copy is not loaded");
+        // A built-in effect or instrument has no parameters by id.
+        let built_in = json!({"target": {"type": "effect-plugin-param", "insert": 1, "slot": 0, "id": 9}});
+        run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
+        assert!(s.execute("automation.add", &built_in).is_err());
+        assert!(s.execute("automation.add", &json!({"target": {"type": "channel-plugin-param", "channel": s.project.channels[0].id, "id": 4}})).is_err());
+
+        // The plugin before it goes: the curve follows its plugin to its new slot.
+        run(&mut s, "mixer.removeEffect", json!({"insert": 2, "slot": 0}));
+        assert_eq!(automated(&s), [echo(0), synth_curve.clone()]);
+        // Another plugin in its slot has parameters of its own: the curve goes, and its clip.
+        run(&mut s, "mixer.replaceEffect", json!({"insert": 2, "slot": 0, "kind": "reverb"}));
+        assert_eq!(automated(&s), [synth_curve]);
+        assert_eq!(s.project.clips.iter().filter(|c| matches!(c.source, ClipSource::Automation { .. })).count(), 1);
+        run(&mut s, "channel.remove", json!({"channel": 1}));
+        assert!(automated(&s).is_empty());
+    }
+
+    #[test]
+    fn a_curve_on_an_installed_plugins_parameter_is_checked_against_the_sessions_own_copy() {
+        use loopcraft_audio::hosted::{self, Loader, Note, Param, Transport};
+        use loopcraft_project::Hosted;
+        /// `knobs` lists Cutoff (3) and a Meter automation cannot drive (8); `silent` lists none.
+        /// Their default, 1 of 0..4, is half way along their own 0..1 (its units are its square, four times over).
+        struct Stand(bool);
+        impl hosted::Plugin for Stand {
+            fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+            fn params(&self) -> Vec<Param> {
+                let param =
+                    |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 4.0, default: 1.0, normal_default: 0.5, steps: 0, automatable };
+                if self.0 { vec![param(3, "Cutoff", true), param(8, "Meter", false)] } else { Vec::new() }
+            }
+        }
+        struct Loads;
+        impl Loader for Loads {
+            fn load(&self, entry: &Hosted, _: &[u8], _: f32, _: usize) -> std::result::Result<Box<dyn hosted::Plugin>, String> {
+                // Only these: every other plugin of the engine's tests still fails to load.
+                match entry.id.as_str() {
+                    "knobs" => Ok(Box::new(Stand(true))),
+                    "silent" => Ok(Box::new(Stand(false))),
+                    other => Err(format!("no plugin {other}")),
+                }
+            }
+        }
+        hosted::set_loader(Box::new(Loads));
+        // Two sessions, each with its own plugin under the same uid.
+        let session = |id: &str| {
+            let mut s = Session::default();
+            s.edit().channels[1].plugin = Plugin::of_hosted(Hosted { id: id.into(), name: id.into(), uid: 9301, ..Hosted::default() }, true);
+            s.execute("channel.select", &json!({"channel": 0})).unwrap();
+            for _ in 0..500 {
+                if s.with_renderer(|r| r.hosts().get(9301).is_some()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            s
+        };
+        let (mut knobs, mut silent) = (session("knobs"), session("silent"));
+        let add = |s: &mut Session, id: u32| {
+            let channel = s.project.channels[1].id;
+            s.execute("automation.add", &json!({"target": {"type": "channel-plugin-param", "channel": channel, "id": id}}))
+        };
+        add(&mut knobs, 3).unwrap();
+        let curve = knobs.project.automation.last().unwrap();
+        assert_eq!((curve.name.as_str(), curve.points[0].value), ("knobs Cutoff", 0.5), "named by its copy, at its default as the plugin's 0..1 puts it");
+        assert!(add(&mut knobs, 8).is_err(), "not one automation can drive");
+        assert!(add(&mut knobs, 5).is_err(), "not one it lists");
+        // A loaded copy that lists no parameters has none to drive, whatever the other session's says.
+        assert!(add(&mut silent, 3).is_err() && silent.project.automation.is_empty());
+
+        // A MIDI controller or a control-surface control cannot drive one: refused, not linked to nothing.
+        let target = json!({"type": "channel-plugin-param", "channel": knobs.project.channels[1].id, "id": 3});
+        assert!(knobs.execute("controller.link", &json!({"target": target, "cc": 74})).is_err() && knobs.project.controllers.is_empty());
+        assert!(knobs.execute("surface.add", &json!({"target": target})).is_err() && knobs.project.surface.is_empty());
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub mod bounce;
 pub mod catalog;
 mod chansettings;
 mod chanstate;
+mod clipcursor;
 pub mod clips;
 mod commands;
 pub mod composer;
@@ -57,7 +58,7 @@ pub mod views;
 pub mod workspace;
 
 pub use chanstate::CHANNEL_STATE_EXTENSION;
-pub use commands::Command;
+pub use commands::{Command, PLAYLIST_GRID};
 pub use routing::{MAX_INSERTS, MIXER_STATE_EXTENSION, MixerLayout};
 
 /// Every command, assembled once from the modules that define them. To add a group of commands,
@@ -104,6 +105,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         jobs::COMMANDS,
         midiio::COMMANDS,
         perform::COMMANDS,
+        clipcursor::COMMANDS,
         surface::COMMANDS,
     ]
     .concat()
@@ -395,7 +397,8 @@ impl Default for Session {
 }
 
 impl Session {
-    pub fn new(project: Project) -> Self {
+    pub fn new(mut project: Project) -> Self {
+        autoedit::restore_placement_modes(&mut project);
         let mut project = Arc::new(project);
         prune(&mut project);
         let bank = Arc::new(SampleBank::new());
@@ -645,6 +648,7 @@ impl Session {
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
+        autoedit::restore_placement_modes(&mut project);
         self.perform = perform::State::default();
         self.with_renderer(|r| {
             r.perform(false, 0.0);
@@ -742,7 +746,7 @@ impl Session {
             },
             "engine.commands" => Ok(COMMANDS
                 .iter()
-                .map(|c| json!({"id": c.id, "label": c.label, "menu": c.menu, "shortcut": prefs::shortcut_of(c.id), "params": c.params}))
+                .map(|c| json!({"id": c.id, "label": c.label, "menu": c.menu, "shortcut": prefs::shortcut_of(c.id), "scope": c.scope, "params": c.params}))
                 .collect()),
             "engine.inspect" => Ok(self.inspect()),
             _ => return None,

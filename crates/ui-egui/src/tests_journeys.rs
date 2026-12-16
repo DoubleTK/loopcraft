@@ -737,7 +737,7 @@ fn journey_6_the_keyboard_alone() {
     // A beat by keys: Ctrl+F6 goes from panel to panel, Tab walks the controls of one in the
     // order they are laid out (a row of the rack is two stops: its controls, then its steps) and
     // Enter presses the one the keyboard is on. The kick's first step, then every fourth: Ctrl+Right is a beat on.
-    let focused = |rig: &Rig, id: &str| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::new(id));
+    let focused = |rig: &Rig, id: &str| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(id));
     let mut keys = 0;
     while !focused(&rig, "panel.channelRack.tab") {
         chord(&mut rig, "ctrl", "F6");

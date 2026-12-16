@@ -33,6 +33,7 @@ mod mixer;
 mod overview;
 mod pads;
 mod patterns;
+
 #[cfg(test)]
 mod perf;
 mod perform;
@@ -396,7 +397,7 @@ impl Panel {
 
     /// The layer of its window in the windows layout.
     fn layer(self) -> egui::LayerId {
-        egui::LayerId::new(egui::Order::Middle, egui::Id::new(("window", self.id())))
+        egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("window", self.id())))
     }
 
     /// Where it floats until it is moved, from the workspace's top left corner (that of a
@@ -524,7 +525,7 @@ impl Row {
     /// a group is is known from the frame before.
     fn group(&mut self, p: &egui::Painter, id: &'static str) -> bool {
         self.close(p);
-        let width = egui::Id::new(("toolbar.width", id));
+        let width = egui::Id::unique(("toolbar.width", id));
         let fits = self.x + 7.0 + p.ctx().data(|d| d.get_temp::<f32>(width)).unwrap_or(0.0) <= self.right;
         let shown = fits && prefs::toolbar_shown(id) && !self.away.contains(&id);
         if shown {
@@ -600,8 +601,8 @@ pub struct LoopcraftApp {
     synthetic: Vec<egui::Event>,
     synthetic_modifiers: Option<egui::Modifiers>,
     release_modifiers: bool,
-    /// Pending `ui.screenshot` requests: path and where to answer.
-    shots: Vec<(String, Sender<Value>)>,
+    /// Pending `ui.screenshot` requests: path, where to answer, and the frame capture each waits for.
+    shots: Vec<(String, Sender<Value>, Capture)>,
     /// Pending `ui.widgets` requests, answered after the frame that notes the controls' values.
     widget_asks: Vec<ControlRequest>,
     /// Automation ids and rects of the controls painted this frame / last frame.
@@ -612,6 +613,12 @@ pub struct LoopcraftApp {
     /// Which of `widgets` / `last_widgets` (by place) a scroll area has scrolled out of sight.
     clipped: Vec<usize>,
     last_clipped: Vec<usize>,
+    /// A copy or cut this frame took something ([`Self::clipboard_keys`]).
+    copied: bool,
+    /// What was held as the last frame ended, and the rest of a batch from a copy, cut or paste
+    /// that waits for the next frame ([`Self::clipboard_input`]).
+    clipboard_held: egui::Modifiers,
+    clipboard_waiting: Vec<egui::Event>,
     /// Which of them (by place) are painted controls that show nothing in the hint bar.
     unhinted: Vec<usize>,
     last_unhinted: Vec<usize>,
@@ -667,6 +674,7 @@ pub struct LoopcraftApp {
     /// The note-recording pass as the last frame saw it: whether one ran (over the song or the
     /// pattern), and where the playhead was.
     pass: (Option<bool>, f64),
+    recording_move: Option<loopcraft_audio::RecordingMove>,
     /// Notes rounded to the next lap. Their last playable grid position is used if the take stops first.
     next_lap: Vec<Value>,
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
@@ -730,6 +738,9 @@ impl LoopcraftApp {
             spare_ids: Vec::new(),
             clipped: Vec::new(),
             last_clipped: Vec::new(),
+            copied: false,
+            clipboard_held: egui::Modifiers::NONE,
+            clipboard_waiting: Vec::new(),
             unhinted: Vec::new(),
             last_unhinted: Vec::new(),
             reveal: None,
@@ -774,6 +785,7 @@ impl LoopcraftApp {
             recording: false,
             lead: LeadIn::None,
             pass: (None, 0.0),
+            recording_move: None,
             next_lap: Vec::new(),
             held: Vec::new(),
             pedal: Vec::new(),
@@ -952,6 +964,54 @@ impl LoopcraftApp {
     }
 
     /// Synthetic input queued by the control channel (the headless harness feeds it itself).
+    /// Before egui sees a batch of input: the window system's copy, cut and paste stand for
+    /// their keys ([`clipboard_keys`]). Not while a text field has the keyboard (it takes them) or
+    /// a shortcut is being set in the settings (it waits for keys of its own and turns these away).
+    ///
+    /// Each gesture goes to the editor the pointer was over when it came: a frame has the pointer
+    /// in one place, and the editors judge hover by the frame before; and an editor takes a key
+    /// once a frame. So a batch goes in up to its first gesture (from the browser's own press of
+    /// its key, when it sent one) if pointer input or Tab (which may move the keyboard into a
+    /// field) comes before it, else up to the pointer input, Tab or gesture after it; the rest
+    /// waits for the next frame, where it is looked at afresh (a text field the keyboard came to
+    /// then takes the copy, cut and paste as they came).
+    pub fn clipboard_input(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        use egui::Event;
+        let mut batch = std::mem::take(&mut self.clipboard_waiting);
+        batch.append(events);
+        *events = batch;
+        if ctx.text_edit_focused() || self.settings.capture.is_some() {
+            return;
+        }
+        let Some((start, at)) = gesture(events, 0) else { return };
+        let moves = |e: &Event| control::is_pointer(e) || matches!(e, Event::PointerGone | Event::Key { key: egui::Key::Tab, pressed: true, .. });
+        let split = if events[..start].iter().any(moves) {
+            Some(start)
+        } else {
+            let moved = events[at + 1..].iter().position(moves).map(|n| at + 1 + n);
+            let next = gesture(events, at + 1).map(|(start, _)| start);
+            moved.into_iter().chain(next).min()
+        };
+        if let Some(split) = split {
+            self.clipboard_waiting = events.split_off(split);
+            ctx.request_repaint();
+        }
+        let keys = clipboard_keys(events, self.clipboard_held);
+        events.extend(keys);
+    }
+
+    /// At the end of a frame: a copy or cut of ours leaves [`CLIPBOARD_TEXT`] on the system
+    /// clipboard, and what is held is kept for the batch that waits ([`Self::clipboard_input`]).
+    pub(crate) fn clipboard_after_frame(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.copied) {
+            ctx.copy_text(CLIPBOARD_TEXT.into());
+        }
+        self.clipboard_held = ctx.input(|i| i.modifiers);
+        if !self.clipboard_waiting.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     pub fn take_synthetic_input(&mut self) -> Vec<egui::Event> {
         let mut n = self.synthetic.iter().position(control::is_pointer).map_or(self.synthetic.len(), |i| i + 1);
         // A press straight after a release (no move between them) is the second click of a
@@ -1049,6 +1109,14 @@ impl LoopcraftApp {
         self.notice.clear();
         match self.session.execute(id, &params) {
             Ok(v) => {
+                // A copy or cut that took something leaves text on the system clipboard, for the
+                // paste that follows to reach us ([`Self::clipboard_keys`]).
+                let cuts = matches!(params["op"].as_str(), Some("copy" | "cut"));
+                let copies = matches!(id, "edit.copy" | "edit.cut" | "playlist.copyClips" | "playlist.cutClips" | "playlist.copyTime" | "playlist.cutTime")
+                    || (id == "audio.op" && cuts);
+                if copies && v["copied"].as_u64() != Some(0) {
+                    self.copied = true;
+                }
                 // What the command did but warns about (a file it could not read or play) is shown
                 // as an error would be: the command still did what it could.
                 let warned: Vec<&str> = v["warnings"].as_array().map_or(Vec::new(), |w| w.iter().filter_map(Value::as_str).collect());
@@ -1239,7 +1307,7 @@ impl LoopcraftApp {
 
     fn show_prompt(&mut self, ctx: &egui::Context) {
         let Some(mut prompt) = self.prompt.take() else { return };
-        self.focus.dialog(egui::Id::new("prompt"));
+        self.focus.dialog(egui::Id::unique("prompt"));
         let mut done = None;
         egui::Window::new(prompt.title.clone()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -60.0]).show(ctx, |ui| {
             ui.add_space(6.0);
@@ -1290,7 +1358,7 @@ impl LoopcraftApp {
     /// still running, work left behind by a session that ended badly, and a preset about to be saved over.
     fn show_confirm(&mut self, ctx: &egui::Context) {
         let Some(confirm) = self.confirm.take() else { return };
-        self.focus.dialog(egui::Id::new("confirm"));
+        self.focus.dialog(egui::Id::unique("confirm"));
         let (title, text, buttons): (&str, String, &[&str]) = match &confirm {
             Confirm::Unsaved(..) => ("Unsaved changes", "This project has changes that are not saved.".into(), &["Save", "Don't save", "Cancel"]),
             Confirm::Replace(params) => {
@@ -1382,7 +1450,7 @@ impl LoopcraftApp {
         if !open {
             return;
         }
-        let id = egui::Id::new("about");
+        let id = egui::Id::unique("about");
         egui::Window::new("About LoopCraft").id(id).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(
             ctx,
             |ui| {
@@ -1465,7 +1533,7 @@ impl LoopcraftApp {
         let Some(mut drag) = self.drag.take() else { return };
         let (pos, down, cancel) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
         let Some(pos) = pos.filter(|_| !cancel) else { return };
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag")));
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag")));
         let mut drop = drag.drop.take();
         // (Docked, the mixer shares the workspace's layer, which no window is over.)
         let mixer_in_front = drag.mixer.take().is_some_and(|mixer| ctx.layer_id_at(pos).is_none_or(|top| top == mixer));
@@ -1509,8 +1577,8 @@ impl LoopcraftApp {
         let (typing, focused) = (ctx.text_edit_focused(), ctx.egui_wants_keyboard_input());
         let revision = prefs::revision();
         if self.bound.0 != Some(revision) {
-            // The piano roll grid's commands run from its own keys only (`piano`), while it has the keyboard.
-            let everywhere = COMMANDS.iter().filter(|c| !loopcraft_engine::gridkeys::on_grid(c.id));
+            // Each grid dispatches its own shortcuts while it has the keyboard.
+            let everywhere = COMMANDS.iter().filter(|c| c.scope.is_empty() && !loopcraft_engine::gridkeys::on_grid(c.id));
             let commands = everywhere.filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, Bound::Command(c.id))));
             let scripts = prefs::script_shortcuts().into_iter().filter_map(|(name, keys)| Some((control::parse_shortcut(&keys)?, Bound::Script(name))));
             let mut bound: Vec<_> = commands.chain(scripts).collect();
@@ -1535,7 +1603,9 @@ impl LoopcraftApp {
             }
             // (A canvas has nothing for Space to press: there it plays, as it does with nothing focused.)
             let own = focused && !focus::passes(&shortcut) && !(self.focus.on_canvas() && shortcut.logical_key == egui::Key::Space);
-            let kept = if typing { !shortcut.modifiers.command } else { own };
+            // In a text field Ctrl/Cmd+C, X and V are the field's (a browser sends their keys too).
+            let field_s = typing && prefs::clipboard(&control::format_shortcut(shortcut.modifiers, shortcut.logical_key));
+            let kept = if typing { !shortcut.modifiers.command || field_s } else { own };
             if kept || !ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
                 continue;
             }
@@ -1556,19 +1626,25 @@ impl LoopcraftApp {
 
     /// Follows the pass of note recording over the playing pattern or song, so the session knows
     /// where it begins, wraps and ends: what Blend and Loop record make of that, and where in the
-    /// playlist a take over the song goes, is its business. A playhead that went back is taken for
-    /// a wrap; switching between pattern and song ends the take and starts another.
+    /// playlist a take over the song goes, is its business. Song seeks close the interval actually
+    /// played. Switching between pattern and song ends the take and starts another.
     fn record_pass(&mut self) {
         let tick = self.transport.tick;
         let on = (self.recording && self.rolling()).then_some(self.session.song_mode);
         let (was, last) = std::mem::replace(&mut self.pass, (on, tick));
+        let mut movement = self.recording_move.take();
         if was.is_some() && was != on {
-            let end = if !self.transport.playing {
-                self.session.with_renderer(|r| r.stopped_at.unwrap_or(tick))
-            } else if on.is_none() {
-                tick
+            let moved = movement.take();
+            let end = if on.is_some() {
+                // Switching modes seeks to the other timeline. Only the departure belongs to this pass.
+                moved.map_or(last, |m| m.from)
             } else {
-                last
+                if was == Some(true)
+                    && let Some(m) = moved
+                {
+                    self.record_landing(m.from, m.to, m.wrapped);
+                }
+                if self.transport.playing { tick } else { self.session.with_renderer(|r| r.stopped_at.unwrap_or(tick)) }
             };
             self.finish_held(end);
             self.write_next_lap(None);
@@ -1579,22 +1655,28 @@ impl LoopcraftApp {
                 let from = if song { self.session.with_renderer(|r| r.recording_start.take()).unwrap_or(tick) } else { tick };
                 self.record(json!({"from": from, "song": song}));
             }
-            // A song wraps where its loop took it, a pattern at its start.
-            Some(song) if tick < last => {
-                let (from, to) = if song {
-                    self.session.with_renderer(|r| r.song_recording_boundary()).map_or((tick, last), |(a, b)| (f64::from(a.unwrap_or(0)), f64::from(b)))
-                } else {
-                    (0.0, f64::from(self.session.project.pattern_len(self.session.pattern)))
-                };
-                self.finish_held(to);
-                if !self.session.record.loop_record {
-                    self.write_next_lap(None);
-                }
-                self.record(json!({"to": to, "from": from}));
-                self.write_next_lap(Some(from));
+            Some(false) if tick < last => {
+                self.record_landing(f64::from(self.session.project.pattern_len(self.session.pattern)), 0.0, true);
             }
             _ => {}
         }
+        if on == Some(true)
+            && let Some(m) = movement
+        {
+            self.record_landing(m.from, m.to, m.wrapped);
+        }
+    }
+
+    fn record_landing(&mut self, departure: f64, arrival: f64, wrapped: bool) {
+        if !self.session.live.recording_pass() {
+            return;
+        }
+        self.finish_held(departure);
+        if !wrapped || !self.session.record.loop_record {
+            self.write_next_lap(None);
+        }
+        self.record(json!({"to": departure, "from": arrival, "seek": !wrapped}));
+        self.write_next_lap(Some(arrival));
     }
 
     /// Finish the recorded durations while leaving sounding keys and pedal ownership intact.
@@ -1845,6 +1927,7 @@ impl LoopcraftApp {
         self.heard.spectra.retain(|(insert, slot, _)| windows.contains(&PluginTarget::Effect(*insert, *slot)));
         let record = self.session.with_renderer(|r| {
             r.snapshot(&mut self.heard);
+            self.recording_move = r.take_recording_move();
             r.take_record()
         });
         // The song passed a record marker: recording starts there.
@@ -1911,16 +1994,45 @@ impl LoopcraftApp {
         chosen
     }
 
+    /// The user's own templates, under the starters in File ▸ New from template
+    /// (`menu.file.template.<n>`, in the order `file.templates` lists them). Returns the name of the
+    /// one chosen.
+    fn template_menu(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let yours = loopcraft_engine::bounce::templates();
+        if !yours.is_empty() {
+            ui.separator();
+        }
+        // However many there are, they scroll inside the window.
+        widgets::menu_scroll(ui, "menu.file.templates", |ui| {
+            let mut chosen = None;
+            for (n, name) in yours.into_iter().enumerate() {
+                if widgets::menu_entry(self, ui, "menu.file.template", &n.to_string(), &name, widgets::MenuRow::new(name.as_str()), true) {
+                    chosen = Some(name);
+                }
+            }
+            chosen
+        })
+    }
+
     /// The main menu: each bar entry is `menu.<name>`, a command in it `menu.<command id>`, a
     /// submenu `menu.<name>.sub.<submenu>`, an instrument of the Add menu `menu.add.<kind>` and a
     /// link of the Help menu `menu.<link id>`.
     fn menus(&mut self, ui: &mut egui::Ui) {
         let mut chosen: Option<&'static str> = None;
         let mut add_kind: Option<PluginKind> = None;
+        let mut add_installed: Option<Value> = None;
         let mut recent = None;
+        let mut template = None;
         egui::MenuBar::new().ui(ui, |ui| {
             for (top, id) in MENUS {
-                let bar = ui.menu_button(egui::RichText::new(top).font(t::font(t::BODY)), |ui| {
+                // The Add menu and File's list of templates scroll: a click on a scroll bar must
+                // not close them (their entries close them themselves when chosen).
+                let mut config = egui::containers::menu::MenuConfig::find(ui);
+                if matches!(top, "Add" | "File") {
+                    config = config.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                }
+                let button = egui::containers::menu::MenuButton::new(egui::RichText::new(top).font(t::font(t::BODY))).config(config);
+                let (bar, _) = button.ui(ui, |ui| {
                     let mut subs: Vec<&str> = Vec::new();
                     for c in COMMANDS.iter() {
                         let Some(rest) = c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')) else { continue };
@@ -1952,6 +2064,9 @@ impl LoopcraftApp {
                                     if (top, sub) == ("Tools", "Scripts") {
                                         scripts::menu(self, ui);
                                     }
+                                    if (top, sub) == ("File", "New from template") {
+                                        template = self.template_menu(ui).or(template.take());
+                                    }
                                 });
                                 widgets::submenu(self, ui, &format!("{id}.sub.{}", widgets::menu_id(sub)), sub, &entry);
                             }
@@ -1965,11 +2080,16 @@ impl LoopcraftApp {
                         {
                             chosen = Some(c.id);
                         }
-                        for kind in loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| k.is_generator()) {
-                            if widgets::menu_item(self, ui, id, kind.id(), &workspace::kind_label(kind), true) {
-                                add_kind = Some(kind);
+                        // The instruments, built in and installed, scroll as one list.
+                        (add_kind, add_installed) = widgets::menu_scroll(ui, id, |ui| {
+                            let mut kind = None;
+                            for k in loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| k.is_generator()) {
+                                if widgets::menu_item(self, ui, id, k.id(), &workspace::kind_label(k), true) {
+                                    kind = Some(k);
+                                }
                             }
-                        }
+                            (kind, widgets::installed_instruments(self, ui, id))
+                        });
                     }
                     if top == "Help" {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -1984,8 +2104,8 @@ impl LoopcraftApp {
                         }
                     }
                 });
-                self.register(id, bar.response.rect);
-                self.focus.entry(&bar.response, top, focus::Menu::Bar);
+                self.register(id, bar.rect);
+                self.focus.entry(&bar, top, focus::Menu::Bar);
             }
         });
         if let Some(id) = chosen {
@@ -1994,12 +2114,19 @@ impl LoopcraftApp {
         if let Some(kind) = add_kind {
             self.exec("channel.add", json!({"kind": kind.id()}));
         }
+        if let Some(plugin) = add_installed {
+            self.exec("plugin.addInstalled", json!({"plugin": plugin}));
+        }
         match recent {
             // Opening one throws the open project away: unsaved work is asked about first.
             Some((params, true)) => self.invoke_with("file.recent", params),
             // One that is gone is taken off the list, and the hint bar says so.
             Some((params, false)) => drop(self.exec("file.recent", params)),
             None => {}
+        }
+        // (It replaces the open project too, so unsaved work is asked about first.)
+        if let Some(name) = template {
+            self.invoke_with("file.newFromTemplate", json!({"template": name, "own": true}));
         }
     }
 
@@ -2315,7 +2442,7 @@ impl LoopcraftApp {
                 let key = self.drag_key("master.volume");
                 self.exec("mixer.set", json!({"insert": 0, "volume": mixer::fader_to_gain(to), "drag": key}));
             }
-            widgets::access(self, ui, egui::Id::new("master.volume"), |node| node.set_value(mixer::db_reading(mixer::fader_to_gain(level))));
+            widgets::access(self, ui, egui::Id::unique("master.volume"), |node| node.set_value(mixer::db_reading(mixer::fader_to_gain(level))));
             if !row.away.contains(&"volume.pitch") {
                 self.master_pitch(ui, row.slot(36.0, 2.0));
             }
@@ -2525,7 +2652,7 @@ impl LoopcraftApp {
         // The title is laid out first, where the tools left it room the frame before: to the
         // keyboard the tab comes first, then the window keys, the tools and the body.
         let bar = self.dock.bar;
-        let kept = egui::Id::new(("panel.title", active.id()));
+        let kept = egui::Id::unique(("panel.title", active.id()));
         let (left, right) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(kept)).unwrap_or_default();
         self.dock.tools_end(bar.left() + left, bar.right() - right);
         let flip = self.panel_title(ui, header, tabs, active, entered);
@@ -2554,6 +2681,13 @@ impl LoopcraftApp {
         for &tab in std::iter::once(&active).chain(tabs.iter().filter(|tab| **tab != active)) {
             let front = tab == active;
             let parts = if front { self.crumbs(tab) } else { vec![tab.title().to_string()] };
+            // Leave the other editor's tab visible when the active editor has a long title.
+            let mut tab_room = room;
+            if front && tabs.len() > 1 {
+                let name = p.layout_no_wrap(tab.title().to_string(), t::display(t::TITLE), t::TEXT()).size().x;
+                tab_room.max.x -= self.dock.title_min - name - 18.0;
+            }
+            let p = p.with_clip_rect(tab_room);
             let start = x;
             for part in &parts {
                 let galley = p.layout_no_wrap(part.clone(), t::display(t::TITLE), if front { t::TEXT() } else { t::TEXT_DIM() });
@@ -2568,7 +2702,8 @@ impl LoopcraftApp {
                     x += 6.0;
                 }
             }
-            let r = Rect::from_x_y_ranges(start - 4.0..=(x - 2.0).min(room.right()).max(start + widgets::MIN_HIT - 4.0), header.y_range());
+            x = x.min(tab_room.right()).max(start);
+            let r = Rect::from_x_y_ranges(start - 4.0..=(x - 2.0).max(start + widgets::MIN_HIT - 4.0), header.y_range());
             let hint = if tabs.len() > 1 {
                 "Show this window in front of the others docked with it"
             } else {
@@ -2776,7 +2911,7 @@ impl LoopcraftApp {
             let strip = Rect::from_min_size(rect.min, vec2(rect.width(), bar));
             let id = format!("panel.{}.titlebar", panel.id());
             self.register_in(ui, &id, strip);
-            let grab = ui.interact(strip, egui::Id::new(&id), Sense::click_and_drag());
+            let grab = ui.interact(strip, egui::Id::unique(&id), Sense::click_and_drag());
             let foot = if frame.minimised { 0.0 } else { f32::from(inset.bottom) };
             let inner = Rect::from_min_max(rect.min + vec2(f32::from(inset.left), f32::from(inset.top)), rect.max - vec2(f32::from(inset.right), foot));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt(("window", panel.id())));
@@ -2830,7 +2965,7 @@ impl LoopcraftApp {
                 _ => a + CORNER..=b - CORNER,
             };
             let zone = Rect::from_x_y_ranges(span(left, right, rect.left(), rect.right()), span(top, bottom, rect.top(), rect.bottom()));
-            let resp = ui.interact(zone, egui::Id::new(("window.edge", panel.id(), name)), Sense::drag());
+            let resp = ui.interact(zone, egui::Id::unique(("window.edge", panel.id(), name)), Sense::drag());
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(cursor);
             }
@@ -2988,7 +3123,8 @@ impl eframe::App for LoopcraftApp {
         }
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.clipboard_input(ctx, &mut raw_input.events);
         let events = self.take_synthetic_input();
         raw_input.events.extend(events);
     }
@@ -3034,6 +3170,7 @@ impl eframe::App for LoopcraftApp {
             return;
         }
         self.frame(ui);
+        self.clipboard_after_frame(ui.ctx());
     }
 }
 
@@ -3046,6 +3183,21 @@ pub(crate) fn snap_cell(snap: Snap, auto: u32, beat: u32, bar: u32) -> u32 {
         Snap::Beat => beat,
         Snap::Bar => bar.max(1),
         Snap::None => 1,
+    }
+}
+
+/// The settings an editor's own snap picker offers after Main.
+const SNAPS: [Snap; 5] = [Snap::Auto, Snap::Step, Snap::Beat, Snap::Bar, Snap::None];
+
+/// An editor's own snap picker: `local` is its setting, `None` while it follows the toolbar's
+/// (Main). The picker and its command share an id.
+pub(crate) fn snap_picker(app: &mut LoopcraftApp, ui: &egui::Ui, id: &str, rect: Rect, local: Option<Snap>) {
+    let shown = local.map_or_else(|| format!("Main: {}", app.session.view.snap.label()), |snap| snap.label().to_string());
+    let options: Vec<&str> = std::iter::once("Main").chain(SNAPS.iter().map(|snap| snap.label())).collect();
+    let current = local.and_then(|snap| SNAPS.iter().position(|s| *s == snap)).map_or(0, |at| at + 1);
+    let hint = "Snap in this window: a grid of its own, or Main to follow the toolbar's";
+    if let Some(n) = widgets::dropdown(app, ui, id, rect, &shown, &options, Some(current), hint) {
+        app.exec(id, json!({"snap": n.checked_sub(1).and_then(|at| SNAPS.get(at))}));
     }
 }
 
@@ -3147,10 +3299,11 @@ mod tests {
     /// The audio device plays `frames`, and the next frame of the app begins: it sees the
     /// transport and Record as the session has them, and follows the recording pass.
     fn advance(app: &mut LoopcraftApp, frames: usize) {
-        let (playing, tick, lead) = app.session.with_renderer(|r| {
+        let (playing, tick, lead, movement) = app.session.with_renderer(|r| {
             r.render(&mut vec![0.0; frames * 2]);
-            (r.playing, r.pos_ticks(), r.leading())
+            (r.playing, r.pos_ticks(), r.leading(), r.take_recording_move())
         });
+        app.recording_move = movement;
         (app.transport, app.lead, app.recording) = (Transport { playing, tick }, lead, app.session.live.armed);
         app.record_pass();
     }
@@ -3508,6 +3661,32 @@ mod tests {
     }
 
     #[test]
+    fn a_backward_seek_closes_held_notes_at_departure_and_preserves_unplayed_notes() {
+        let (mut app, _) = app("seek-take");
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("playlist.addClip", json!({"start": 0, "len": 1536}));
+        app.exec("note.add", json!({"start": 1152, "key": 70}));
+        app.exec("transport.loop", json!({"start": 0, "end": 1536}));
+        app.exec("options.loopRecord", json!({"on": false}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 240 * 250);
+        app.play(60, true, None);
+        // The seek is issued between UI frames, after the device has played up to tick 384.
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 2 * 144 * 250]));
+        app.exec("transport.seek", json!({"tick": 96}));
+        advance(&mut app, 24 * 250);
+        assert!(app.session.live.recording_pass());
+        app.play(60, false, None);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(notes(&app), [(240, 60, 144), (1152, 70, STEP)]);
+        app.exec("edit.undo", json!({}));
+        assert_eq!(notes(&app), [(1152, 70, STEP)]);
+    }
+
+    #[test]
     fn notes_snapped_to_a_song_boundary_sound_on_replay() {
         for (looping, cross_boundary) in [(true, true), (false, true), (true, false)] {
             let (mut app, _) = app("boundary-note");
@@ -3671,3 +3850,76 @@ mod tests {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod updates;
+
+/// A frame capture for a `ui.screenshot`, as the window hands it to its [`egui::ScreenshotCallback`].
+pub(crate) type Capture = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>;
+
+/// What a copy or cut of ours leaves on the system clipboard ([`LoopcraftApp::clipboard_after_frame`]).
+pub(crate) const CLIPBOARD_TEXT: &str = "LoopCraft selection";
+
+/// The first copy, cut or paste among `events` from `from` on: where its gesture starts and
+/// where its copy, cut or paste event is. A Ctrl/Cmd press of C, X or V is one too: on its own
+/// (Ctrl+Shift+V comes as its key), or with the event a browser sends for it while the key is
+/// down, one gesture. (Its key let go of, or the pointer moved, a later event is another.)
+fn gesture(events: &[egui::Event], from: usize) -> Option<(usize, usize)> {
+    use egui::{Event, Key};
+    let event_of = |e: &Event| match e {
+        Event::Copy => Some(Key::C),
+        Event::Cut => Some(Key::X),
+        Event::Paste(_) | Event::PasteImage(_) => Some(Key::V),
+        _ => None,
+    };
+    let press_of = |e: &Event| match e {
+        Event::Key { key: key @ (Key::C | Key::X | Key::V), pressed: true, modifiers, .. } if modifiers.command => Some(*key),
+        _ => None,
+    };
+    let either = |e: &Event| event_of(e).is_some() || press_of(e).is_some();
+    let start = from + events.get(from..)?.iter().position(either)?;
+    let Some(letter) = press_of(&events[start]) else { return Some((start, start)) };
+    let next = events[start + 1..].iter().position(either).map(|n| start + 1 + n);
+    let apart = |e: &Event| {
+        control::is_pointer(e)
+            || matches!(e, Event::PointerGone | Event::Key { key: Key::Tab, pressed: true, .. })
+            || matches!(e, Event::Key { key, pressed: false, .. } if *key == letter)
+    };
+    let paired = next.filter(|n| event_of(&events[*n]) == Some(letter) && !events[start + 1..*n].iter().any(apart));
+    Some((start, paired.unwrap_or(start)))
+}
+
+/// The presses of C, X and V that `events` stand for. The window system hands Ctrl+C, Ctrl+X and
+/// Ctrl+V (Cmd on macOS; Ctrl+Insert, Shift+Insert and Shift+Delete on Windows) to egui as copy,
+/// cut and paste, the presses lost; what Edit ▸ Copy, Cut and Paste and the editors' own
+/// clipboard keys answer to is the keys. A browser sends the press as well as the event: an event
+/// whose press is among `events` stands for nothing more.
+///
+/// Each event goes with what was held when it came (`held` as the events begin, then each change
+/// among them): with Ctrl (Cmd) all of it, so Ctrl+Shift+V stays itself; without (Shift+Insert,
+/// the Paste key) plain Ctrl.
+///
+/// A paste with an image and no text on the system clipboard (`PasteImage`) is a paste too: our
+/// copied notes are pasted whatever another app has put there since. shortcut: egui-winit drops
+/// a Ctrl+V while the clipboard holds neither text nor an image (only files, say), and sends
+/// nothing for it but the key's release: such a paste is not recognised.
+pub(crate) fn clipboard_keys(events: &[egui::Event], mut held: egui::Modifiers) -> Vec<egui::Event> {
+    use egui::{Event, Key, Modifiers};
+    let sent = |of: Key| events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if *key == of && modifiers.command));
+    let mut keys = Vec::new();
+    for event in events {
+        let key = match event {
+            Event::ModifiersChanged(now) => {
+                held = *now;
+                continue;
+            }
+            Event::Copy => Key::C,
+            Event::Cut => Key::X,
+            Event::Paste(_) | Event::PasteImage(_) => Key::V,
+            _ => continue,
+        };
+        if sent(key) {
+            continue;
+        }
+        let modifiers = if held.command { held } else { Modifiers::COMMAND };
+        keys.extend([true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }));
+    }
+    keys
+}

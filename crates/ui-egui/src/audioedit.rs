@@ -71,7 +71,7 @@ type Asked = Option<(&'static str, Value)>;
 /// Whether the shortcut of command `id` is the audio editor's this frame: the pointer was over it
 /// on the last one, and it has its own undo, redo, cut, copy and paste.
 pub(crate) fn claims(ctx: &egui::Context, id: &str) -> bool {
-    let over = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(HOVERED))).is_some_and(|seen| seen + 1 >= ctx.cumulative_frame_nr());
+    let over = ctx.data(|d| d.get_temp::<u64>(egui::Id::unique(HOVERED))).is_some_and(|seen| seen + 1 >= ctx.cumulative_frame_nr());
     over && matches!(id, "edit.undo" | "edit.redo" | "edit.cut" | "edit.copy" | "edit.paste")
 }
 
@@ -88,7 +88,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     };
     let pending = app.session.editor_pending();
     let (mut state, mut asked) = (shown.clone(), None);
-    let open = widgets::window(app, ctx, egui::Id::new("audioedit"), "Audio editor", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| {
+    let open = widgets::window(app, ctx, egui::Id::unique("audioedit"), "Audio editor", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| {
         asked = body(app, ui, &mut state, &project, (index, channel), &buf, pending);
     });
     if state != shown {
@@ -252,10 +252,13 @@ fn body(
         params
     };
 
-    // Over the window, its own undo, redo, cut, copy and paste.
+    // Over the window, its own undo, redo, cut, copy and paste (a focused text field's in it).
     if ui.rect_contains_pointer(rect) {
         let (ctx, now) = (ui.ctx().clone(), ui.ctx().cumulative_frame_nr());
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(HOVERED), now));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(HOVERED), now));
+    }
+    if ui.rect_contains_pointer(rect) && !ui.ctx().text_edit_focused() {
+        let ctx = ui.ctx().clone();
         use egui::{Key, Modifiers as M};
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, key)));
         if pressed(M::COMMAND | M::SHIFT, Key::Z) || pressed(M::COMMAND, Key::Y) {
@@ -966,7 +969,7 @@ fn batch_window(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, fr
     let Some(shown) = app.session.view.audio_editor.batch.clone() else { return };
     const BATCH: egui::Vec2 = vec2(560.0, 196.0);
     let (mut batch, mut go) = (shown.clone(), false);
-    let open = widgets::window(app, ctx, egui::Id::new("audiobatch"), "Process folder", workspace.center() - BATCH / 2.0, workspace, frame, |app, ui| {
+    let open = widgets::window(app, ctx, egui::Id::unique("audiobatch"), "Process folder", workspace.center() - BATCH / 2.0, workspace, frame, |app, ui| {
         let (rect, _) = ui.allocate_exact_size(BATCH, Sense::hover());
         let p = ui.painter().clone();
         p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
@@ -1153,6 +1156,51 @@ mod tests {
         h.run_steps(2);
         assert!(!h.state().widgets.iter().any(|w| w.0 == "audioedit.wave"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a text field Ctrl/Cmd+X is the field's, also with the pointer over the editor and its
+    /// key coming with the cut (a browser sends both): the field's selected text goes and is
+    /// what the system clipboard gets; the editor's selection stays.
+    #[test]
+    fn a_cut_in_a_text_field_leaves_the_editor_s_selection() {
+        use egui::{Event, Key, Modifiers};
+        let dir = std::env::temp_dir().join(format!("loopcraft-audioedit-field-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut h, index) = harness(&dir);
+        h.state_mut().exec("audio.edit", json!({"channel": index})).unwrap();
+        h.run_steps(3);
+        let wave = rect_of(&h, "audioedit.wave");
+        let at = |fraction: f32| pos2(wave.left() + wave.width() * fraction, wave.center().y);
+        drag(&mut h, at(0.25), at(0.75));
+        assert!(editor(&h).selection.is_some());
+        h.state_mut().ask("Rename pattern", "Verse", "pattern.set", json!({"pattern": 0}));
+        h.run_steps(3);
+        assert!(h.ctx.text_edit_focused());
+        // (Beside the prompt, which opens over the middle of the window.)
+        let beside = [0.02, 0.98].map(at).into_iter().find(|p| !rect_of(&h, "prompt.text").expand(200.0).contains(*p)).unwrap_or(at(0.02));
+        h.event(Event::PointerMoved(beside));
+        h.run_steps(2);
+        let cmd = Modifiers::COMMAND;
+        let press = Event::Key { key: Key::X, physical_key: Some(Key::X), pressed: true, repeat: false, modifiers: cmd };
+        for event in [Event::ModifiersChanged(cmd), press, Event::Cut] {
+            h.event(event);
+        }
+        h.run_steps(1);
+        let copied: Vec<String> = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None })
+            .collect();
+        h.event(Event::Key { key: Key::X, physical_key: Some(Key::X), pressed: false, repeat: false, modifiers: cmd });
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(2);
+        assert_eq!(h.state().session.editor_audio().unwrap().frames(), 8000, "the editor's audio is whole");
+        assert!(editor(&h).edits.is_empty(), "{:?}", editor(&h).edits);
+        assert_eq!(h.state().prompt.as_ref().map(|p| p.text.as_str()), Some(""));
+        assert_eq!(copied, ["Verse"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

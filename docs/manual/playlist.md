@@ -14,7 +14,8 @@ Open it with <kbd>F5</kbd>. The transport must read **SONG** (<kbd>L</kbd>) for 
   <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>) and **SEL** (zoom to the selected clips or time,
   <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>), **BPM**, which shows the
   [tempo and signature lane](#tempo-and-time-signature) under the ruler, and **ARR**, the
-  [arrangements](#arrangements). The title says which arrangement the playlist shows.
+  [arrangements](#arrangements), then the snap box: **Main** (the default) follows the toolbar's
+  snap, or pick a grid of the playlist's own for clips, which leaves the piano roll's as it is. In a narrow window the snap box moves below the title bar. The title says which arrangement the playlist shows.
 - **The list at the left**: the project's patterns, and under them its automation clips. Click one
   to select it (<kbd>Space</kbd> from the keyboard); the draw and paint tools then place it.
   Double-click a pattern, here or as a clip in the playlist, to open it for editing
@@ -67,7 +68,7 @@ Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-c
 | Mute, Duplicate | |
 | Slice at the playhead | Cuts the clip where the playhead is, when it is inside the clip |
 | Split selected at the playhead | Cuts every selected clip the playhead lies inside (<kbd>Ctrl</kbd>+<kbd>E</kbd>) |
-| Make unique | Gives a pattern clip its own copy of the pattern, so editing it leaves the others alone |
+| Make unique | Gives a pattern clip its own copy of the pattern, or an audio clip its own sampler channel. Both samplers use the original WAV, so you can retune one placement independently. Unfreeze a frozen track first. |
 | Group, Ungroup | With two or more clips selected: they then move, mute and delete as one while **Options ▸ Enable groups** is on |
 | Consolidate selected clips to audio… | Bounces the clip, or the selected clips, in place: see below |
 | Select all of this source | Selects every clip of the same pattern or sound |
@@ -174,6 +175,38 @@ only its name and mute light; arm it for recording from its menu.
 | Freeze to audio / Unfreeze | Plays the track's clips as one rendered audio clip, and brings them back: see below |
 | Insert track above, Delete track, Move up, Move down | Clips move with their track |
 | Height | Small (24), normal (48) or large (80 points); <kbd>Alt</kbd>+wheel gives any other |
+| Mixer track | Routes sounds dropped on this lane to the chosen mixer track. The link follows the mixer track when it moves. Deleting the mixer track or choosing **None** clears the link |
+| Group with the track below, Take the track below into the group, Ungroup | See [Track groups](#track-groups) |
+
+### Track groups
+
+A group gathers tracks that follow one another, such as the drums spread over several tracks, under
+a header row of its own. **Group with the track below** in a track's menu starts one with that track
+and the next, named *Group 1* and in the first track's colour; **Take the track below into the
+group**, from the group's last track, makes it one longer.
+
+The header row sits above the group's first track:
+
+- The arrow at its left folds the group: its tracks go out of sight, and the row shows where their
+  clips lie. Their clips go on playing, out of reach of edits: they drop out of the selection,
+  **Ctrl+A** and the keyboard cursor pass them by, and the members of a clip group on folded
+  tracks stay where they are when the rest is moved or deleted. Nothing lands on the row or on
+  the folded tracks: a click, a drop or a paint stroke over the row lays nothing, a clip dragged
+  over it keeps its track and moves only in time, a paste with the pointer over it goes to the
+  copied clips' own tracks, and a move or a paste (an insertion paste too) that would take one of
+  several clips onto a folded track is refused. **Ungroup** on a clip leaves its clip group's
+  members on folded tracks grouped. The arrow again unfolds it.
+- The light at its right mutes every track of the group, whatever each is set to itself; again
+  brings them back. A muted group is left out of an export and the MIDI output as a muted track
+  is. **Solo** on one of its tracks lets that track be heard; the group is muted again when the
+  solo ends, or once any track's mute is set by hand.
+- Double-click its name to rename it. Right-click it for **Rename…**, **Color…** and **Ungroup**,
+  which leaves the tracks where they are.
+
+A group's tracks stay together. A track inserted or moved between two of them joins the group; one
+moved away from them leaves it, and a group goes with its last track. **Reset empty playlist
+tracks** leaves each track it resets in its group. Each arrangement has its own
+groups, and **Clone arrangement** copies them.
 
 ### Freezing a track
 
@@ -308,21 +341,40 @@ Right-click the selected stretch of the ruler.
 ## From the keyboard
 
 With the keyboard on the grid, a cursor a snap step wide stands on one track. The arrows move it
-(<kbd>Ctrl</kbd>+<kbd>←</kbd> <kbd>→</kbd>: a bar), <kbd>Enter</kbd> or <kbd>Insert</kbd> places
-the selected pattern (or the automation clip picked in the list) there, <kbd>Delete</kbd> removes
-the clip under it, <kbd>Shift</kbd>+arrows select, <kbd>Alt</kbd>+arrows move the selection and
-<kbd>+</kbd> and <kbd>−</kbd> make it longer or shorter. The full table is under
-[Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
+(<kbd>Ctrl</kbd>+<kbd>←</kbd> <kbd>→</kbd>: a bar) and <kbd>Shift</kbd>+arrows select. What is
+done there works on the selection, else on the clip under the cursor:
+
+1. <kbd>Enter</kbd> (or <kbd>Insert</kbd>) places the selected pattern (or the automation clip
+   picked in the list) at the cursor; on a clip, it selects it instead.
+2. <kbd>Alt</kbd>+<kbd>←</kbd> <kbd>→</kbd> move it a snap step, <kbd>Alt</kbd>+<kbd>↑</kbd>
+   <kbd>↓</kbd> a track, and the cursor goes along.
+3. <kbd>+</kbd> and <kbd>−</kbd> move its end a snap step later or earlier; <kbd>Alt</kbd>+<kbd>+</kbd>
+   and <kbd>Alt</kbd>+<kbd>−</kbd> its start, as a drag of its left edge does: what it plays stays
+   where it is. Trimming the clip under the cursor keeps the cursor on it, so the next press
+   trims the same clip. A start goes no earlier than the start of the song.
+4. <kbd>Delete</kbd> (or <kbd>Backspace</kbd>) removes it.
+
+With <kbd>Ctrl</kbd> held as well, a horizontal move or a trim goes one bar in the time signature at the cursor. Each press is one step to undo.
+These are commands (`playlist.cursorPlace`, `playlist.cursorEarlier`, `playlist.cursorStartLater`
+and the rest, in the [generated table](_generated/shortcuts.md)), so **Options ▸ Keyboard
+shortcuts** can give them other keys. Their keys work on the grid only, so they may be keys that do
+something else elsewhere (<kbd>Alt</kbd>+<kbd>←</kbd> jumps to a marker off the grid). The full
+table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
 
 ## Known limits
 
-- No track grouping, and no folding of tracks.
+- A group holds tracks only, not other groups, and has no solo and no mixer track of its own.
+- The playlist's cursor steps over a group's header row and a folded group's tracks. In the track
+  headers a group's header row is a row of their arrow-key grid (fold arrow, name, mute light, all
+  in the headers' one Tab stop), and the arrows step over its tracks while it is folded, bringing
+  the next row shown into sight.
 - A clip cut inside one of its fades (split, slice, chop, a cut of time) shares the fade between
   the two parts: the part that keeps the clip's end keeps the whole fade and stops where the fade
   had got to, and the other part fades over what was left of it, to or from silence. So the level
   dips at the cut instead of running on; drag the fade handles of the two parts to taste.
-- From the keyboard a clip is placed, moved, lengthened and removed; fades, gain, stretch and the
-  points of an automation clip are the pointer's (or the clip menu's and the automation editor's).
+- From the keyboard a clip is placed, selected, moved, trimmed at either end and removed; fades,
+  gain, stretch and the points of an automation clip are the pointer's (or the clip menu's and the
+  automation editor's).
 - A frozen clip stops at the end of the track's last clip unless the command is given a `tail`
   (`playlist.freezeTrack`); the track menu freezes without one.
 - Moving or deleting a frozen clip does not move or delete the hidden clips behind it.

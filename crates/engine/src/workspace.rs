@@ -388,13 +388,16 @@ pub fn checked(id: &str) -> Option<bool> {
 }
 
 /// `clips` with every clip that shares a group with one of them, each once and in ascending
-/// order: what acting on those clips acts on. With groups disabled, `clips` as given.
-pub fn grouped(project: &Project, mut clips: Vec<usize>) -> Vec<usize> {
+/// order: what acting on those clips acts on. With groups disabled, `clips` as given. `in_sight`
+/// is the playlist's view of them: a member on the track of a folded track group is out of
+/// sight, and of reach, and is taken only when named itself.
+pub fn grouped(project: &Project, mut clips: Vec<usize>, in_sight: bool) -> Vec<usize> {
     let groups: BTreeSet<u32> = clips.iter().filter_map(|i| project.clips.get(*i)).map(|c| c.group).filter(|group| *group != 0).collect();
     if groups.is_empty() || !groups_on() {
         return clips;
     }
-    clips.extend(project.clips.iter().enumerate().filter(|(_, c)| groups.contains(&c.group)).map(|(i, _)| i));
+    let folded = |c: &Clip| in_sight && project.group_of(c.track).is_some_and(|g| g.folded);
+    clips.extend(project.clips.iter().enumerate().filter(|(_, c)| groups.contains(&c.group) && !folded(c)).map(|(i, _)| i));
     clips.sort_unstable();
     clips.dedup();
     clips
@@ -530,14 +533,50 @@ pub(crate) mod tests {
         assert_eq!(starts(&s), [96, 480, 768, 1152]);
         run(&mut s, "playlist.muteClips", json!({"clips": [1]}));
         assert_eq!(s.project.clips.iter().map(|c| c.muted).collect::<Vec<_>>(), [true, true, false, false]);
-        assert_eq!(grouped(&s.project, vec![1, 3]), [0, 1, 3]);
+        assert_eq!(grouped(&s.project, vec![1, 3], false), [0, 1, 3]);
+        // In the playlist's sight a member on the track of a folded track group is out of reach,
+        // unless named itself; a command that does not ask for that takes it, folded or not.
+        s.edit().clips[0].track = 1;
+        run(&mut s, "playlist.groupTracks", json!({"from": 1, "to": 1}));
+        for folded in [false, true] {
+            run(&mut s, "playlist.trackGroup", json!({"group": 1, "folded": folded}));
+            run(&mut s, "playlist.moveClips", json!({"clips": [1], "dstart": 96}));
+            assert_eq!(starts(&s)[..2], [192, 576], "folded: {folded}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(
+            (grouped(&s.project, vec![1], true), grouped(&s.project, vec![0], true), grouped(&s.project, vec![1], false)),
+            (vec![1], vec![0, 1], vec![0, 1])
+        );
+        run(&mut s, "playlist.moveClips", json!({"clips": [1], "dstart": 96, "inSight": true}));
+        assert_eq!(starts(&s)[..2], [96, 576], "the folded member stays");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "playlist.removeClips", json!({"clips": [1], "inSight": true}))["removed"], 1);
+        run(&mut s, "edit.undo", json!({}));
+        // Nor does anything land on a folded track in its sight: moved or pasted there.
+        let on_folded = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).is_err_and(|e| e.to_string().contains("folded"));
+        assert!(on_folded(&mut s, "playlist.moveClips", json!({"clips": [2], "dtrack": 1, "inSight": true})));
+        run(&mut s, "playlist.copyClips", json!({"clips": [2]}));
+        assert!(on_folded(&mut s, "playlist.pasteClips", json!({"track": 1, "inSight": true})));
+        assert_eq!(s.project.clips.len(), 4);
+        // A paste that opens the song up is refused before it moves anything.
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 2]}));
+        assert!(on_folded(&mut s, "playlist.pasteTime", json!({"at": 0, "inSight": true})));
+        assert_eq!((s.project.clips.len(), starts(&s)), (4, vec![96, 480, 768, 1152]));
+        // Ungrouping the clip in sight leaves its folded partner in the group.
+        run(&mut s, "playlist.ungroup", json!({"clips": [1], "inSight": true}));
+        assert_eq!(of(&s)[..2], [1, 0]);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "playlist.trackGroup", json!({"group": 1, "folded": false}));
+        run(&mut s, "playlist.ungroupTracks", json!({"group": 1}));
+        s.edit().clips[0].track = 0;
 
         // Disabled, the groups stay but each clip is its own again.
         assert_eq!((checked("options.groups"), checked("file.save")), (Some(true), None));
         assert_eq!(run(&mut s, "options.groups", json!({}))["on"], false);
         assert_eq!((checked("options.groups"), prefs::stored().workspace.groups), (Some(false), false));
         run(&mut s, "playlist.moveClips", json!({"clips": [0], "dstart": -96}));
-        assert_eq!((starts(&s), of(&s), grouped(&s.project, vec![1])), (vec![0, 480, 768, 1152], vec![1, 1, 0, 0], vec![1]));
+        assert_eq!((starts(&s), of(&s), grouped(&s.project, vec![1], false)), (vec![0, 480, 768, 1152], vec![1, 1, 0, 0], vec![1]));
         run(&mut s, "playlist.moveClips", json!({"clips": [1], "dstart": -96}));
         assert_eq!(run(&mut s, "options.groups", json!({"on": true}))["on"], true);
 

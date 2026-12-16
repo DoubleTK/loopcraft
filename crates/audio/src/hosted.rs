@@ -60,13 +60,54 @@ pub struct Transport {
     pub seconds: f64,
     /// The same in frames at the render's rate: whole frames, moved on by the frames played.
     pub samples: i64,
+    /// The loop region playback goes round, playing or not; none when it plays on to the end.
+    pub cycle: Option<Cycle>,
+}
+
+/// A loop region as a hosted plugin is told it: where it starts and ends in quarter notes from the
+/// start of the song, and in seconds through every tempo change on the way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cycle {
+    pub start: f64,
+    pub end: f64,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
 }
 
 impl Default for Transport {
-    /// Standing still at the start, at 120 BPM in 4/4.
+    /// Standing still at the start, at 120 BPM in 4/4, with no loop.
     fn default() -> Self {
-        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0, samples: 0 }
+        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0, samples: 0, cycle: None }
     }
+}
+
+/// One of a hosted plugin's parameters, as the plugin describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    /// The plugin's id for it, which stays the same across its versions (its place in the list may not).
+    pub id: u32,
+    pub name: String,
+    /// Its range and default, in the plugin's own units.
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    /// The default as the 0..1 a [`Change`] carries: where the plugin's own 0..1 puts it, which
+    /// need not lie as far along as `default` does from `min` to `max` (a VST3 plugin maps its
+    /// 0..1 to its units as it likes).
+    pub normal_default: f64,
+    /// The steps it moves in from `min` to `max` (a switch has one); 0 when it takes every value between.
+    pub steps: u32,
+    /// The plugin lets the host automate it.
+    pub automatable: bool,
+}
+
+/// A change of one of a hosted plugin's parameters, `at` frames into a block: `value` is 0..1
+/// across the parameter's range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    pub id: u32,
+    pub at: u32,
+    pub value: f32,
 }
 
 /// One loaded copy of an installed plugin, as the render plays it.
@@ -95,9 +136,65 @@ pub trait Plugin: Send {
     fn handle(&self) -> u64 {
         0
     }
+    /// Its parameters, as it described them when it was set up; those it hides are left out.
+    fn params(&self) -> Vec<Param> {
+        Vec::new()
+    }
+    /// The parameter changes of the next [`Plugin::process`], in frame order; a change past the
+    /// block's end lands on its last frame. Each is a jump to its value at its frame. Only the
+    /// [`Param::automatable`] parameters of [`Plugin::params`] are changed. They are for that
+    /// block only (an empty block drops them), and a later call takes the place of an earlier
+    /// one's. On the audio thread: a copy has room made for 512 changes a block and leaves out
+    /// what does not fit, and one that holds fewer points a parameter than it is handed keeps
+    /// its last value.
+    fn automate(&mut self, _changes: &[Change]) {}
 }
 
 pub type Shared = Arc<Mutex<Box<dyn Plugin>>>;
+
+/// What automation sends installed plugins in one block, kept together by plugin (its loaded
+/// copy's uid), each plugin's changes in the order they were sent: a plugin takes its share
+/// ([`Sent::of`]) with [`Plugin::automate`] just before the block's [`Plugin::process`], under the
+/// same lock, so a plugin that does not process the block is not left holding it. Room is made
+/// for it up front; past that, a change is left out, so it never allocates on the audio thread.
+#[derive(Default)]
+pub struct Sent {
+    uids: Vec<u64>,
+    changes: Vec<Change>,
+}
+
+impl Sent {
+    /// Nothing sent to anyone.
+    pub const NONE: Sent = Sent { uids: Vec::new(), changes: Vec::new() };
+
+    /// Room for `n` changes.
+    pub fn with_capacity(n: usize) -> Sent {
+        Sent { uids: Vec::with_capacity(n), changes: Vec::with_capacity(n) }
+    }
+
+    pub fn clear(&mut self) {
+        self.uids.clear();
+        self.changes.clear();
+    }
+
+    /// Notes `change` for the plugin `uid`, after the ones it was sent before; `false`, and left
+    /// out, when there is no room for it.
+    pub fn push(&mut self, uid: u64, change: Change) -> bool {
+        if self.uids.len() >= self.uids.capacity() || self.changes.len() >= self.changes.capacity() {
+            return false;
+        }
+        let at = self.uids.partition_point(|of| *of <= uid);
+        self.uids.insert(at, uid);
+        self.changes.insert(at, change);
+        true
+    }
+
+    /// The changes sent to the plugin `uid`, in the order they were sent.
+    pub fn of(&self, uid: u64) -> &[Change] {
+        let (from, to) = (self.uids.partition_point(|of| *of < uid), self.uids.partition_point(|of| *of <= uid));
+        self.changes.get(from..to).unwrap_or(&[])
+    }
+}
 
 /// Reads a copy's state off its lock ([`Plugin::saver`]).
 pub type Saver = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
@@ -168,6 +265,11 @@ impl Identity {
     fn of(entry: &Entry) -> Self {
         Identity { format: entry.format, path: entry.path.clone(), id: entry.id.clone() }
     }
+
+    /// It is `entry`'s plugin; asked without making one (on the audio thread too).
+    fn is(&self, entry: &Entry) -> bool {
+        self.format == entry.format && self.path == entry.path && self.id == entry.id
+    }
 }
 
 /// The loaded copies of a project's hosted plugins, by [`Entry::uid`], and why those that did not
@@ -179,6 +281,9 @@ pub struct Hosts {
     rate: f32,
     /// The frames each loaded copy delays what passes through it, as it said when it was loaded.
     delays: Vec<(u64, usize)>,
+    /// The parameters each loaded copy said it has when it was loaded ([`Plugin::params`]), read
+    /// without its lock.
+    params: HashMap<u64, Arc<[Param]>>,
 }
 
 impl Hosts {
@@ -193,6 +298,9 @@ impl Hosts {
             if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));
                 hosts.delays.push((entry.uid, old.delay(entry.uid)));
+                if let Some(params) = old.params.get(&entry.uid) {
+                    hosts.params.insert(entry.uid, params.clone());
+                }
                 continue;
             }
             // One that would not load is not tried again until it names another plugin.
@@ -211,6 +319,7 @@ impl Hosts {
             match loaded.and_then(|loader| loader.load(entry, &state, rate, MAX_BLOCK)) {
                 Ok(plugin) => {
                     hosts.delays.push((entry.uid, plugin.latency().min(MAX_DELAY)));
+                    hosts.params.insert(entry.uid, plugin.params().into());
                     hosts.live.insert(entry.uid, (identity, Arc::new(Mutex::new(plugin)))).map(drop)
                 }
                 Err(reason) => hosts.failed.insert(entry.uid, (identity, reason)).map(drop),
@@ -239,6 +348,25 @@ impl Hosts {
     /// it ([`crate::pdc`], which plans with the copies it plans for, and never holds a copy's lock).
     pub fn delay(&self, uid: u64) -> usize {
         self.delays.iter().find(|(u, _)| *u == uid).map_or(0, |(_, frames)| *frames)
+    }
+
+    /// The parameters of the loaded copy of the hosted plugin `uid`, as it said when it was
+    /// loaded: none for one that is not loaded.
+    pub fn params(&self, uid: u64) -> &[Param] {
+        self.params.get(&uid).map_or(&[][..], |params| &params[..])
+    }
+
+    /// The parameters of the loaded copy that plays `entry`, as it said when it was loaded: `None`
+    /// when no copy of that very plugin is loaded (not yet, or it would not load).
+    pub fn params_of(&self, entry: &Entry) -> Option<&[Param]> {
+        self.plays(entry).then(|| self.params(entry.uid))
+    }
+
+    /// A copy of that very plugin is loaded under `entry`'s uid: not one of another plugin the
+    /// project named by it before, which plays on until the copies of the project as it is now
+    /// are loaded. Asked without allocating, on the audio thread too.
+    pub fn plays(&self, entry: &Entry) -> bool {
+        self.live.get(&entry.uid).is_some_and(|(was, _)| was.is(entry))
     }
 
     /// The loaded copy of the hosted plugin `uid`.

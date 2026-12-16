@@ -24,7 +24,7 @@ pub fn open(app: &mut LoopcraftApp, path: &str) {
 }
 
 fn window_id() -> egui::Id {
-    egui::Id::new("midiImport")
+    egui::Id::unique("midiImport")
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {

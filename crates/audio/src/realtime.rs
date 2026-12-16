@@ -112,6 +112,13 @@ pub(crate) struct Live {
     /// What each controller of the project drives this block (`None`: nothing), worked out before
     /// the copy is put back; made as long as the project has controllers.
     driven: Vec<Option<f32>>,
+    /// What automation and the controllers send installed plugins this block, in the order they
+    /// are read, so that the last for a parameter is what it is left at. Made with room for every
+    /// curve and controller that drives one; the render hands it to the plugins ([`hosted::Sent`]).
+    pub sent: hosted::Sent,
+    /// Whether the transport plays: the curves of the playlist send installed plugins nothing
+    /// while it stands, wherever the playhead is (the controllers go on driving them).
+    pub playing: bool,
 }
 
 impl Live {
@@ -124,6 +131,7 @@ impl Live {
                 mixer: project.mixer.clone(),
                 patterns: Vec::new(),
                 tracks: Vec::new(),
+                track_groups: Vec::new(),
                 clips: Vec::new(),
                 automation: Vec::new(),
                 markers: Vec::new(),
@@ -142,7 +150,20 @@ impl Live {
                     plugin.params.push(plugin.get(missing));
                 }
             }
-            Live { project: copy, moved: false, driven: Vec::with_capacity(controllers(project).count()) }
+            // A curve may be placed on the playlist many times over, and its clips overlap.
+            let curves = project.clips.iter().filter_map(|c| match c.source {
+                ClipSource::Automation { index } => project.automation.get(index),
+                _ => None,
+            });
+            let sent = curves.map(|curve| &curve.target).chain(controllers(project).map(|(.., target)| target));
+            let sent = sent.filter(|target| project.plugin_param(target).is_some()).count();
+            Live {
+                project: copy,
+                moved: false,
+                driven: Vec::with_capacity(controllers(project).count()),
+                sent: hosted::Sent::with_capacity(sent),
+                playing: true,
+            }
         })
     }
 
@@ -216,16 +237,31 @@ impl Live {
         if std::mem::take(&mut self.moved) {
             self.restore(stored);
         }
+        self.sent.clear();
         for (target, value) in pos.into_iter().flat_map(|pos| automation_at(stored, pos)) {
-            self.project.apply_automation(target, value);
-            self.moved = true;
+            self.write(stored, target, value, self.playing);
         }
-        for ((.., target), value) in controllers(stored).zip(&self.driven) {
-            let Some(value) = value else { continue };
-            self.project.apply_automation(target, value.clamp(0.0, 1.0));
-            self.moved = true;
+        for (i, (.., target)) in controllers(stored).enumerate() {
+            let Some(Some(value)) = self.driven.get(i).copied() else { continue };
+            self.write(stored, target, value.clamp(0.0, 1.0), true);
         }
         self.moved
+    }
+
+    /// Writes `value` onto `target` in the copy, or notes it for the installed plugin it is a
+    /// parameter of when it is `sent` there ([`Live::sent`]).
+    fn write(&mut self, stored: &Project, target: &Target, value: f32, sent: bool) {
+        match stored.plugin_param(target) {
+            Some((uid, id)) => {
+                if sent {
+                    self.sent.push(uid, hosted::Change { id, at: 0, value });
+                }
+            }
+            None => {
+                self.project.apply_automation(target, value);
+                self.moved = true;
+            }
+        }
     }
 }
 
