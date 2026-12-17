@@ -205,6 +205,9 @@ pub(crate) struct View {
     /// Selected note indexes, valid for `selected_in` (channel, pattern).
     pub selected: Vec<usize>,
     selected_in: (usize, usize),
+    /// The selection a rubber band adds its notes to: what was selected when it began with
+    /// Ctrl+Shift, nothing when it began with Ctrl alone or with the select tool.
+    band_base: Vec<usize>,
     /// The project the selection was made or kept in: see [`Held`].
     pub held: Held,
     pub lane: Lane,
@@ -271,6 +274,7 @@ impl Default for View {
             on_note: false,
             selected: Vec::new(),
             selected_in: (0, 0),
+            band_base: Vec::new(),
             strip_rows: 1,
             held: Held::default(),
             lane: Lane::default(),
@@ -1424,6 +1428,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         match (tool, on_note) {
             _ if ctrl => {
                 if resp.drag_started() {
+                    // With Shift too, the band adds to the selection instead of replacing it.
+                    app.piano.band_base = if shift { app.piano.selected.clone() } else { Vec::new() };
                     app.piano.drag = Some(Drag::Select { origin });
                 }
             }
@@ -1434,6 +1440,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             _ if ghost_at(origin).is_some() => drop(app.exec("channel.select", json!({"channel": ghost_at(origin)}))),
             (Tool::Select, None) => {
                 if resp.drag_started() {
+                    app.piano.band_base.clear();
                     app.piano.drag = Some(Drag::Select { origin });
                 } else {
                     app.piano.selected.clear();
@@ -1515,7 +1522,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 let band = Rect::from_two_pos(origin, pos);
                 g.rect_filled(band, 2.0, t::ACCENT().gamma_multiply(0.15));
                 g.rect_stroke(band, 2.0, line(t::ACCENT()), egui::StrokeKind::Inside);
-                app.piano.selected = notes.iter().enumerate().filter(|(_, n)| note_rect(n).intersects(band)).map(|(i, _)| i).collect();
+                let base = &app.piano.band_base;
+                let banded = notes.iter().enumerate().filter(|(i, n)| !base.contains(i) && note_rect(n).intersects(band)).map(|(i, _)| i);
+                app.piano.selected = base.iter().copied().chain(banded).collect();
             }
             Drag::Paint { origin, mut lo, mut hi } => {
                 // One note per note length (or grid step, when that is longer), at the pointer's pitch.
@@ -2887,6 +2896,45 @@ mod tests {
         click(&mut h, "piano.view");
         click(&mut h, "piano.view.fit");
         assert!(h.state().piano.px_per_tick > 2.0, "the one bar fills the grid");
+    }
+
+    #[test]
+    fn a_ctrl_shift_band_adds_to_the_selection_and_a_ctrl_band_replaces_it() {
+        let mut h = harness();
+        // A chord, a note between, and a later chord.
+        for (start, key) in [(0, 72), (0, 76), (96, 74), (192, 72), (192, 76)] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": 48}));
+        }
+        h.run_steps(2);
+        // A band from empty space around each chord in turn, held with `modifiers` throughout.
+        let band = |h: &mut Harness<'_, LoopcraftApp>, from: f32, modifiers: Modifiers| {
+            let path = [cell(h, from, 79), cell(h, from + 70.0, 70)];
+            h.event_modifiers(egui::Event::PointerMoved(path[0]), modifiers);
+            h.event_modifiers(egui::Event::PointerButton { pos: path[0], button: PointerButton::Primary, pressed: true, modifiers }, modifiers);
+            h.run_steps(2);
+            for step in 1..=4 {
+                h.event_modifiers(egui::Event::PointerMoved(path[0] + (path[1] - path[0]) * (step as f32 / 4.0)), modifiers);
+                h.run_steps(1);
+            }
+            h.event_modifiers(egui::Event::PointerButton { pos: path[1], button: PointerButton::Primary, pressed: false, modifiers }, modifiers);
+            h.run_steps(3);
+        };
+        let sorted = |h: &Harness<'_, LoopcraftApp>| {
+            let mut selected = h.state().piano.selected.clone();
+            selected.sort_unstable();
+            selected
+        };
+        band(&mut h, 2.0, Modifiers::COMMAND);
+        assert_eq!(sorted(&h), [0, 1]);
+        band(&mut h, 180.0, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(sorted(&h), [0, 1, 3, 4], "the second band adds its chord");
+        // Both chords go up a semitone; the note between stays where it was.
+        assert!(h.state_mut().note_tool("note.transpose", json!({"semitones": 1})));
+        h.run_steps(2);
+        assert_eq!(notes(&h), [(0, 48, 73), (0, 48, 77), (96, 48, 74), (192, 48, 73), (192, 48, 77)]);
+        // Without Shift a band selects just what it covers.
+        band(&mut h, 180.0, Modifiers::COMMAND);
+        assert_eq!(sorted(&h), [3, 4]);
     }
 
     #[test]
