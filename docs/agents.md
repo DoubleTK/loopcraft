@@ -355,8 +355,8 @@ without `--bridge`) has no window and is not affected.
   (`floating`), the snap setting (`snap`), and the piano roll's tool, highlighted scale, root and
   ghost switch (`piano`). `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
   it follows the toolbar's; their boxes are `piano.snap` and `playlist.snap` (items `<id>.0`, Main,
-  to `<id>.5`, none). Execute the command with the same id and a `snap` parameter of `auto`
-  (Line), `step`, `beat`, `bar`, `none` or `null` (Main).
+  to `<id>.6`, none). Execute the command with the same id and a `snap` parameter of `auto`
+  (Line), `step`, `halfbeat`, `beat`, `bar`, `none` or `null` (Main).
 - `engine.inspect` → `monitor` has what the top bar's load well shows: `load` and `peak` (the
   audio thread's share of its time, 1 = all of it), `memory_mb` (the app's resident memory where
   the platform lets the standard library read it, Linux and Android; `null` elsewhere),
