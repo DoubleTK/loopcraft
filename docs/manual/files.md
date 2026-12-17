@@ -192,6 +192,7 @@ A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.
 | Include master | on, off | With Mixer tracks, also write the full mix (normally `00 Master.wav`). Master effects applies to that file alone in this mode |
 | Sample rate | 44.1, 48, 88.2, 96 kHz | MP3: 44.1 or 48 kHz |
 | Bit depth | 16 bit, 24 bit, 32 bit float | FLAC: 16 or 24. MP3 and OGG show **Bitrate** instead: 128, 160, 192, 256 or 320 kbit/s |
+| Channels | Stereo, Mono, Left only, Right only | WAV only. Mono mixes both sides into one channel; Left only and Right only keep one side. A one-channel file is half the size. Applies to each file of a split export, before Normalise and Dither. A split export writes the same files as in stereo, so a track whose sound is all on the other side gets a silent file |
 | Dither | on, off | A trace of noise that hides the rounding to 16 bits |
 | Tail | Cut at the end, Ring out, Wrap to the start | What happens to sound past the last bar. Wrap mixes it into the start for a seamless loop |
 | Longest tail | 1, 2, 4, 8, 16 s | A ringing tail ends at silence, or after this long |
