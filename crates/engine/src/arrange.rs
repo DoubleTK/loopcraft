@@ -140,6 +140,14 @@ pub const COMMANDS: &[Command] = &[
         |s, p| shift(s, p, false),
     ),
     cmd("playlist.selectTime", "Select time", "", "", "start, end (ticks; neither clears the selection)", select_time),
+    cmd(
+        "playlist.selectSpan",
+        "Select the time of the clips",
+        "",
+        "",
+        "clips? (indexes: from the earliest start to the latest end), else start, end (ticks: the range in sight)",
+        select_span,
+    ),
     cmd("playlist.cutTime", "Cut time", "", "", TIME, |s, p| take_time(s, p, true, true)),
     cmd("playlist.copyTime", "Copy time", "", "", TIME, |s, p| take_time(s, p, true, false)),
     cmd("playlist.deleteTime", "Delete time", "", "", TIME, |s, p| take_time(s, p, false, true)),
@@ -373,6 +381,18 @@ fn time_range(s: &Session, p: &Value) -> Result<(Tick, Tick)> {
 
 fn select_time(s: &mut Session, p: &Value) -> Result<Value> {
     s.view.arrange.time = range(p)?;
+    Ok(json!({"time": s.view.arrange.time}))
+}
+
+/// Selects the time the given clips span, else the range it is given (the one in sight).
+fn select_span(s: &mut Session, p: &Value) -> Result<Value> {
+    let span = match clip_span(s, p)? {
+        Some(span) => Some(span),
+        None => range(p)?,
+    };
+    // (A span with no length selects nothing, as a selection cannot be empty.)
+    let span = span.filter(|(start, end)| end > start);
+    s.view.arrange.time = Some(span.ok_or_else(|| Error::BadParam("select clips, or pass 'start' and 'end' (ticks)".into()))?);
     Ok(json!({"time": s.view.arrange.time}))
 }
 
@@ -643,16 +663,21 @@ fn zoom_fit(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Shows the span of the given clips, else the time selection.
 fn zoom_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    let span = if p.get("clips").and_then(Value::as_array).is_some_and(|clips| !clips.is_empty()) {
-        let list = clip_list(s, p)?;
-        let chosen = || list.iter().filter_map(|i| s.project.clips.get(*i));
-        chosen().map(|c| c.start).min().zip(chosen().map(Clip::end).max())
-    } else {
-        s.view.arrange.time
-    };
+    let span = clip_span(s, p)?.or(s.view.arrange.time);
     let (start, end) = span.ok_or_else(|| Error::BadParam("nothing is selected: select clips or some time first".into()))?;
     s.view.arrange.show = Some((start, end.max(start.saturating_add(1))));
     Ok(json!({"start": start, "end": end}))
+}
+
+/// From the earliest start to the latest end of the clips `clips` names (and the rest of their
+/// groups); `None` when it names none.
+fn clip_span(s: &Session, p: &Value) -> Result<Option<(Tick, Tick)>> {
+    if p.get("clips").and_then(Value::as_array).is_none_or(|clips| clips.is_empty()) {
+        return Ok(None);
+    }
+    let list = clip_list(s, p)?;
+    let chosen = || list.iter().filter_map(|i| s.project.clips.get(*i));
+    Ok(chosen().map(|c| c.start).min().zip(chosen().map(Clip::end).max()))
 }
 
 /// The `clips` parameter: the clips it names and the rest of their groups, each once, in ascending order.
@@ -1789,6 +1814,27 @@ mod tests {
         }
         assert!(Session::default().execute("playlist.pasteTime", &json!({"at": 0})).is_err(), "nothing is copied");
         assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn the_time_of_the_clips_or_the_range_in_sight_is_selected() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 96, "len": 192}));
+        run(&mut s, "playlist.addClip", json!({"track": 2, "start": 240, "len": 96}));
+        run(&mut s, "transport.loop", json!({"start": 0, "end": 48}));
+        run(&mut s, "playlist.zoomFit", json!({}));
+        let (project, show, undo) = (s.project.clone(), s.view.arrange.show, s.history().0.len());
+        // The clips win over the range.
+        assert_eq!(run(&mut s, "playlist.selectSpan", json!({"clips": [0, 1], "start": 384, "end": 1152}))["time"], json!([96, 336]));
+        assert_eq!((s.loop_range, &s.project, s.view.arrange.show, s.history().0.len()), (Some((0, 48)), &project, show, undo), "only the selection changes");
+        assert_eq!(run(&mut s, "playlist.loopSelection", json!({})), json!({"start": 96, "end": 336}));
+        let undo = s.history().0.len();
+        assert_eq!(run(&mut s, "playlist.selectSpan", json!({"clips": [], "start": 384, "end": 1152}))["time"], json!([384, 1152]));
+        assert_eq!((s.loop_range, &s.project, s.view.arrange.show, s.history().0.len()), (Some((96, 336)), &project, show, undo));
+        for bad in [json!({}), json!({"clips": []}), json!({"start": 5, "end": 5}), json!({"clips": [9]})] {
+            assert!(s.execute("playlist.selectSpan", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.view.arrange.time, Some((384, 1152)), "a refused call keeps the selection");
     }
 
     #[test]

@@ -1420,7 +1420,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         grid,
         Sense::click_and_drag(),
         &format!(
-            "{hint}. Alt: off the grid. Right-click deletes a clip, Alt+right-click opens its menu. Shift+click adds to the selection, Shift+drag copies, Ctrl+click slices, Ctrl+drag on empty space selects. On an audio clip Shift+drag on its end stretches it and Ctrl+Alt+drag slides what it plays. Ctrl+X, C, V cut, copy and paste; Ctrl+B duplicates, Ctrl+E splits at the playhead, Ctrl+F crossfades"
+            "{hint}. Alt: off the grid. Right-click deletes a clip, Alt+right-click opens its menu. Shift+click adds to the selection, Shift+drag copies, Ctrl+click slices, Ctrl+drag on empty space selects. On an audio clip Shift+drag on its end stretches it and Ctrl+Alt+drag slides what it plays. Ctrl+X, C, V cut, copy and paste; Ctrl+B duplicates, Ctrl+E splits at the playhead, Ctrl+F crossfades; Ctrl+Enter selects the time of the selected clips, else of the view"
         ),
     );
     // The grid is a drawing: a screen reader is told what is on it, and of each clip in sight as an item of a list.
@@ -2137,6 +2137,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if !group.is_empty() && pressed(Modifiers::COMMAND, Key::E) {
             app.clip_command("playlist.split", json!({"clips": group, "tick": playhead, "inSight": true}));
         }
+        // Ctrl+Enter selects the time the selected clips span, else the time in sight.
+        if pressed(Modifiers::COMMAND, Key::Enter) {
+            let (start, end) = (scroll.round(), (scroll + grid.width() / ppt).round());
+            app.exec("playlist.selectSpan", json!({"clips": group, "start": start, "end": end, "inSight": true}));
+        }
         // With Shift the song opens up for what is pasted; without, the clips land at the
         // playhead, on the first selected clip's track or the one under the pointer.
         if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
@@ -2393,6 +2398,33 @@ mod tests {
         rig.run("edit.undo", json!({}));
         rig.pick(on_time, "playlist.ruler.menu", "insertSilence");
         assert_eq!(spans(&rig), [(0, 0, 768), (1, 1152, 384), (0, 1152, 768)], "the sustained clip in two");
+    }
+
+    #[test]
+    fn ctrl_enter_selects_the_time_of_the_selected_clips_else_the_time_in_sight() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        session.execute("playlist.addClip", &json!({"track": 0, "start": 96, "len": 192})).unwrap();
+        session.execute("playlist.addClip", &json!({"track": 2, "start": 240, "len": 96})).unwrap();
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let state = |rig: &crate::rig::Rig| {
+            let app = rig.app();
+            (app.session.view.arrange.time, app.session.loop_range, app.playlist.selected.clone(), app.playlist.px_per_tick, app.session.history().0.len())
+        };
+        rig.h.state_mut().playlist.selected = vec![0, 1];
+        rig.send("ui.move", json!({"id": "playlist.grid"}));
+        let (.., zoom, undo) = state(&rig);
+        rig.send("ui.key", json!({"key": "Enter", "ctrl": true}));
+        assert_eq!(state(&rig), (Some((96, 336)), None, vec![0, 1], zoom, undo), "the clips' span; the clips, zoom and loop stay");
+        rig.run("playlist.loopSelection", json!({}));
+        assert_eq!(rig.app().session.loop_range, Some((96, 336)));
+
+        // With no clips selected, the time in sight.
+        let (width, undo) = (rig.rect("playlist.grid").width(), state(&rig).4);
+        let view = &mut rig.h.state_mut().playlist;
+        (view.selected, view.scroll, view.px_per_tick) = (Vec::new(), 384.0, width / 768.0);
+        rig.send("ui.key", json!({"key": "Enter", "ctrl": true}));
+        assert_eq!(state(&rig), (Some((384, 1152)), Some((96, 336)), vec![], width / 768.0, undo), "no undo step");
     }
 
     #[test]

@@ -357,6 +357,10 @@ in a bar of the signature at the playhead).
 
 ## Time selection
 
+<kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Return</kbd> on macOS) over the playlist
+selects the time from the earliest start of the selected clips to the latest end; with no clips
+selected, it selects the stretch in view. The clips, the zoom and the loop region stay as they are.
+
 Right-click the selected stretch of the ruler.
 
 ![The menu of a time selection](images/playlist-time-menu.png)
