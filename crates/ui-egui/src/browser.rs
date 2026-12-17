@@ -45,7 +45,7 @@ const STAR: &str = "Add to favourites";
 const UNSTAR: &str = "Remove from favourites";
 /// The most rows Back remembers.
 const MAX_BACK: usize = 64;
-/// How deep the file tree goes before a folder has to be added on its own.
+/// The folders below an added one the file tree goes into, as deep as a search looks.
 const MAX_DEPTH: usize = 8;
 /// File matches one search shows; past that it asks for a narrower one.
 const MAX_FOUND: usize = 300;
@@ -544,7 +544,8 @@ impl Tree {
         for (name, full, kind) in listed.into_iter().flatten() {
             if kind != "folder" {
                 self.file("file", depth + 1, name, full, kind);
-            } else if depth < MAX_DEPTH {
+            // An added folder is at depth 1, so the folders below it go down to depth `MAX_DEPTH + 1`.
+            } else if depth <= MAX_DEPTH {
                 self.directory(listing, full, name, depth + 1, false);
             }
         }
@@ -593,6 +594,13 @@ fn starred(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: 
         tree.fixed("browser.favorites.none".into(), 0, Glyph::None, note, t::TEXT_DIM(), Kind::Note);
     }
     tree.nodes
+}
+
+/// The files a search for `query` (trimmed, in lower case) finds in the folders `roots`.
+fn find(app: &mut LoopcraftApp, query: &str, roots: Vec<String>) -> Found {
+    let reply = app.exec("browser.search", json!({"query": query, "limit": MAX_FOUND})).unwrap_or_default();
+    let (files, truncated) = (entries(&reply["matches"]), reply["truncated"] == true);
+    Found { query: query.to_string(), roots, files, truncated }
 }
 
 fn file_name(path: &str) -> &str {
@@ -745,9 +753,7 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
         }
         if searching {
             if st.found.as_ref().is_none_or(|f| f.query != tree.query || f.roots != roots) {
-                let reply = app.exec("browser.search", json!({"query": tree.query, "limit": MAX_FOUND})).unwrap_or_default();
-                let (files, truncated) = (entries(&reply["matches"]), reply["truncated"] == true);
-                st.found = Some(Found { query: tree.query.clone(), roots, files, truncated });
+                st.found = Some(find(app, &tree.query, roots));
             }
             let found = st.found.as_ref();
             for (name, path, kind) in found.into_iter().flat_map(|f| &f.files) {
@@ -934,16 +940,35 @@ fn browse(app: &mut LoopcraftApp, st: &mut State, path: &str) {
         let Some(at) = dir.take() else { break None };
         // A folder that cannot be read any more is closed, and the walk ends there.
         list(app, &at);
-        let listed = app.browser_listing.dirs.get(&at).map_or(&[][..], Vec::as_slice);
-        if let Some((_, full, _)) = listed.iter().find(|(_, full, kind)| kind != "folder" && Path::new(full) == target) {
-            break Some(full.clone());
+        // The step from this folder towards the file: a folder, or the file itself.
+        let Some(next) = target.strip_prefix(&at).ok().and_then(|rest| rest.components().next()).map(|step| Path::new(&at).join(step)) else {
+            break None;
+        };
+        let Some(listed) = app.browser_listing.edit().get_mut(&at) else { break None };
+        let full = match listed.iter().find(|(_, full, _)| Path::new(full) == next) {
+            Some((_, full, _)) => full.clone(),
+            // Past the end of a long folder's listing: the step is added in its place among the rest.
+            None if next.exists() => {
+                let folder = next.is_dir();
+                let full = next.to_string_lossy().into_owned();
+                let entry = (file_name(&full).to_string(), full.clone(), if folder { "folder" } else { library::kind_of(&next) }.to_string());
+                let order = |(name, _, kind): &Entry| (kind != "folder", name.to_lowercase());
+                let place = listed.partition_point(|other| order(other) < order(&entry));
+                listed.insert(place, entry);
+                full
+            }
+            None => break None,
+        };
+        if next == target {
+            break Some(full);
         }
-        dir = listed.iter().find(|(_, full, kind)| kind == "folder" && target.starts_with(full)).map(|(_, full, _)| full.clone());
+        dir = Some(full);
     };
     let Some(row) = row else {
+        // What the search found is read again first: reading it clears the status line.
+        let query = st.query.trim().to_lowercase();
+        st.found = (!query.is_empty()).then(|| find(app, &query, library::folders()));
         app.status = format!("{BROWSE}: {} is no longer in your folders", file_name(path));
-        // What the search found is read again.
-        st.found = None;
         return;
     };
     st.query.clear();
@@ -1750,13 +1775,46 @@ mod tests {
 
         // A folder taken away since the search: the browser says so and stays as it is.
         rig.run("tools.browserFind", json!({"query": "kick"}));
-        rig.frames(3);
+        rig.click("browser.tab.files");
         std::fs::remove_dir_all(&acoustic).unwrap();
         rig.send("ui.click", json!({"id": row, "button": "secondary"}));
         rig.click(&format!("{row}.menu.openContainingFolder"));
+        // The search is read again (the gone file leaves it) and the message stays.
         assert!(rig.app().status.contains("no longer in your folders"), "{}", rig.app().status);
+        assert!(!rig.has(&row) && rig.has(&format!("browser.found.{first}")));
         let st = state(&rig);
         assert_eq!((st.query.as_str(), st.selected), ("kick", row.clone()));
+        assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
+
+        // Searched for, then its folder opened from the result.
+        let open = |rig: &mut crate::rig::Rig, query: &str, path: &str| {
+            rig.run("tools.browserFind", json!({"query": query}));
+            rig.click("browser.tab.files");
+            let row = format!("browser.found.{path}");
+            rig.send("ui.click", json!({"id": row, "button": "secondary"}));
+            rig.click(&format!("{row}.menu.openContainingFolder"));
+            assert_eq!(state(&*rig).selected, format!("browser.file.{path}"));
+            assert!(rig.has(&format!("browser.file.{path}")), "{path} is in view");
+        };
+        // As deep as a search looks: eight folders below the added one.
+        let deep = (1..=8).fold(root.clone(), |dir, level| dir.join(format!("Level {level}")));
+        std::fs::create_dir_all(&deep).unwrap();
+        for name in ["tom.wav", "conga.wav"] {
+            crate::tests_journeys::write_wav(&deep.join(name), 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
+        }
+        let conga = text(deep.join("conga.wav"));
+        open(&mut rig, "tom", &text(deep.join("tom.wav")));
+        rig.click(&format!("browser.file.{conga}"));
+        assert_eq!(state(&rig).info.map(|(of, _)| of), Some(conga));
+        // In a folder longer than a listing shows, past its end.
+        let big = root.join("Big");
+        std::fs::create_dir_all(&big).unwrap();
+        for n in 0..2000 {
+            std::fs::write(big.join(format!("a{n:04}.wav")), b"").unwrap();
+        }
+        std::fs::write(big.join("zrim.wav"), b"").unwrap();
+        open(&mut rig, "zrim", &text(big.join("zrim.wav")));
+        assert!(rig.has(&format!("browser.file.{}", text(big.join("a1999.wav")))), "the file before it is in view too");
         assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
         let _ = std::fs::remove_dir_all(dir);
     }
