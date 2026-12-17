@@ -479,25 +479,23 @@ fn open_zip(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     let bytes = crate::read_file(path).map_err(|e| io(&e))?;
-    // The reader rejects archives with entry names that are not plain relative paths.
-    let entries = zip::read(&bytes).map_err(|e| io(&e))?;
-    let json = entries
-        .iter()
-        .find(|(name, _)| name == PROJECT_ENTRY)
-        .ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?
-        .1
-        .clone();
+    // The reader rejects archives with entry names that are not plain relative paths, compressed
+    // entries, and entries that expand past the archive's size; it reads one entry at a time.
+    let mut archive = zip::open(&bytes).map_err(|e| io(&e))?;
+    let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
     let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
     let folder = Path::new(path).with_file_name(format!("{stem}_unpacked"));
     let mut unpacked = 0;
-    for (name, data) in entries.iter().filter(|(name, _)| name.starts_with(SAMPLES)) {
-        // Nothing but samples the project uses is written, and only below `folder`.
-        let target = folder.join(name);
-        let mut users = samplers(&mut project).filter(|sample| *sample == name).peekable();
+    let names: Vec<String> = archive.names().iter().filter(|name| name.starts_with(SAMPLES)).cloned().collect();
+    for name in names {
+        // Nothing but samples the project uses is read or written, and only below `folder`.
+        let target = folder.join(&name);
+        let mut users = samplers(&mut project).filter(|sample| **sample == name).peekable();
         if users.peek().is_none() {
             continue;
         }
+        let data = archive.read(&name).map_err(|e| io(&e))?.unwrap_or_default();
         target
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -705,7 +703,12 @@ mod tests {
         let at = corrupt.windows(4).position(|w| w == b"RIFF").unwrap();
         corrupt[at + 60] ^= 1;
         let absolute = dir.join("evil.wav");
+        // A sample that deflates a thousandfold: refused, never expanded in memory.
+        let mut bomb = zip::CraftZipWriter::new();
+        bomb.add(PROJECT_ENTRY, &project("samples/a.wav"), zip::Compression::Stored).unwrap();
+        bomb.add("samples/a.wav", &vec![0u8; 16 << 20], zip::Compression::Deflated).unwrap();
         let cases = [
+            ("compressed", bomb.finish().unwrap()),
             ("garbage", vec![0x42; 5000]),
             ("empty", Vec::new()),
             ("truncated", good[..good.len() / 2].to_vec()),
