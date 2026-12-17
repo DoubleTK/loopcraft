@@ -1296,6 +1296,41 @@ mod tests {
     }
 
     #[test]
+    fn a_muted_copy_stacked_over_a_sliced_clip_keeps_the_held_voice() {
+        use loopcraft_audio::{PlayMode, Renderer, ticks_to_secs};
+        use loopcraft_project::PPQ;
+        let mut s = Session::default();
+        let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+        run(&mut s, "note.add", json!({"channel": ch, "key": 60, "start": 0, "len": 2 * PPQ}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        let beat = (ticks_to_secs(&s.project, PPQ) * 8000.0) as usize;
+        let start = |s: &Session| {
+            let mut r = Renderer::new(s.project.clone(), s.bank(), 8000.0);
+            r.mode = PlayMode::Song;
+            r.play();
+            r.render(&mut vec![0.0; 2 * (beat / 2)]);
+            r
+        };
+        let mut plain = start(&s);
+        // A muted, unsliced copy over it on the same track.
+        let mut copy = s.project.clips[0].clone();
+        copy.muted = true;
+        s.edit().clips.push(copy);
+        let mut masked = start(&s);
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+        masked.set_project(s.project.clone());
+        run(&mut s, "playlist.removeClip", json!({"clip": 1}));
+        assert!(s.project.clips.iter().all(|c| !c.muted) && s.project.clips.len() == 2);
+        plain.set_project(s.project.clone());
+        let (mut expected, mut actual) = (vec![0.0; 3 * beat], vec![0.0; 3 * beat]);
+        plain.render(&mut expected);
+        masked.render(&mut actual);
+        assert!(expected[2 * beat..].iter().any(|v| v.abs() > 0.01));
+        assert!(actual == expected, "the muted copy does not restart the note at the cut");
+    }
+
+    #[test]
     fn moving_a_track_past_a_muted_copy_keeps_the_held_voice() {
         use loopcraft_audio::{PlayMode, Renderer, ticks_to_secs};
         use loopcraft_project::PPQ;

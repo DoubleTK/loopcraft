@@ -1575,10 +1575,11 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
         // In song order, so each piece finds what the one before it played.
         spans.sort_by_key(|&(_, from, _, shift, _)| i64::from(from) + shift);
     }
-    // Where the last piece that played each written note starts and ends, and the song tick its
+    // Where the pieces that played each written note start and end, and the song tick its
     // note-off falls on, by (pattern, channel id, instrument id, note start, written note (none
-    // for an arpeggio's chord, which any of its keys leads), placement origin, track).
-    let mut playing: BTreeMap<(usize, u32, u32, u32, Option<usize>, i64, usize), (u32, u32, f64)> = BTreeMap::new();
+    // for an arpeggio's chord, which any of its keys leads), placement origin, track): one entry
+    // for each aligned copy that plays it.
+    let mut playing: BTreeMap<(usize, u32, u32, u32, Option<usize>, i64, usize), Vec<(u32, u32, f64)>> = BTreeMap::new();
     let score = only.is_some() && !expand;
     // A drum score carries piano-roll keys. Channel ten would make a kit interpret them as GM pieces.
     let midi_channels: Vec<u8> =
@@ -1653,11 +1654,17 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                                     && p.source == c.source
                                     && i64::from(p.start) - i64::from(p.offset) == shift
                                     && p.end() > c.start
+                                    && plays(project, p)
                             })
                         };
-                        let off = match playing.get(&key) {
-                            Some(&(start, end, off)) if into > 0.0 && end == c.start && off > f64::from(c.start) && !stacked(start) => off,
-                            _ => {
+                        let pieces = playing.entry(key).or_default();
+                        // Each aligned copy's piece carries one note on: a match is used up.
+                        let carried = (into > 0.0)
+                            .then(|| pieces.iter().position(|&(start, end, off)| end == c.start && off > f64::from(c.start) && !stacked(start)))
+                            .flatten();
+                        let off = match carried {
+                            Some(k) => pieces.swap_remove(k).2,
+                            None => {
                                 let before = events.len();
                                 channel::own(instrument, at_rack, &played, chord, len, &mut events);
                                 if events.len() == before {
@@ -1666,7 +1673,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                                 shift as f64 + at + len
                             }
                         };
-                        playing.insert(key, (c.start, c.end(), off));
+                        pieces.push((c.start, c.end(), off));
                     });
                 } else {
                     events.push(Event {

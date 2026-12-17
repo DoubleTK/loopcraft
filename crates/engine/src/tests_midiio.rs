@@ -1522,6 +1522,14 @@ fn an_as_heard_song_carries_each_cut_note_of_its_own_placement() {
             s.edit().clips.reverse();
         }
         assert_eq!(onsets(&mut s), [(0, 60), (0, 60), (PPQ, 60)], "reversed: {reversed}");
+        // Muted, the unsliced copy plays nothing past the cut: the sliced one carries its note.
+        let unsliced = if reversed { 2 } else { 0 };
+        run(&mut s, "playlist.muteClips", json!({"clips": [unsliced], "muted": true}));
+        assert_eq!(onsets(&mut s), [(0, 60)], "muted, reversed: {reversed}");
+        // Both copies sliced at the same tick: each carries its own note, as playback does.
+        run(&mut s, "playlist.muteClips", json!({"clips": [unsliced], "muted": false}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": unsliced, "tick": PPQ}));
+        assert_eq!(onsets(&mut s), [(0, 60), (0, 60)], "both sliced, reversed: {reversed}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

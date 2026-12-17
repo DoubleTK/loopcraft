@@ -275,7 +275,8 @@ impl Placement {
         let sounds = |c: &Clip| !c.muted && project.track_audible(c.track);
         // Compared on the clip's track as it is now: moving the track renumbers both pieces.
         let same = |c: &Clip| piece(c, clip.track);
-        if project.clips.iter().any(|c| same(c) && c.end() > clip.start) {
+        // A sounding copy stacked over it plays on past the boundary; a muted one plays nothing.
+        if project.clips.iter().any(|c| same(c) && c.end() > clip.start && sounds(c)) {
             return false;
         }
         !moved
