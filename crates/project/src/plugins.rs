@@ -185,6 +185,20 @@ pub mod additive {
     pub const RELEASE: usize = 10;
 }
 
+/// Piano parameter indexes.
+pub mod piano {
+    /// How bright a note struck at full velocity is: 0 mellow, 1 bright.
+    pub const TONE: usize = 0;
+    /// How much darker a soft note is than a hard one: 0 every note as bright as the hardest.
+    pub const TOUCH: usize = 1;
+    /// How loud the hammer's knock is at the start of a note.
+    pub const HAMMER: usize = 2;
+    /// Seconds a held middle C takes to die away; lower notes ring longer, higher ones shorter.
+    pub const DECAY: usize = 3;
+    /// Seconds a note takes to fall silent once it is let go.
+    pub const RELEASE: usize = 4;
+}
+
 /// SoundFont Player parameter indexes.
 pub mod soundfont {
     /// The preset's place in the file, ordered by bank and program.
@@ -881,6 +895,14 @@ const ADDITIVE: &[ParamDesc] = &[
     ENVELOPE[3],
 ];
 
+const PIANO: &[ParamDesc] = &[
+    p("tone", "Tone", 0.0, 1.0, 0.5),
+    p("touch", "Velocity tone", 0.0, 1.0, 0.6),
+    p("hammer", "Hammer", 0.0, 1.0, 0.4),
+    p("decay", "Decay", 0.5, 20.0, 8.0),
+    p("release", "Release", 0.02, 4.0, 0.3),
+];
+
 const SOUND_FONT: &[ParamDesc] = &[
     p("preset", "Preset", 0.0, 255.0, 0.0),
     choice("envelope", "Envelope", &["From file", "Custom"], 0.0),
@@ -1160,6 +1182,7 @@ pub enum PluginKind {
     PeakController,
     DrumPads,
     EnvelopeController,
+    Piano,
     /// An instrument of another maker's, installed on the computer ([`Plugin::hosted`]).
     HostedInstrument,
     /// An effect of another maker's, installed on the computer ([`Plugin::hosted`]).
@@ -1220,6 +1243,7 @@ impl PluginKind {
         PluginKind::PeakController,
         PluginKind::DrumPads,
         PluginKind::EnvelopeController,
+        PluginKind::Piano,
     ];
 
     pub fn is_generator(self) -> bool {
@@ -1242,6 +1266,7 @@ impl PluginKind {
                 | Strings
                 | ToneGen
                 | DrumPads
+                | Piano
                 | HostedInstrument
         )
     }
@@ -1325,6 +1350,7 @@ impl PluginKind {
             PluginKind::PeakController => "Peak Controller",
             PluginKind::DrumPads => "Drum Pads",
             PluginKind::EnvelopeController => "Envelope Controller",
+            PluginKind::Piano => "Piano",
             PluginKind::HostedInstrument => "Instrument plugin",
             PluginKind::HostedEffect => "Effect plugin",
         }
@@ -1383,6 +1409,7 @@ impl PluginKind {
             PluginKind::PeakController => "peak-controller",
             PluginKind::DrumPads => "drum-pads",
             PluginKind::EnvelopeController => "envelope-controller",
+            PluginKind::Piano => "piano",
             PluginKind::HostedInstrument => "hosted-instrument",
             PluginKind::HostedEffect => "hosted-effect",
         }
@@ -1444,6 +1471,7 @@ impl PluginKind {
             PluginKind::PeakController => PEAK_CONTROLLER,
             PluginKind::DrumPads => DRUM_PADS,
             PluginKind::EnvelopeController => ENVELOPE_CONTROLLER,
+            PluginKind::Piano => PIANO,
             // A hosted plugin's parameters are its own, asked of it while it is loaded.
             PluginKind::HostedInstrument | PluginKind::HostedEffect => &[],
         }
