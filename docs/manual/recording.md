@@ -73,7 +73,7 @@ Options that change how a take is made, all in the Options menu:
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |
 | Monitor input | The live audio input is heard through a mixer track (off by default: use headphones) |
 | Auto scrolling | The playlist and the piano roll follow the playhead, turning a page when it reaches the edge |
-| Smooth scrolling | With Auto scrolling on, they scroll continuously instead, the playhead held in the middle of the window |
+| Smooth scrolling | With Auto scrolling on, they scroll continuously instead, the playhead held in the middle of the window (not with Reduce motion on: they turn pages) |
 
 ## Recording audio
 
