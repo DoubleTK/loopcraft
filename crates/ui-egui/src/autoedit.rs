@@ -28,9 +28,8 @@ const MARGIN: f32 = 9.0;
 const MAX_ZOOM: f32 = 64.0;
 /// The least a bar must span on screen to be marked, and to be numbered.
 const BAR_PX: (f32, f32) = (6.0, 34.0);
-/// How far apart the pencil's points are with snap off, and the most it writes in one frame.
+/// How far apart the pencil's points are with snap off.
 const PENCIL_STEP: u32 = STEP / 4;
-const PENCIL_BURST: u32 = 512;
 /// What Simplify may be set to let a point be off by, and what Scale levels offers.
 const TOLERANCES: [f32; 5] = [0.005, 0.01, 0.02, 0.05, 0.1];
 const SCALES: [f32; 6] = [0.25, 0.5, 0.75, 1.25, 1.5, 2.0];
@@ -240,10 +239,8 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
             Drag::Pencil(from, was) if (tick, level) != (from, was) => {
                 // A point on every grid line the pencil passed since it last wrote, along a straight line.
                 let step = if grid > 1 { grid } else { PENCIL_STEP };
-                let (lo, hi) = (from.min(tick), from.max(tick));
-                let passed = (lo / step + 1..hi.div_ceil(step)).take(PENCIL_BURST as usize).map(|n| n * step);
-                let along = |on: u32| was + (level - was) * (on as f32 - from as f32) / (tick as f32 - from as f32);
-                let mut points: Vec<[f64; 2]> = passed.map(|on| [f64::from(on), f64::from(along(on))]).collect();
+                let passed = autocurve::crossings((from as f32, was), (tick as f32, level), autocurve::every(step));
+                let mut points: Vec<[f64; 2]> = passed.into_iter().filter(|(on, _)| *on != tick).map(|(on, at)| [f64::from(on), f64::from(at)]).collect();
                 points.extend((from != tick).then_some([f64::from(from), f64::from(was)]));
                 points.push([f64::from(tick), f64::from(level)]);
                 draw(app, json!(points));

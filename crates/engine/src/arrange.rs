@@ -7,7 +7,7 @@ use loopcraft_project::{AudioProps, Clip, ClipSource, MAX_TICK, Marker, MarkerKi
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, channel_ids, cmd, fits_track, flag, index, missing, need, notes_mut, num, rack_full, text, tick};
+use crate::commands::{Command, channel_ids, cmd, fits_track, flag, index, missing, need, notes_mut, num, rack_full, text, tick, toggle};
 use crate::steps::{MANY, each};
 use crate::{COMMANDS as ALL, Error, Result, Session};
 
@@ -252,6 +252,14 @@ pub const COMMANDS: &[Command] = &[
         Ok(json!({"undo": undo, "redo": redo}))
     }),
     cmd("channel.selectUnused", "Select unused channels", "Tools/Select unused channels", "", "", select_unused),
+    cmd(
+        "playlist.stepDraw",
+        "Step drawing",
+        "",
+        "",
+        "open? (toggles when omitted): the pencil's drag through an automation clip writes a point on each grid line it crosses",
+        |s, p| toggle(s, p, |v| &mut v.arrange.step_draw),
+    ),
 ];
 
 pub(crate) fn clip_at(s: &Session, p: &Value) -> Result<(usize, Clip)> {
@@ -1087,6 +1095,16 @@ mod tests {
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    #[test]
+    fn step_drawing_toggles_or_is_set() {
+        let mut s = Session::default();
+        assert_eq!(run(&mut s, "playlist.stepDraw", json!({})), json!({"open": true}));
+        assert_eq!(s.inspect()["view"]["arrange"]["step_draw"], json!(true));
+        assert_eq!(run(&mut s, "playlist.stepDraw", json!({"open": true})), json!({"open": true}));
+        assert_eq!(run(&mut s, "playlist.stepDraw", json!({})), json!({"open": false}));
+        assert!(!s.view.arrange.step_draw);
     }
 
     #[test]
