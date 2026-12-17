@@ -73,8 +73,8 @@ pub(crate) struct State {
     scripts: Option<(f64, Vec<String>)>,
     /// Seconds between recovery copies.
     pub autosave_secs: f64,
-    /// The test tone that is sounding: when to end it, and its channel.
-    tone: Option<(f64, usize)>,
+    /// The test tone that is sounding: when to end it, and its channel's ID.
+    tone: Option<(f64, u32)>,
     /// The number whose display is being dragged (the default tempo, the recording offset);
     /// written to its setting on release.
     number_drag: Option<f64>,
@@ -441,9 +441,12 @@ fn text_in_window(native: Option<f32>, reading: f64, now: f64, scale: &mut Windo
 /// Applies the preferences when they have changed (interface scale, high contrast and reduce
 /// motion through [`follow`]), and ends a test tone that has run its time.
 fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
-    if let Some((_, channel)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
+    if let Some((_, id)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
         app.settings.tone = None;
-        app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
+        // Its channel may have moved in the rack since (one that is gone took its note with it).
+        if let Some(channel) = app.session.project.channels.iter().position(|ch| ch.id == id) {
+            app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
+        }
     }
     while let Some(opened) = app.settings.host.as_mut().and_then(|host| host.poll()) {
         delivered(app, opened);
@@ -704,8 +707,10 @@ fn audio(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
         && !sounding
     {
         let channel = app.session.channel;
-        if app.exec("channel.noteOn", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY})).is_some() {
-            app.settings.tone = Some((app.now + TONE, channel));
+        if let Some(id) = app.session.project.channels.get(channel).map(|ch| ch.id)
+            && app.exec("channel.noteOn", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY})).is_some()
+        {
+            app.settings.tone = Some((app.now + TONE, id));
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TONE));
         }
     }
@@ -1224,6 +1229,14 @@ mod tests {
     use super::*;
     use crate::rig::sandbox;
 
+    /// Record armed and the pattern playing from its start, as the app's frame sees it: the take is open.
+    fn start_take(app: &mut LoopcraftApp) {
+        app.exec("transport.record", json!({"on": true}));
+        app.recording = true;
+        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        app.record_pass();
+    }
+
     /// One frame of the keyboards in which `key` goes down and comes up again (else pressed once
     /// more it would be a repeat, which a shortcut cell does not take).
     fn press(app: &mut LoopcraftApp, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
@@ -1450,8 +1463,7 @@ mod tests {
         assert!(app.held.is_empty() && app.session.project.patterns[0].notes.is_empty(), "not recording: nothing written");
 
         // Record armed and the pattern playing: the note lands in it, as hard as it was struck.
-        app.recording = true;
-        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        start_take(&mut app);
         play(&mut app, "Keys", [0x91, 62, 64]);
         app.transport.tick = 48.0;
         play(&mut app, "Keys", [0x91, 62, 0]);
@@ -1491,8 +1503,7 @@ mod tests {
         app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"]}));
         app.exec("options.velocity", json!({"port": "Pads", "curve": "fixed", "amount": 1.0}));
         sync(&mut app, &ctx);
-        app.recording = true;
-        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        start_take(&mut app);
 
         // The pedal (on any port) holds a key let go until it lifts, and the note is recorded that long.
         play(&mut app, "Pads", [0x90, 60, 10]);
@@ -1573,8 +1584,7 @@ mod tests {
 
         // Linked while the wheel is bent and the pedal down, the wheel moves the tempo and the pedal the
         // channel's volume. Taking over, the wheel lets the bend go and the pedal what it held, recorded that long.
-        app.recording = true;
-        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        start_take(&mut app);
         play(&mut app, [0x90, 69, 127]);
         play(&mut app, [0xB0, 64, 127]);
         app.transport.tick = 24.0;
@@ -1710,12 +1720,23 @@ mod tests {
         assert_eq!(calls.borrow().len(), 2);
         assert!(app.status.contains("No audio: no such device") && matches!(app.settings.opened, Some(Err(_))));
 
-        // The test tone ends by itself.
-        app.exec("channel.noteOn", json!({"key": loopcraft_project::ROOT_KEY}));
-        app.settings.tone = Some((1.0, 0));
+        // The test tone ends by itself: on its own channel, which the rack moved meanwhile, while
+        // the song plays on.
+        app.exec("channel.add", json!({"kind": "triple-osc", "at": 0}));
+        app.exec("transport.play", json!({}));
+        app.exec("channel.noteOn", json!({"channel": 0, "key": loopcraft_project::ROOT_KEY}));
+        app.settings.tone = Some((1.0, app.session.project.channels[0].id));
+        app.exec("channel.moveDown", json!({"channel": 0}));
         app.now = 2.0;
         sync(&mut app, &ctx);
         assert!(app.settings.tone.is_none());
+        let heard = app.session.with_renderer(|r| {
+            for _ in 0..20 {
+                r.render(&mut vec![0.0; 9600]);
+            }
+            (r.playing, r.voice_count())
+        });
+        assert_eq!(heard, (true, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

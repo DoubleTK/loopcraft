@@ -533,6 +533,10 @@ impl Renderer {
                     false
                 }
             });
+            // A key held on a channel that is gone can never come up: what it played elsewhere
+            // (a layer's children) is let go now.
+            let project = self.project.clone();
+            self.let_go(|held| held.is_some_and(|(id, _)| !project.channels.iter().any(|ch| ch.id == id)));
         }
         // The plugins' new copies, with the project (and rate) they were loaded for: the ones
         // played from now on, and the live ones.
