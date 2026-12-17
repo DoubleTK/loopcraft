@@ -95,6 +95,7 @@ Options that change how a take is made, all in the Options menu:
 | Start on input | The song waits; the first note or sound starts it. With Record off, the first note starts playback and is not written |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
 | Loop record | On: the pattern keeps looping and every lap adds notes. Off: writing stops after the first lap |
+| Record as steps | Each note is written as a channel rack step on the step nearest where its key went down (whatever the snap), as the key goes down and however long it is held, with the key and velocity you played (it replaces the step already there). Edit it in the rack's graph editor |
 | Record starts playback | Arming Record with the song stopped also starts it: one press begins a take |
 | Stop disarms Record | Stop also turns Record off, so the next Play only plays |
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |

@@ -51,6 +51,8 @@ With any tool:
 
 - Right-click a clip to delete it; drag with the right button to delete every clip you pass over (only those: not the rest of their groups).
 - <kbd>Shift</kbd>+click adds a clip to the selection; <kbd>Shift</kbd>+drag drags a copy.
+  Hold <kbd>Shift</kbd>+<kbd>V</kbd> while you drag a pattern clip to drop a copy with its own copy of the pattern, so
+  you can edit it without changing the other clips. The copy keeps the clip's trim, and undo removes the clip and the pattern together.
 - <kbd>Ctrl</kbd>+click slices a clip; <kbd>Ctrl</kbd>+drag on empty space selects.
 - <kbd>Alt</kbd> while dragging leaves the grid.
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
@@ -356,6 +358,10 @@ in a bar of the signature at the playhead).
   are; one that lands inside a bar moves on to the next bar line.
 
 ## Time selection
+
+<kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Return</kbd> on macOS) over the playlist
+selects the time from the earliest start of the selected clips to the latest end; with no clips
+selected, it selects the stretch in view. The clips, the zoom and the loop region stay as they are.
 
 Right-click the selected stretch of the ruler.
 
