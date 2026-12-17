@@ -1581,6 +1581,29 @@ fn an_as_heard_song_plays_the_rest_of_a_note_its_clip_cuts_once() {
 }
 
 #[test]
+fn an_as_heard_song_reports_a_cut_notes_omissions_once_and_only_where_it_plays() {
+    let dir = folder("cut-note-omissions");
+    let path = dir.join("song.mid");
+    let export = |s: &mut Session| {
+        let answer = run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        (answer["notes"].as_u64().unwrap(), answer["dropped"]["note pans"].as_u64().unwrap_or(0))
+    };
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+    // One panned note ending before the second beat, one held through three.
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": PPQ / 2, "pan": 0.5}));
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 64, "len": 3 * PPQ, "pan": 0.5}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 3 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 2 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    assert_eq!(export(&mut s), (2, 2), "the held note carried over both cuts loses its pan once");
+    run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+    assert_eq!(export(&mut s), (1, 1), "the note that ended before the slices loses nothing");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_as_heard_song_carries_each_cut_note_of_its_own_placement() {
     let dir = folder("cut-notes-apart");
     let path = dir.join("song.mid");
