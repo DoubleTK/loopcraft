@@ -80,6 +80,26 @@ fn an_output_that_links_to_another_output_is_refused_before_either_exists() {
 }
 
 #[test]
+fn a_save_without_a_usable_path_leaves_the_opened_project_alone() {
+    let dir = folder("save-as");
+    std::fs::write(dir.join("make.jsonl"), BEAT).unwrap();
+    succeeds(&dir, &["script", "make.jsonl", "--save", "song.loopproj"]);
+    let before = std::fs::read(dir.join("song.loopproj")).unwrap();
+    for save in [
+        r#"{"id":"file.saveAs"}"#,
+        r#"{"id":"file.saveAs","params":{"path":null}}"#,
+        r#"{"id":"file.saveAs","params":{"path":""}}"#,
+        r#"{"id":"file.save","params":{"path":7}}"#,
+    ] {
+        std::fs::write(dir.join("edit.jsonl"), format!("{BEAT}\n{save}\n")).unwrap();
+        let out = cli(&dir, &["script", "edit.jsonl", "--project", "song.loopproj"]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("'path' is required"), "{save}: {out:?}");
+        assert!(std::fs::read(dir.join("song.loopproj")).unwrap() == before, "{save}: the project changed");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn script_reports_what_a_project_is_missing_on_stderr() {
     let dir = folder("warnings");
     let add = r#"{"id":"channel.add","params":{"kind":"sampler","sample":"gone.wav"}}"#;
