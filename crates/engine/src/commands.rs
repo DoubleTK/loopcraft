@@ -155,8 +155,11 @@ pub const CORE: &[Command] = &[
         s.with_renderer(|r| r.press(ch, key, amount));
         Ok(Value::Null)
     }),
-    cmd("pattern.add", "New pattern", "Patterns/New pattern", "F4", "name?", pattern_add),
-    cmd("pattern.firstEmpty", "Find first empty", "Patterns/Find first empty", "Shift+F4", "", pattern_first_empty),
+    cmd("pattern.add", "New pattern", "Patterns/New pattern", "", "name?", pattern_add),
+    cmd("pattern.firstEmpty", "Find first empty", "Patterns/Find first empty", "Shift+F4", "", |s, p| pattern_empty(s, p, false)),
+    // The app asks for a name after this one; the no-naming variant only selects.
+    cmd("pattern.nextEmpty", "Find next empty", "Patterns/Find next empty", "F4", "", |s, p| pattern_empty(s, p, true)),
+    cmd("pattern.nextEmptyNoName", "Find next empty (no naming)", "Patterns/Find next empty (no naming)", "Ctrl+F4", "", |s, p| pattern_empty(s, p, true)),
     cmd("pattern.insert", "Insert one", "Patterns/Insert one", "", "pattern?", pattern_insert),
     cmd("pattern.moveUp", "Move up", "Patterns/Move up", "", "pattern?", |s, p| pattern_move(s, p, true)),
     cmd("pattern.moveDown", "Move down", "Patterns/Move down", "", "pattern?", |s, p| pattern_move(s, p, false)),
@@ -494,6 +497,7 @@ fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
 
 fn transport_seek(s: &mut Session, p: &Value) -> Result<Value> {
     let tick = need(p, "tick")?.clamp(0.0, f64::from(MAX_TICK));
+    s.live.start = tick;
     s.with_renderer(|r| r.jump(tick));
     Ok(Value::Null)
 }
@@ -510,7 +514,8 @@ fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
         None => !s.song_mode,
         Some(m) => return Err(Error::BadParam(format!("mode '{m}' is not song or pattern"))),
     };
-    // The playhead means something else in the other mode.
+    // The playhead, and the start it remembers, mean something else in the other mode.
+    s.live.start = 0.0;
     s.with_renderer(|r| r.seek(0.0));
     Ok(json!({"mode": if s.song_mode { "song" } else { "pattern" }}))
 }
@@ -1154,9 +1159,12 @@ fn remap_clips(project: &mut Project, map: impl Fn(usize) -> usize) {
     }
 }
 
-fn pattern_first_empty(s: &mut Session, p: &Value) -> Result<Value> {
-    match s.project.patterns.iter().position(|pat| pat.notes.values().all(Vec::is_empty)) {
-        Some(i) => {
+/// Selects the first pattern without notes (`next`: after the selected one), or makes a new one when there is none.
+fn pattern_empty(s: &mut Session, p: &Value, next: bool) -> Result<Value> {
+    let from = if next { s.pattern + 1 } else { 0 };
+    match s.project.patterns.iter().skip(from).position(|pat| pat.notes.values().all(Vec::is_empty)) {
+        Some(found) => {
+            let i = from + found;
             s.pattern = i;
             Ok(json!({"pattern": i}))
         }
