@@ -478,10 +478,11 @@ impl Session {
         if self.rack_held.stale(&self.project, |then, now| ids(then) == ids(now)) {
             let now = ids(&self.project);
             self.view.rack.selected.retain(|id| now.contains(id));
+            self.live.retain_channels(&now);
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
-        let lead_in = self.lead_in();
+        let (lead_in, recording) = (self.lead_in(), self.live.armed);
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
@@ -496,7 +497,13 @@ impl Session {
                 let staged = staged.take_if(|staged| r.current(staged))?;
                 r.metronome = metronome;
                 r.set_monitor(monitor);
-                r.lead_in = lead_in;
+                if recording != r.recording {
+                    r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
+                }
+                if recording != r.recording || mode != r.mode {
+                    r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
+                }
+                (r.lead_in, r.recording) = (lead_in, recording);
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);
@@ -637,6 +644,7 @@ impl Session {
         to.push((std::mem::replace(&mut self.project, p), label));
         self.dirty = true;
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         true
     }
 
@@ -663,7 +671,9 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        self.live.retain_channels(&[]);
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         autoedit::forget(self);
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();

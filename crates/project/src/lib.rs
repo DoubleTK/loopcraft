@@ -250,10 +250,13 @@ pub struct AudioProps {
     /// How many times as long the clip plays its sample, at the pitch it has (1 = as it is).
     pub stretch: f32,
     /// The clip's own pitch, in semitones and cents. An unstretched clip is repitched by playing
-    /// its sample faster or slower, so what it plays gets shorter or longer; a stretched one
-    /// keeps its length.
+    /// its sample faster or slower, so what it plays gets shorter or longer; a stretched one, or
+    /// one that keeps its length, keeps its length.
     pub transpose: f32,
     pub fine: f32,
+    /// Repitches through a stretched copy even at a stretch of 1, so the length holds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_length: bool,
     /// A frozen track: the id of the channel that plays the track's rendered audio (0 = not
     /// frozen). The clip of that channel carries it, and so do the clips it stands for, which
     /// stay in the project muted until the track is unfrozen ([`Clip::frozen_original`]).
@@ -276,6 +279,7 @@ impl Default for AudioProps {
             stretch: 1.0,
             transpose: 0.0,
             fine: 0.0,
+            keep_length: false,
             frozen: 0,
             automation_trimmed: None,
         }
@@ -283,9 +287,10 @@ impl Default for AudioProps {
 }
 
 impl AudioProps {
-    /// Whether the clip plays a stretched copy of its sample.
+    /// Whether the clip plays a stretched copy of its sample: it has a stretch, or keeps its
+    /// length while repitched.
     pub fn stretched(&self) -> bool {
-        self.stretch.is_finite() && self.stretch > 0.0 && self.stretch != 1.0
+        self.stretch.is_finite() && self.stretch > 0.0 && (self.stretch != 1.0 || (self.keep_length && self.pitch() != 1.0))
     }
 
     /// The clip's own pitch as a factor (1 = the sample's).

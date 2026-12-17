@@ -490,6 +490,9 @@ fn sound_render(s: &Session, rng: &mut Rng) -> Result<(), String> {
     rendered(&s.project, &s.bank(), rng)
 }
 
+/// How long a render of a few seconds of audio may take, at its fastest of two tries.
+const RENDER_BUDGET: Duration = Duration::from_secs(10);
+
 /// As [`sound_render`], for any project: one that was never loaded or repaired must render as safely.
 pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -> Result<(), String> {
     let start = if rng.chance(15) { *rng.pick(&[u32::MAX / 2 - 200, u32::MAX - 100, 1 << 24]) } else { rng.below(2000) as u32 };
@@ -503,13 +506,19 @@ pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -
         (audio, began.elapsed())
     };
     let (first, took) = caught(render).map_err(|panic| format!("rendering {mode:?} {span:?} panicked: {panic}"))?;
-    if took > Duration::from_secs(10) || first.frames() > 8000 * 60 {
-        return Err(format!("rendering {mode:?} {span:?} took {took:?} and made {} frames", first.frames()));
+    if first.frames() > 8000 * 60 {
+        return Err(format!("rendering {mode:?} {span:?} made {} frames", first.frames()));
     }
     if let Some(bad) = first.channels.iter().flatten().find(|x| !x.is_finite() || x.abs() > 1.0) {
         return Err(format!("rendering {mode:?} {span:?} made the sample {bad}"));
     }
-    let (second, _) = caught(render).map_err(|panic| format!("rendering {mode:?} {span:?} again panicked: {panic}"))?;
+    let (second, took_again) = caught(render).map_err(|panic| format!("rendering {mode:?} {span:?} again panicked: {panic}"))?;
+    // The faster of the two renders is held to the limit: a render that never ends or runs away is slow
+    // both times, while one that the other tests on a loaded or instrumented runner starved once is not.
+    let fastest = took.min(took_again);
+    if fastest > RENDER_BUDGET {
+        return Err(format!("rendering {mode:?} {span:?} took {took:?} and then {took_again:?}, and made {} frames", first.frames()));
+    }
     if fingerprint(&first) != fingerprint(&second) {
         return Err(format!("rendering {mode:?} {span:?} twice gave two different results"));
     }

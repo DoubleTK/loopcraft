@@ -18,8 +18,13 @@ Work down the list.
 5. **Is a sample missing?** A Sampler whose file has moved shows "not found — click to replace" on
    its waveform bar and is silent.
 6. **Is the output open?** **Options ▸ Audio settings** says which device is open, or "No audio" and
-   why. Pick another output device, press **Rescan devices** after plugging one in, and try
-   **Test tone**: it plays a short note on the selected channel.
+   why. While the output is not playing (the sound server was not up when LoopCraft started, or
+   the device was unplugged), LoopCraft tries to open it again every 2 seconds, on the system
+   default device if the chosen one is gone, and the status line says "Audio output back" when it
+   is. If it comes back at another sample rate, installed plugins are loaded again, which may wait
+   until the window is shown. To use a device you have just plugged in, pick it as the output device; press
+   **Rescan devices** if it is not listed. **Test tone** plays a short note on the selected
+   channel.
 7. **Crackle?** Raise the buffer size on the same tab. Smaller is more immediate, larger is safer.
 8. The scope and the voice count in the toolbar's top row show whether the engine is producing
    sound at all. If they move and you hear nothing, the problem is after LoopCraft: the device or

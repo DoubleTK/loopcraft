@@ -1112,6 +1112,44 @@ fn an_export_renders_in_the_background_with_a_strip_that_tells_and_cancels() {
 }
 
 #[test]
+fn replace_pattern_from_the_clip_menu_with_or_without_trim() {
+    let mut rig = rig(Session::default());
+    rig.run("playlist.addClip", json!({"start": 0}));
+    rig.run("playlist.setClip", json!({"clip": 0, "offset": 96, "len": 288}));
+    rig.run("pattern.add", json!({}));
+    for (menu, index, offset, len) in [("preserve", 1, 96, 288), ("replace", 0, 0, 384)] {
+        rig.click("playlist.clip0.menu");
+        rig.click(&format!("playlist.menu.{menu}"));
+        rig.click(&format!("playlist.menu.pattern{index}"));
+        let clip = &rig.app().session.project.clips[0];
+        assert_eq!((&clip.source, clip.offset, clip.len), (&loopcraft_project::ClipSource::Pattern { index }, offset, len));
+    }
+}
+
+#[test]
+fn a_long_pattern_chooser_stays_open_when_its_scroll_bar_is_clicked() {
+    let mut rig = rig(Session::default());
+    rig.run("playlist.addClip", json!({"start": 0}));
+    for _ in 0..19 {
+        rig.run("pattern.add", json!({}));
+    }
+    for menu in ["replace", "preserve"] {
+        rig.run("playlist.setClip", json!({"clip": 0, "pattern": 0}));
+        rig.click("playlist.clip0.menu");
+        rig.click(&format!("playlist.menu.{menu}"));
+        let first = rig.rect("playlist.menu.pattern1");
+        assert!(rig.app().out_of_sight("playlist.menu.pattern19"), "{menu}: the list runs past the chooser");
+        // A click low on the scroll bar's track scrolls the list down and leaves the chooser open.
+        rig.click_at(egui::pos2(first.right() - 3.0, first.top() + 280.0), json!({}));
+        assert!(rig.has("playlist.menu.pattern1") && rig.rect("playlist.menu.pattern1").top() < first.top(), "{menu}: the chooser stays open, scrolled");
+        rig.click("playlist.menu.pattern19");
+        let clip = &rig.app().session.project.clips[0];
+        assert_eq!(clip.source, loopcraft_project::ClipSource::Pattern { index: 19 }, "{menu}");
+        assert!(!rig.has("playlist.menu.pattern19"), "{menu}: choosing a pattern closes the menu");
+    }
+}
+
+#[test]
 fn a_move_puts_the_pointer_over_a_control_without_pressing_it() {
     let mut rig = rig(Session::default());
     let play = rig.rect("transport.play").center();
@@ -1287,16 +1325,18 @@ fn a_cut_goes_to_the_editor_it_came_over() {
     use egui::{Event, Key, Modifiers, PointerButton};
     let cmd = Modifiers::COMMAND;
     let cut = || [Event::ModifiersChanged(cmd), Event::Cut, released(Key::X, cmd)];
-    for case in ["moved away after", "moved away next", "came onto it", "let go first", "browser", "browser came onto it"] {
+    for case in ["moved away after", "moved away next", "came onto it", "let go first", "let go before it came onto it", "browser", "browser came onto it"] {
         let (mut rig, over, piano) = clip_and_notes();
         let notes = rig.app().session.project.patterns[0].notes.clone();
         let start = if case.ends_with("came onto it") { piano } else { over };
         native(&mut rig, vec![Event::PointerMoved(start)]);
-        let button = |pressed| Event::PointerButton { pos: over, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         let mut batch = match case {
             "came onto it" | "browser came onto it" => vec![Event::PointerMoved(over)],
             // A button let go of (a click would change the selection) is input that may move the keyboard.
-            "let go first" => vec![button(false)],
+            "let go first" => vec![button(over, false)],
+            // Let go of over the notes (the batch is taken a release a frame), then onto the clip.
+            "let go before it came onto it" => vec![button(piano, false), Event::PointerMoved(over)],
             _ => vec![],
         };
         if case.starts_with("browser") {

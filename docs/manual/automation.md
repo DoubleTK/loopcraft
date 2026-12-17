@@ -35,6 +35,10 @@ With the draw tool:
 - Click the clip to add a point; drag a point to move it. Right-click a point for its menu.
 - Drag the handle in the middle of a stretch to bend it.
 
+With the draw or select tool, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+drag inside a trimmed clip slides the curve under it
+without moving the clip: left to play a later part of the curve. It stops where the curve starts and
+ends. Other clips of the same curve keep playing the part they did.
+
 ![An automation clip for the Lead track's volume in the playlist, with the menu of one of its points open on the Mode submenu](images/automation-clip.png)
 
 The point menu:

@@ -1058,6 +1058,20 @@ fn a_layer_plays_both_children_from_the_song_and_from_the_keys() {
         r.render(&mut block);
     }
     assert_eq!((r.voice_count(), r.peaks[1][0]), (0, 0.0));
+
+    // The layer removed while its key is held: the children it holds are let go, and the key
+    // coming up on what is now the first channel ends nothing else.
+    r.note_on(0, 60, 1.0);
+    r.render(&mut block);
+    let mut rest = (*r.project()).clone();
+    rest.channels.remove(0);
+    r.set_project(Arc::new(rest));
+    r.play();
+    r.note_off(0, 60);
+    for _ in 0..20 {
+        r.render(&mut block);
+    }
+    assert!(r.playing && r.voice_count() == 0 && block.iter().all(|s| *s == 0.0));
 }
 
 #[test]
