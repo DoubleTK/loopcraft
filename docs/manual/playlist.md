@@ -44,13 +44,15 @@ Any kind of clip can go on any track.
 | Paint | Drag to lay copies of the selected pattern end to end along a track |
 | Delete | Click or drag over clips to remove them |
 | Mute | Click a clip to mute or unmute it |
-| Slice | Click a clip to cut it in two at the grid |
+| Slice | Click a clip to cut it in two at the grid. Drag up or down across lanes to cut every clip you cross (and no other clip of its group) at the grid line nearest where you let go; <kbd>Esc</kbd> calls the stroke off. The cuts undo together |
 | Select | Drag a box around clips, click one to pick it, drag the selection to move it |
 
 With any tool:
 
 - Right-click a clip to delete it; drag with the right button to delete every clip you pass over (only those: not the rest of their groups).
 - <kbd>Shift</kbd>+click adds a clip to the selection; <kbd>Shift</kbd>+drag drags a copy.
+  Hold <kbd>Shift</kbd>+<kbd>V</kbd> while you drag a pattern clip to drop a copy with its own copy of the pattern, so
+  you can edit it without changing the other clips. The copy keeps the clip's trim, and undo removes the clip and the pattern together.
 - <kbd>Ctrl</kbd>+click slices a clip; <kbd>Ctrl</kbd>+drag on empty space selects.
 - <kbd>Alt</kbd> while dragging leaves the grid.
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
@@ -68,6 +70,13 @@ With any tool:
   the playlist's snap on its own, so with Step snap clips at ticks 22 and 50 land at 24 and 48.
   Lengths, offsets and tracks stay; with snap set to (none) nothing moves. It works with the pointer
   over the playlist or while the playlist's grid has the keyboard.
+
+A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
+that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
+left of a note it starts inside, from the clip's start. When playback runs through both pieces
+of a slice, the note rings across the cut. Starting playback or a range export at the cut plays
+the remaining part of the note, and an *As heard* MIDI export of the song writes it as a note from
+the clip's start. The choice is kept with the project.
 
 ## The clip menu
 
@@ -349,6 +358,10 @@ in a bar of the signature at the playhead).
   are; one that lands inside a bar moves on to the next bar line.
 
 ## Time selection
+
+<kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Return</kbd> on macOS) over the playlist
+selects the time from the earliest start of the selected clips to the latest end; with no clips
+selected, it selects the stretch in view. The clips, the zoom and the loop region stay as they are.
 
 Right-click the selected stretch of the ruler.
 
