@@ -989,6 +989,8 @@ fn journey_6_the_keyboard_alone() {
     chord(&mut rig, "ctrl", "S");
     assert!(dir.join("picked 1.loopproj").is_file() && !rig.app().session.dirty, "{}", rig.app().status);
     let count = rig.app().session.project.patterns.len();
+    // From the last pattern Ctrl+F4 makes one: an unsaved change.
+    rig.run("pattern.select", json!({"pattern": count - 1}));
     chord(&mut rig, "ctrl", "F4");
     chord(&mut rig, "ctrl", "N");
     assert!(rig.has("confirm.dontsave"));
