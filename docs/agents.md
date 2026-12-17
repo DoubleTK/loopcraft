@@ -32,6 +32,18 @@ A first session usually goes: `commands` → a few `execute` calls → `inspect`
 
 ## Command line
 
+`loopcraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
+(command-line conventions), and `loopcraft-cli --help` and `<subcommand> --help` are the reference for every flag; this page
+shows what they are for. Exit status: 0 success, 1 a command failed, 2 a usage error (an unknown or repeated flag, a bad
+value, flags that conflict or that the mode doesn't use, all checked before any file is touched), and 128 plus the signal
+number when a signal ends the process. Errors are `error: <message>` on stderr. `--version`/`-V` work on every subcommand.
+`--json` is on `commands`, the one text listing a program would read. The CLI reads no environment variables. A `run --save`
+or `convert` that would replace the file it read needs `--in-place`; `render` never replaces its project.
+
+The Linux packages (deb, rpm and tar.gz) and the FreeBSD package install `loopcraft-cli`'s man pages and its bash,
+zsh and fish completions. The macOS and Windows downloads do not carry them (RFC-0018 leaves those platforms out of scope).
+The ast-grep scan of RFC-0018 section 3 is not switched on yet.
+
 ```bash
 loopcraft-cli run -c 'channel.step {"channel": 0, "step": 0}' -c 'transport.tempo {"bpm": 140}' --save beat
 ```
@@ -138,9 +150,10 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 
 | Command | Parameters |
 |---|---|
-| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields and `len` |
+| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields and `len` |
 | `playlist.crossfade` | `clips` (those of them that overlap or meet) or `clip` (with its neighbours), `curve?` (`equalPower`), `len?` (ticks two clips that only meet are made to overlap by; 24). Answers `crossfades`: `[{from, to, len}]`. An error when nothing can be crossed |
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
+| `playlist.quantizeClips` | `clips`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's). Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
 | `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
@@ -204,8 +217,8 @@ them: `jobs.<id>` and `jobs.<id>.cancel` while one runs, then `jobs.done.<id>`,
 `jobs.done.<id>.dismiss`. The question asked when a project is closed under a render has
 `confirm.wait`, `confirm.canceljob` and `confirm.keepworking`.
 
-`loopcraft-cli` with no arguments prints every subcommand: `commands`, `info`, `run`, `render`,
-`convert`, `mcp`, `control`.
+`loopcraft-cli --help` lists every subcommand: `commands`, `info`, `run`, `render`, `convert`, `mcp`, `control`.
+With no arguments it prints that help on stderr and exits 2.
 
 ### Time signature and tempo along the song
 

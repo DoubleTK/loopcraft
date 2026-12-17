@@ -21,7 +21,8 @@ bound on your machine.
 | <kbd>F5</kbd> <kbd>F6</kbd> <kbd>F7</kbd> <kbd>F9</kbd> | Playlist, channel rack, piano roll, mixer |
 | <kbd>Alt</kbd>+<kbd>F8</kbd> | Browser |
 | <kbd>F8</kbd> | Plugin picker |
-| <kbd>F4</kbd> | New pattern |
+| <kbd>F4</kbd> | Find next empty pattern (after the selected one, or a new one) and name it |
+| <kbd>Ctrl</kbd>+<kbd>F4</kbd> | Find next empty pattern without naming it |
 | <kbd>F2</kbd> | Rename the selected pattern |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo, redo |
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save |

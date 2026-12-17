@@ -1,6 +1,6 @@
 //! The file library behind the browser: folders the user has added, listed and searched on
-//! demand, the files they marked as favourites, and audio files auditioned straight to the output
-//! (never through the mix).
+//! demand, the files they marked as favourites, and audio and MIDI files auditioned straight to the
+//! output (never through the mix).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ pub const COMMANDS: &[Command] = &[
         tag,
     ),
     cmd("browser.tags", "List browser tags", "", "", "", |_, _| Ok(json!(tags()))),
-    cmd("browser.preview", "Preview audio file", "", "", "path", preview),
+    cmd("browser.preview", "Preview audio or MIDI file", "", "", "path (a MIDI file plays through a plain preview tone)", preview),
     cmd("browser.stopPreview", "Stop preview", "", "", "", |s, _| {
         s.with_renderer(|r| r.preview(None));
         Ok(Value::Null)
@@ -316,6 +316,12 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.with_renderer(|r| r.preview(None));
+    if kind_of(Path::new(path)) == "midi" {
+        let (audio, info) = crate::midiio::preview(path)?;
+        s.with_renderer(|r| r.preview(Some(std::sync::Arc::new(audio))));
+        return Ok(info);
+    }
     let size = std::fs::metadata(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.len();
     if size > MAX_PREVIEW_BYTES {
         return Err(Error::BadParam(format!("{path} is too large to preview ({} MB)", size / (1024 * 1024))));

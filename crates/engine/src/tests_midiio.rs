@@ -1321,3 +1321,253 @@ fn the_demo_songs_come_back_from_a_file_note_for_note_with_their_tempo_map() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_previewed_file_plays_its_notes_at_its_timing_and_changes_nothing() {
+    let dir = folder("preview");
+    // At 60 BPM a beat is a second: A4 for half a second, then A5 at one second.
+    let two = Smf {
+        ppq: 96,
+        tempos: vec![Tempo { tick: 0, bpm: 60.0 }],
+        tracks: vec![Track { notes: vec![note(0, 48, 69, 100, 0), note(96, 48, 81, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "two.mid", &two);
+
+    let (audio, info) = preview(&path).unwrap();
+    assert_eq!(info["notes"], 2);
+    let rate = f64::from(audio.sample_rate);
+    let span = |from: f64, to: f64| &audio.channels[0][(from * rate) as usize..(to * rate) as usize];
+    let crossings = |x: &[f32]| x.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+    let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    // Each pitch sounds where the file has it, at its frequency (two crossings a cycle over 0.3 s).
+    assert!(crossings(span(0.05, 0.35)).abs_diff(264) <= 3, "{}", crossings(span(0.05, 0.35)));
+    assert!(crossings(span(1.05, 1.35)).abs_diff(528) <= 3, "{}", crossings(span(1.05, 1.35)));
+    assert!(peak(span(0.6, 0.95)) < 1e-6, "silent between the notes");
+    assert!(peak(&audio.channels[0]) <= 0.9);
+
+    let mut s = Session::default();
+    let before = (s.project.channels.len(), s.project.patterns.len());
+    let said = run(&mut s, "browser.preview", json!({"path": path}));
+    assert!(said["summary"].as_str().unwrap().contains("2 notes"), "{said}");
+    assert_eq!((s.project.channels.len(), s.project.patterns.len()), before, "no channel, no pattern");
+    assert!(!s.can_undo(), "no undo step");
+    let output_rate = s.with_renderer(|r| r.sample_rate());
+    let frames = |secs: f32| vec![0.0f32; 2 * (secs * output_rate) as usize];
+    let mut block = frames(0.2);
+    s.with_renderer(|r| r.render(&mut block));
+    assert!(peak(&block) > 0.05, "heard with the transport stopped");
+
+    // Another file replaces it: the first note, which still had a quarter second to go, stops.
+    let late = Smf { ppq: 96, tracks: vec![Track { notes: vec![note(192, 48, 60, 100, 0)], ..Track::default() }], ..Smf::default() };
+    run(&mut s, "browser.preview", json!({"path": saved(&dir, "late.mid", &late)}));
+    let mut block = frames(0.25);
+    s.with_renderer(|r| r.render(&mut block));
+    assert!(peak(&block) < 1e-6, "the old notes stopped");
+    std::fs::write(dir.join("bad.mid"), b"broken").unwrap();
+    assert!(s.execute("browser.preview", &json!({"path": dir.join("bad.mid")})).is_err());
+    assert!(s.with_renderer(|r| r.preview_pos()).is_none(), "a failed replacement leaves the preview stopped");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn preview_keeps_sub_project_tick_notes_and_tempo_changes() {
+    let dir = folder("preview-ppq");
+    for (ppq, change, second) in [(960, 2, 4), (3840, 1, 1)] {
+        let mut smf = Smf {
+            ppq,
+            tempos: vec![Tempo { tick: change, bpm: 60.0 }],
+            tracks: vec![Track { notes: vec![note(0, 120, 69, 100, 0)], ..Track::default() }],
+            ..Smf::default()
+        };
+        let (first, _) = preview(&saved(&dir, "first.mid", &smf)).unwrap();
+        smf.tracks[0].notes.push(note(second, 120, 81, 100, 0));
+        let (both, _) = preview(&saved(&dir, "both.mid", &smf)).unwrap();
+        // 120 BPM up to the change, then 60. The second tone starts with a zero sample.
+        let onset = ((0.5 * f64::from(change) + f64::from(second - change)) / f64::from(ppq) * f64::from(PREVIEW_RATE)) as usize;
+        assert_eq!(&first.channels[0][..=onset], &both.channels[0][..=onset]);
+        assert_ne!(first.channels[0][onset + 1], both.channels[0][onset + 1]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_and_import_agree_on_duration_after_a_trailing_controller() {
+    let dir = folder("preview-duration");
+    let smf = Smf {
+        ppq: 480,
+        tracks: vec![Track { notes: vec![note(0, 480, 60, 100, 0)], changes: vec![set(3840, 0, What::Control(cc::VOLUME), 80)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let params = json!({"path": saved(&dir, "trailing.mid", &smf)});
+    let mut session = Session::default();
+    let heard = run(&mut session, "browser.preview", params.clone());
+    let dialog = run(&mut session, "view.midiImport", params);
+    assert_eq!(heard["seconds"], 0.5);
+    assert_eq!(heard["summary"], dialog["summary"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_plays_high_pitches_without_folded_harmonics() {
+    for key in 125..=127 {
+        let smf = Smf { ppq: 96, ticks: 96, tracks: vec![Track { notes: vec![note(0, 96, key, 100, 0)], ..Track::default() }], ..Smf::default() };
+        let (audio, _) = render_preview(&smf);
+        let rate = f64::from(audio.sample_rate);
+        let hz = 440.0 * 2.0_f64.powf((f64::from(key) - 69.0) / 12.0);
+        assert!(hz < rate / 2.0);
+        let strength = |frequency: f64| {
+            let mut re = 0.0;
+            let mut im = 0.0;
+            for (i, &sample) in audio.channels[0].iter().enumerate() {
+                let (sin, cos) = (std::f64::consts::TAU * frequency * i as f64 / rate).sin_cos();
+                re += f64::from(sample) * cos;
+                im += f64::from(sample) * sin;
+            }
+            re.hypot(im) / audio.frames() as f64
+        };
+        assert!(strength(hz) > 0.02, "missing fundamental at {hz} Hz");
+        assert!(strength(rate - 2.0 * hz) < 0.001, "aliased second harmonic for key {key}");
+    }
+}
+
+#[test]
+fn preview_reports_limits_that_affect_the_audition() {
+    let dir = folder("preview-limits");
+    let mut notes = vec![note(0, 384, 69, 100, 0)];
+    notes.extend((0..PREVIEW_NOTES as u32).map(|i| note(60_000 + i, 1, 81, 100, 0)));
+    let smf = Smf { ppq: 96, tracks: vec![Track { notes, ..Track::default() }], ..Smf::default() };
+    let result = run(&mut Session::default(), "browser.preview", json!({"path": saved(&dir, "limited.mid", &smf)}));
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.starts_with("first 20000 notes, first 300 seconds, 1 s hold limit · Partial preview"), "{summary}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_as_heard_song_plays_the_rest_of_a_note_its_clip_cuts_once() {
+    let dir = folder("cut-notes");
+    let path = dir.join("song.mid");
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 2 * PPQ}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+    let export = |s: &mut Session| {
+        run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        smf.tracks.iter().flat_map(|t| t.notes.iter().map(|n| (n.start, n.len, n.key))).collect::<Vec<_>>()
+    };
+    let whole = vec![(0, 2 * PPQ, 60)];
+    assert_eq!(export(&mut s), whole);
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    assert_eq!(export(&mut s), whole, "the piece after the slice carries the note: no second one");
+    run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+    assert_eq!(export(&mut s), [(PPQ, PPQ, 60)], "the piece alone plays the beat that is left");
+    run(&mut s, "options.playCutNotes", json!({"on": false}));
+    assert!(export(&mut s).is_empty());
+
+    // Three beats over three slices, the first removed: the second resumes it, the third carries it on.
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 3 * PPQ}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 3 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 2 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    assert_eq!(export(&mut s), [(0, 3 * PPQ, 60)], "one note through all three slices");
+    run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+    assert_eq!(export(&mut s), [(PPQ, 2 * PPQ, 60)], "one note from the second slice on");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_as_heard_song_carries_each_cut_note_of_its_own_placement() {
+    let dir = folder("cut-notes-apart");
+    let path = dir.join("song.mid");
+    let onsets = |s: &mut Session| {
+        run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        let mut on: Vec<_> = smf.tracks.iter().flat_map(|t| t.notes.iter().map(|n| (n.start, n.key))).collect();
+        on.sort_unstable();
+        on
+    };
+    let song = |notes: &[u32]| {
+        let mut s = Session::default();
+        let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+        for len in notes {
+            run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": len}));
+        }
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        s
+    };
+
+    // Two notes of one key and start, one ending before the cut: the long one is carried, in either order.
+    for lens in [[2 * PPQ, PPQ / 2], [PPQ / 2, 2 * PPQ]] {
+        let mut s = song(&lens);
+        let whole = onsets(&mut s);
+        assert_eq!(whole, [(0, 60), (0, 60)]);
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+        assert_eq!(onsets(&mut s), whole, "{lens:?}");
+    }
+
+    // Two aligned copies on one track, the later one sliced: the unsliced copy plays on past the
+    // cut, so the right piece starts its own note, in either storage order.
+    for reversed in [false, true] {
+        let mut s = song(&[2 * PPQ]);
+        let copy = s.project.clips[0].clone();
+        s.edit().clips.push(copy);
+        run(&mut s, "playlist.sliceClip", json!({"clip": 1, "tick": PPQ}));
+        if reversed {
+            s.edit().clips.reverse();
+        }
+        assert_eq!(onsets(&mut s), [(0, 60), (0, 60), (PPQ, 60)], "reversed: {reversed}");
+        // Muted, the unsliced copy plays nothing past the cut: the sliced one carries its note.
+        let unsliced = if reversed { 2 } else { 0 };
+        run(&mut s, "playlist.muteClips", json!({"clips": [unsliced], "muted": true}));
+        assert_eq!(onsets(&mut s), [(0, 60)], "muted, reversed: {reversed}");
+        // Both copies sliced at the same tick: each carries its own note, as playback does.
+        run(&mut s, "playlist.muteClips", json!({"clips": [unsliced], "muted": false}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": unsliced, "tick": PPQ}));
+        assert_eq!(onsets(&mut s), [(0, 60), (0, 60)], "both sliced, reversed: {reversed}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_as_heard_cut_arpeggio_leads_each_layer_with_the_keys_it_still_holds() {
+    let dir = folder("cut-arp");
+    let path = dir.join("song.mid");
+    let mut s = Session::default();
+    let synth = |s: &mut Session| run(s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+    let (parent, child) = (synth(&mut s), synth(&mut s));
+    run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+    run(&mut s, "channel.settings", json!({"channel": parent, "arp": "up", "arp_rate": 4}));
+    // The child's short gate has ended the first key at the slice, but not the second.
+    run(&mut s, "channel.settings", json!({"channel": child, "gate": 0.4}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 2 * PPQ}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 64, "len": 4 * PPQ}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    // One track a channel with notes, in rack order: the parent's, then the child's.
+    let keys = |s: &mut Session| {
+        run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        smf.tracks.iter().map(|t| t.notes.iter().map(|n| (n.start, n.key)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let whole = keys(&mut s);
+    assert_eq!(whole[1], [(0, 60)], "unsliced, the child plays the chord's first key");
+    // Both pieces: the parent carries its arpeggio on; the child's first key has ended, so its
+    // second starts at the cut, as playback starts it.
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+    let both = keys(&mut s);
+    assert_eq!(both[0], whole[0], "the parent's arpeggio goes on through the cut");
+    assert_eq!(both[1], [(0, 60), (PPQ, 64)], "the child starts the key it still holds at the cut");
+    // The second piece alone: both start there, each with the keys it still holds.
+    run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+    let alone = keys(&mut s);
+    assert_eq!(alone.len(), 2, "the child has notes too");
+    assert_eq!(alone[0].iter().map(|n| (n.0 >= PPQ, n.1)).collect::<BTreeSet<_>>(), BTreeSet::from([(true, 60), (true, 64)]));
+    assert_eq!(alone[1], [(PPQ, 64)], "the child plays the key it still holds");
+    std::fs::remove_dir_all(dir).unwrap();
+}

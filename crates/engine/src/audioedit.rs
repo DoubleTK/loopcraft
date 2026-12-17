@@ -137,7 +137,7 @@ pub const COMMANDS: &[Command] = &[
         "Audio clip properties",
         "",
         "",
-        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), stretch? (0.25–4 times as long at the same pitch; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars)",
+        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), stretch? (0.25–4 times as long at the same pitch; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars)",
         clip_props,
     ),
 ];
@@ -1133,6 +1133,7 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         *shape = crate::clips::curve(p, key)?.unwrap_or(*shape);
     }
     audio.reversed = flag(p, "reversed").unwrap_or(audio.reversed);
+    audio.keep_length = flag(p, "keep_length").unwrap_or(audio.keep_length);
     // Nothing new is no step to undo.
     if (audio, len, offset) != (clip.audio, clip.len, clip.offset)
         && let Some(clip) = s.edit().clips.get_mut(i)
@@ -1304,6 +1305,48 @@ mod tests {
         assert_eq!((audio.curve_in, audio.curve_out), (loopcraft_project::FadeCurve::EqualPower, loopcraft_project::FadeCurve::SCurve));
         assert_eq!(s.inspect()["project"]["clips"][0]["curve_out"], "sCurve");
         assert!(s.execute("playlist.clipProps", &json!({"clip": 0, "curve_in": "bent"})).is_err());
+    }
+
+    #[test]
+    fn a_clip_raised_an_octave_keeps_its_length_after_reopening() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-keep-length-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("tone.wav");
+        let tone =
+            AudioBuffer { sample_rate: 8000, channels: vec![(0..8000).map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 8000.0).sin() * 0.5).collect()] };
+        std::fs::write(&sample, loopcraft_audiofile::encode_wav(&tone, loopcraft_audiofile::WavFormat::Float32)).unwrap();
+        let mut s = Session::default();
+        s.execute("transport.tempo", &json!({"bpm": 60})).unwrap();
+        let channel = s.execute("file.importSample", &json!({"path": sample})).unwrap()["channel"].clone();
+        for start in [0, 384] {
+            s.execute("playlist.addClip", &json!({"audio": channel, "track": 0, "start": start, "len": 384})).unwrap();
+        }
+        let out = s.execute("playlist.clipProps", &json!({"clip": 0, "transpose": 12, "keep_length": true})).unwrap();
+        assert_eq!((&out["audio"]["keep_length"], &out["len"]), (&json!(true), &json!(384)));
+        // The command lists the switch, and a script that sets it is not warned about it.
+        let commands = s.control("engine.commands", &json!({})).unwrap().unwrap();
+        let listed = commands.as_array().unwrap().iter().find(|c| c["id"] == "playlist.clipProps").unwrap()["params"].clone();
+        assert!(listed.as_str().unwrap().contains("keep_length?"), "{listed}");
+        let check = s.execute("script.check", &json!({"text": "playlist.clipProps {\"clip\": 0, \"keep_length\": true}"})).unwrap();
+        assert_eq!(check["warnings"], json!([]), "{check}");
+
+        // Saved and opened in a new session, the raised placement lasts its second at 440 Hz; its sibling is still 220 Hz.
+        let path = dir.join("keep.loopproj");
+        s.execute("file.save", &json!({"path": path})).unwrap();
+        let mut reopened = Session::default();
+        assert_eq!(reopened.execute("file.open", &json!({"path": path})).unwrap()["warnings"], json!([]));
+        assert!(reopened.project.clips[0].audio.keep_length && !reopened.project.clips[1].audio.keep_length);
+        let out =
+            loopcraft_audio::render_offline(reopened.project.clone(), reopened.bank(), 8000, loopcraft_audio::PlayMode::Song, 0.0).channels.swap_remove(0);
+        let heard = |part: &[f32]| {
+            let end = part.iter().rposition(|x| x.abs() > 0.05).map_or(0, |i| i + 1);
+            let middle = &part[end / 4..end * 3 / 4];
+            (end as f32 / 8000.0, middle.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count() as f32 / 2.0 / (middle.len() as f32 / 8000.0))
+        };
+        let ((secs, hz), (sib_secs, sib_hz)) = (heard(&out[..32000]), heard(&out[32000..]));
+        assert!((secs - 1.0).abs() < 0.05 && (hz / 440.0 - 1.0).abs() < 0.03, "raised: {secs} s at {hz} Hz");
+        assert!((sib_secs - 1.0).abs() < 0.05 && (sib_hz / 220.0 - 1.0).abs() < 0.03, "sibling: {sib_secs} s at {sib_hz} Hz");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -23,7 +23,14 @@
 //!
 //! Rate. A take from an input at another rate than the output is resampled to the output's when
 //! it is kept (`loopcraft_dsp::resample`: a windowed sinc), so every file of a project plays
-//! without being interpolated on the way.
+//! without being interpolated on the way. An output that came back at a higher rate during a long
+//! take may ask for more frames than a file is read back with: the take is kept at half that rate,
+//! or half again ([`kept_rate`]).
+//!
+//! Outages. While the output is gone the song stands still and the input runs on: what it captured
+//! meanwhile is left out as the take is read back ([`TakeFile::leave_out`]), so what follows is
+//! where it was played; and where the song played before the input was back, silence stands for what
+//! is missing. Kept for want of disk, the unfinished file is as it was captured.
 //!
 //! Disk. A take is written to a file in the recordings folder as it is captured ([`TakeFile`],
 //! `Unfinished take <n>.wav`, 32-bit float, every channel of the device), so a long one costs no
@@ -115,6 +122,17 @@ pub fn longest_take_secs(rate: f32) -> f64 {
     loopcraft_audiofile::MAX_FRAMES as f64 / f64::from(rate.max(1.0))
 }
 
+/// The rate `frames` at `from` Hz are kept at when `wanted` is asked for (0: their own): halved
+/// until LoopCraft reads the file back ([`loopcraft_audiofile::MAX_FRAMES`]).
+fn kept_rate(frames: usize, from: u32, wanted: u32) -> u32 {
+    let mut rate = if wanted == 0 { from } else { wanted };
+    let at = |rate: u32| (frames as u64).saturating_mul(u64::from(rate)) / u64::from(from.max(1));
+    while rate > 1 && at(rate) > loopcraft_audiofile::MAX_FRAMES as u64 {
+        rate /= 2;
+    }
+    rate
+}
+
 /// A take on its way to disk as it is captured: a WAV file of 32-bit float frames, every channel
 /// of the device, made when the input begins to run ([`TakeFile::begin`]). The host writes what
 /// it captures ([`TakeFile::write`]) wherever it collects it (a thread of its own, away from the
@@ -134,6 +152,8 @@ pub struct TakeFile {
     /// What went wrong writing it, or that it reached its longest: what came before is kept.
     trouble: Option<String>,
     kept: bool,
+    /// Frames [`TakeFile::read`] leaves out, in order, and the frames of silence put in their place.
+    left_out: Vec<(std::ops::Range<u64>, u64)>,
 }
 
 /// The 44 bytes that head a WAV file of 32-bit float samples, `bytes` of them.
@@ -160,7 +180,7 @@ impl TakeFile {
     /// A take to be written to `path` once its input runs; the longest it is kept is `longest`
     /// seconds at the output's rate.
     pub fn new(path: PathBuf, longest: f64) -> TakeFile {
-        TakeFile { path, out: None, channels: 0, rate: 0, samples: 0, limit: 0, longest, trouble: None, kept: false }
+        TakeFile { path, out: None, channels: 0, rate: 0, samples: 0, limit: 0, longest, trouble: None, kept: false, left_out: Vec::new() }
     }
 
     pub fn path(&self) -> &Path {
@@ -210,6 +230,18 @@ impl TakeFile {
         }
     }
 
+    /// The song stood still while `frames` were captured (the output was gone): the take is read
+    /// back without them, so what comes after is where it was played. In their place come `silence`
+    /// frames of silence, for what the song played while the input captured nothing. Told in order.
+    pub fn leave_out(&mut self, frames: std::ops::Range<u64>, silence: u64) {
+        self.left_out.push((frames, silence));
+    }
+
+    /// The longest the take is kept, in seconds.
+    pub fn longest(&self) -> f64 {
+        self.longest
+    }
+
     /// Why the take is shorter than it was played, if it is.
     pub fn trouble(&self) -> Option<&str> {
         self.trouble.as_deref()
@@ -249,6 +281,18 @@ impl TakeFile {
                 n += 1;
             }
             left -= part.len();
+        }
+        // (From the last on: the places of those before stay what they were.)
+        // (No more silence than the longest take: an input gone for hours does not fill the memory.)
+        let mut room = self.limit / u64::from(self.channels.max(1));
+        for (gap, silence) in self.left_out.iter().rev() {
+            let silence = (*silence).min(room);
+            room -= silence;
+            for channel in &mut audio.channels {
+                let at = |frame: u64| usize::try_from(frame).unwrap_or(usize::MAX).min(channel.len());
+                let (from, to) = (at(gap.start), at(gap.end));
+                channel.splice(from..to.max(from), std::iter::repeat_n(0.0, usize::try_from(silence).unwrap_or(0)));
+            }
         }
         Ok(audio)
     }
@@ -482,7 +526,8 @@ impl Session {
                 audio.channels.iter().map(|channel| channel.get(pass.frames.clone()).unwrap_or_default().to_vec()).collect()
             };
             let piece = AudioBuffer { sample_rate: audio.sample_rate, channels: piece };
-            let kept = if take.rate == 0 || take.rate == piece.sample_rate { piece } else { loopcraft_dsp::resample(&piece, take.rate) };
+            let rate = kept_rate(piece.frames(), piece.sample_rate, take.rate);
+            let kept = if rate == piece.sample_rate { piece } else { loopcraft_dsp::resample(&piece, rate) };
             let path = self.keep_wav(&kept, |n| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav")))?;
             // Saves decoding it again, and replaces audio the bank may still hold under a reused name.
             self.add_sample(&path, kept);
@@ -585,6 +630,20 @@ mod tests {
         full.write(&[0.25; 30]);
         assert!(full.frames() == 10 && full.trouble().unwrap().contains("longest"));
         assert_eq!(full.read().unwrap().channels, [vec![0.25; 10]]);
+        // What was captured while the song stood still is not read back, nor past the end.
+        let mut cut = TakeFile::new(dir.join("cut.wav"), 1.0);
+        cut.begin(2, 48000);
+        cut.write(&(0..20).map(|n| (n / 2) as f32).collect::<Vec<_>>());
+        [2..4, 7..8, 9..99].into_iter().for_each(|gap| cut.leave_out(gap, 0));
+        assert_eq!(cut.read().unwrap().channels, vec![vec![0.0, 1.0, 4.0, 5.0, 6.0, 8.0]; 2]);
+        // Where the song played with no input there is silence, no more of it than the longest take.
+        let mut late = TakeFile::new(dir.join("late.wav"), 0.01);
+        late.begin(2, 1000);
+        late.write(&[1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+        [(0..0, 2), (1..2, 1), (3..3, 1)].into_iter().for_each(|(gap, silence)| late.leave_out(gap, silence));
+        assert_eq!(late.read().unwrap().channels, vec![vec![0.0, 0.0, 1.0, 0.0, 3.0, 0.0]; 2]);
+        late.leave_out(3..3, u64::MAX);
+        assert_eq!(late.read().unwrap().frames(), 12);
         let kept = full.keep();
         assert!(Path::new(&kept).exists());
         // A file that cannot be made (its folder is a file): no crash, nothing written, and why.
@@ -593,6 +652,37 @@ mod tests {
         nowhere.write(&[0.5; 10]);
         assert!(nowhere.frames() == 0 && nowhere.trouble().is_some() && nowhere.read().unwrap().frames() == 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_punch_keeps_what_an_input_back_after_the_output_captured_in_it() {
+        let (mut s, dir) = session("late-input");
+        // At 120 BPM a beat is half a second. The song plays for one, the input is there from the second.
+        let mut file = s.take_file().unwrap();
+        file.begin(1, 48000);
+        file.write(&(0..24000).map(|n| if n == 12000 { 0.9 } else { 0.0 }).collect::<Vec<_>>());
+        file.leave_out(0..0, 24000);
+        let audio = file.read().unwrap();
+        s.execute("transport.tempo", &json!({"bpm": 120})).unwrap();
+        s.commit_take(audio, 0, &Take { punch: Some((96, 192)), ..Take::default() }).unwrap();
+        assert_eq!(s.project.clips.last().unwrap().start, 96);
+        let kept = s.sample(&s.project.channels.last().unwrap().plugin.sample).unwrap();
+        assert_eq!((kept.frames(), kept.channels[0].iter().position(|s| *s > 0.5)), (24000, Some(12000)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_take_is_never_kept_longer_than_a_file_is_read_back() {
+        let minutes = |minutes: usize, rate: u32| minutes * 60 * rate as usize;
+        assert_eq!(kept_rate(minutes(1, 44100), 44100, 96000), 96000, "what fits is kept at the output's rate");
+        assert_eq!(kept_rate(minutes(1, 44100), 44100, 0), 44100);
+        // The output went from 48 kHz to a higher rate during the take, its input at any rate.
+        for (from, wanted) in [(48000, 96000), (44100, 96000), (96000, 96000), (48000, 192000), (192000, 192000)] {
+            let frames = (longest_take_secs(48000.0) * f64::from(from)) as usize;
+            let rate = kept_rate(frames, from, wanted);
+            let kept = frames as u64 * u64::from(rate) / u64::from(from);
+            assert!(rate >= 48000 && kept <= loopcraft_audiofile::MAX_FRAMES as u64, "{from} Hz for {wanted}: {rate}");
+        }
     }
 
     #[test]

@@ -68,9 +68,13 @@ pub fn idle() {
     for instance in clap::instances() {
         instance.idle();
     }
+    let mut next: Option<std::time::Instant> = None;
     for instance in vst3::instances() {
-        instance.idle();
+        if let Some(due) = instance.idle() {
+            next = Some(next.map_or(due, |n| n.min(due)));
+        }
     }
+    editor::idled(next);
 }
 
 /// Shows the editor of the copy named `handle` ([`Plugin::handle`]), titled `title`. Main thread.

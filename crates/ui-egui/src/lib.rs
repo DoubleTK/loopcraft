@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use loopcraft_engine::views::{self, Layout, Snap};
-use loopcraft_engine::{COMMANDS, Held, LINKS, Session, Snapshot, prefs, recopts::LeadIn};
+use loopcraft_engine::{
+    COMMANDS, Held, LINKS, Session, Snapshot, prefs,
+    recopts::{HeldChannel, LeadIn},
+};
 use loopcraft_project::{PluginKind, STEP};
 use serde_json::{Value, json};
 
@@ -231,6 +234,10 @@ fn heard(mut audio: loopcraft_dsp::AudioBuffer) -> loopcraft_dsp::AudioBuffer {
 /// The system's audio devices, supplied by hosts that can choose among them. `apply` opens the
 /// output as the preferences ask (falling back where the device will not) and answers with what
 /// was actually opened, for display; an error leaves the app running silent.
+///
+/// A host may keep the output playing by itself: open it again when it would not open or its
+/// device fails, and deliver each outcome through [`Self::poll`] as it comes (the desktop host
+/// does, as a minimised window may draw no frame to do it in).
 pub trait AudioSettingsHost {
     fn outputs(&self) -> Vec<String>;
     fn inputs(&self) -> Vec<String>;
@@ -241,7 +248,8 @@ pub trait AudioSettingsHost {
     fn start_apply(&mut self, prefs: &loopcraft_engine::prefs::Prefs) -> Option<Result<String, String>> {
         Some(self.apply(prefs))
     }
-    /// Finishes a background [`Self::start_apply`] once the device has opened or failed.
+    /// Finishes a background [`Self::start_apply`] once the device has opened or failed, and
+    /// afterwards says, one outcome per call, when the output stopped or came back.
     fn poll(&mut self) -> Option<Result<String, String>> {
         None
     }
@@ -284,7 +292,8 @@ pub trait SystemSettingsHost {
 /// Installed plugins' own editors, supplied by hosts that load plugins
 /// ([`loopcraft_engine::hosting`]). A copy is named by its handle ([`loopcraft_audio::hosted::Plugin::handle`]).
 pub trait PluginHost {
-    /// Does what the plugins left for the interface's thread. Called every frame.
+    /// Does what the plugins left for the interface's thread. Called every frame, and when woken
+    /// while the window is hidden and nothing is drawn.
     fn idle(&mut self);
     /// Shows the editor of the copy `handle`, its window titled `title`.
     fn open_editor(&mut self, handle: u64, title: &str) -> Result<(), String>;
@@ -601,6 +610,10 @@ pub struct LoopcraftApp {
     synthetic: Vec<egui::Event>,
     synthetic_modifiers: Option<egui::Modifiers>,
     release_modifiers: bool,
+    /// Input that came after a pointer-button release in its batch: the next frames' (`pace_input`).
+    waiting_input: Vec<egui::Event>,
+    /// This frame's input began with some that waited.
+    late_input: bool,
     /// Pending `ui.screenshot` requests: path, where to answer, and the frame capture each waits for.
     shots: Vec<(String, Sender<Value>, Capture)>,
     /// Pending `ui.widgets` requests, answered after the frame that notes the controls' values.
@@ -615,10 +628,8 @@ pub struct LoopcraftApp {
     last_clipped: Vec<usize>,
     /// A copy or cut this frame took something ([`Self::clipboard_keys`]).
     copied: bool,
-    /// What was held as the last frame ended, and the rest of a batch from a copy, cut or paste
-    /// that waits for the next frame ([`Self::clipboard_input`]).
+    /// What was held as the last frame ended ([`Self::clipboard_input`]).
     clipboard_held: egui::Modifiers,
-    clipboard_waiting: Vec<egui::Event>,
     /// Which of them (by place) are painted controls that show nothing in the hint bar.
     unhinted: Vec<usize>,
     last_unhinted: Vec<usize>,
@@ -671,11 +682,15 @@ pub struct LoopcraftApp {
     recording: bool,
     /// The lead-in the transport was in when the frame began: playing, but counting in or waiting.
     lead: LeadIn,
-    /// The note-recording pass as the last frame saw it: whether one ran, and where the playhead was.
-    pass: (bool, f64),
+    /// The note-recording pass as the last frame saw it: whether one ran (over the song or the
+    /// pattern), and where the playhead was.
+    pass: (Option<bool>, f64),
+    recording_move: Option<loopcraft_audio::RecordingMove>,
+    /// Notes rounded to the next lap. Their last playable grid position is used if the take stops first.
+    next_lap: Vec<(HeldChannel, Value)>,
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
     /// went down and how hard (see [`LoopcraftApp::play`]).
-    held: Vec<(u8, usize, f64, Option<f32>)>,
+    held: Vec<(u8, HeldChannel, Option<f64>, Option<f32>)>,
     /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
     /// sounding.
     pedal: Vec<u8>,
@@ -727,6 +742,8 @@ impl LoopcraftApp {
             synthetic: Vec::new(),
             synthetic_modifiers: None,
             release_modifiers: false,
+            waiting_input: Vec::new(),
+            late_input: false,
             shots: Vec::new(),
             widget_asks: Vec::new(),
             widgets: Vec::new(),
@@ -736,7 +753,6 @@ impl LoopcraftApp {
             last_clipped: Vec::new(),
             copied: false,
             clipboard_held: egui::Modifiers::NONE,
-            clipboard_waiting: Vec::new(),
             unhinted: Vec::new(),
             last_unhinted: Vec::new(),
             reveal: None,
@@ -780,7 +796,9 @@ impl LoopcraftApp {
             quit: false,
             recording: false,
             lead: LeadIn::None,
-            pass: (false, 0.0),
+            pass: (None, 0.0),
+            recording_move: None,
+            next_lap: Vec::new(),
             held: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
@@ -957,6 +975,31 @@ impl LoopcraftApp {
         }
     }
 
+    /// What of `events` (after the input still waiting) a frame takes: up to and including the
+    /// first pointer-button release. The rest waits for the next frames, so that a batch of input
+    /// with several clicks and drags in it (a slow frame's) is seen one by one, in order, as egui
+    /// tells one click or drag a frame.
+    pub fn pace_input(&mut self, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        self.late_input = self.input_waits();
+        let mut taken = std::mem::take(&mut self.waiting_input);
+        taken.extend(events);
+        if let Some(release) = taken.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })) {
+            self.waiting_input = taken.split_off(release + 1);
+        }
+        taken
+    }
+
+    /// Whether input waits for a frame to take it.
+    pub fn input_waits(&self) -> bool {
+        !self.waiting_input.is_empty()
+    }
+
+    /// Whether this frame takes part of a batch of input that is spread over frames: the view it
+    /// was given on holds still (the playhead turns no page) until the last of it is taken.
+    pub(crate) fn input_batched(&self) -> bool {
+        self.late_input || self.input_waits()
+    }
+
     /// Synthetic input queued by the control channel (the headless harness feeds it itself).
     /// Before egui sees a batch of input: the window system's copy, cut and paste stand for
     /// their keys ([`clipboard_keys`]). Not while a text field has the keyboard (it takes them) or
@@ -968,12 +1011,11 @@ impl LoopcraftApp {
     /// its key, when it sent one) if pointer input or Tab (which may move the keyboard into a
     /// field) comes before it, else up to the pointer input, Tab or gesture after it; the rest
     /// waits for the next frame, where it is looked at afresh (a text field the keyboard came to
-    /// then takes the copy, cut and paste as they came).
+    /// then takes the copy, cut and paste as they came). `events` is a frame's paced input
+    /// ([`Self::pace_input`]), so all pointer input before a gesture is in it or already taken; the
+    /// rest goes back to the front of the input that waits.
     pub fn clipboard_input(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
         use egui::Event;
-        let mut batch = std::mem::take(&mut self.clipboard_waiting);
-        batch.append(events);
-        *events = batch;
         if ctx.text_edit_focused() || self.settings.capture.is_some() {
             return;
         }
@@ -987,7 +1029,8 @@ impl LoopcraftApp {
             moved.into_iter().chain(next).min()
         };
         if let Some(split) = split {
-            self.clipboard_waiting = events.split_off(split);
+            let rest = events.split_off(split);
+            self.waiting_input.splice(0..0, rest);
             ctx.request_repaint();
         }
         let keys = clipboard_keys(events, self.clipboard_held);
@@ -1001,7 +1044,7 @@ impl LoopcraftApp {
             ctx.copy_text(CLIPBOARD_TEXT.into());
         }
         self.clipboard_held = ctx.input(|i| i.modifiers);
-        if !self.clipboard_waiting.is_empty() {
+        if self.input_waits() {
             ctx.request_repaint();
         }
     }
@@ -1152,7 +1195,7 @@ impl LoopcraftApp {
 
     /// The snap grid in ticks: `auto` is the calling editor's own grid.
     pub(crate) fn snap_grid(&self, auto: u32, bar: u32) -> u32 {
-        snap_cell(self.session.view.snap, auto, self.session.project.beat_ticks(), bar)
+        self.session.view.snap.cell(auto, self.session.project.beat_ticks(), bar)
     }
 
     /// Undo-merge key for the drag in progress.
@@ -1218,7 +1261,11 @@ impl LoopcraftApp {
             self.ask("Template name", "", "file.saveAsTemplate", json!({}));
             return;
         }
-        if id == "pattern.set" {
+        // Find next empty names the pattern it found, as Rename does.
+        if id == "pattern.nextEmpty" && self.exec(id, params.clone()).is_none() {
+            return;
+        }
+        if matches!(id, "pattern.set" | "pattern.nextEmpty") {
             let pattern = self.session.pattern;
             let name = self.session.project.patterns.get(pattern).map_or(String::new(), |p| p.name.clone());
             self.ask("Rename pattern", &name, "pattern.set", json!({"pattern": pattern}));
@@ -1618,18 +1665,112 @@ impl LoopcraftApp {
         self.exec("record.pass", event);
     }
 
-    /// Follows the pass of note recording over the playing pattern, so the session knows where
-    /// it begins, wraps and ends: what Blend and Loop record make of that is its business. A
-    /// playhead that went back is taken for a wrap.
+    /// Follows the pass of note recording over the playing pattern or song, so the session knows
+    /// where it begins, wraps and ends: what Blend and Loop record make of that, and where in the
+    /// playlist a take over the song goes, is its business. Song seeks close the interval actually
+    /// played. Switching between pattern and song ends the take and starts another.
     fn record_pass(&mut self) {
-        let (tick, on) = (self.transport.tick, self.recording && self.rolling() && !self.session.song_mode);
+        let tick = self.transport.tick;
+        let on = (self.recording && self.rolling()).then_some(self.session.song_mode);
         let (was, last) = std::mem::replace(&mut self.pass, (on, tick));
-        self.record(match (was, on) {
-            (false, true) => json!({"from": tick}),
-            (true, true) if tick < last => json!({"to": self.session.project.pattern_len(self.session.pattern), "from": 0}),
-            (true, false) => json!({"to": last}),
-            _ => return,
-        });
+        let mut movement = self.recording_move.take();
+        if was.is_some() && was != on {
+            let moved = movement.take();
+            let end = if on.is_some() {
+                // Switching modes seeks to the other timeline. Only the departure belongs to this pass.
+                moved.map_or(last, |m| m.from)
+            } else {
+                if was == Some(true)
+                    && let Some(m) = moved
+                {
+                    self.record_landing(m.from, m.to, m.wrapped);
+                }
+                self.session.with_renderer(|r| r.recording_end.take().or(r.stopped_at).unwrap_or(tick))
+            };
+            self.finish_held(end);
+            self.write_next_lap(None);
+            self.record(json!({"to": end}));
+        }
+        match on {
+            Some(song) if was != on => {
+                let from = if song { self.session.with_renderer(|r| r.recording_start.take()).unwrap_or(tick) } else { tick };
+                self.record(json!({"from": from, "song": song}));
+            }
+            Some(false) if tick < last => {
+                self.record_landing(f64::from(self.session.project.pattern_len(self.session.pattern)), 0.0, true);
+            }
+            _ => {}
+        }
+        if on == Some(true)
+            && let Some(m) = movement
+        {
+            self.record_landing(m.from, m.to, m.wrapped);
+        }
+    }
+
+    fn record_landing(&mut self, departure: f64, arrival: f64, wrapped: bool) {
+        if !self.session.live.recording_pass() {
+            return;
+        }
+        self.finish_held(departure);
+        if !wrapped || !self.session.record.loop_record {
+            self.write_next_lap(None);
+        }
+        self.record(json!({"to": departure, "from": arrival, "seek": !wrapped}));
+        self.write_next_lap(Some(arrival));
+    }
+
+    /// Finish the recorded durations while leaving sounding keys and pedal ownership intact.
+    fn finish_held(&mut self, end: f64) {
+        for i in 0..self.held.len() {
+            let (key, channel, start, vel) = &mut self.held[i];
+            if let Some(start) = start.take() {
+                let (key, channel, vel) = (*key, channel.clone(), *vel);
+                if self.session.live.recording_pass() {
+                    self.record_note(key, channel, start, end, vel);
+                }
+            }
+        }
+    }
+
+    fn write_next_lap(&mut self, from: Option<f64>) {
+        if !self.session.live.recording_pass() {
+            self.next_lap.clear();
+            return;
+        }
+        for (channel, mut note) in std::mem::take(&mut self.next_lap) {
+            if let Some(from) = from {
+                note["start"] = json!(from);
+            }
+            self.record_on_channel(&channel, note);
+        }
+    }
+
+    fn record_on_channel(&mut self, channel: &HeldChannel, mut note: Value) {
+        if let Some(index) = channel.index(&self.session.project) {
+            note["channel"] = json!(index);
+            self.record(note);
+        }
+    }
+
+    fn record_note(&mut self, key: u8, channel: HeldChannel, start: f64, end: f64, vel: Option<f32>) {
+        let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
+        let begin = snap(start as f32 + grid as f32 / 2.0, grid);
+        let len = snap((end - start) as f32 + grid as f32 / 2.0, grid).max(grid);
+        let mut note = json!({"start": begin, "key": key, "len": len, "vel": vel});
+        if self.session.song_mode
+            && let Some((next, boundary)) = self.session.with_renderer(|r| r.song_recording_boundary())
+            && start < f64::from(boundary)
+            && begin >= boundary
+        {
+            let last = (boundary - 1) / grid * grid;
+            note["start"] = json!(last.max(next.unwrap_or(0)));
+            if next.is_some() && self.session.record.loop_record {
+                self.next_lap.push((channel, note));
+                return;
+            }
+        }
+        self.record_on_channel(&channel, note);
     }
 
     /// A key of the typing keyboard or of a MIDI keyboard going down (`on`) or coming up, on the
@@ -1661,7 +1802,8 @@ impl LoopcraftApp {
     }
 
     /// A key going down or up as [`Self::play`] has it, the pedal aside. With Record armed and a
-    /// pattern playing, what is played is written into that pattern, snapped to the grid; what
+    /// pattern or the song playing, what is played is written into the selected pattern (over
+    /// the song, through its clip where the take began: [`Self::record_pass`]), snapped to the grid; what
     /// else a key does while recording (starting a song that waits for input, step edit) is the
     /// engine's `record.key`.
     fn sound(&mut self, note: u8, on: bool, vel: Option<f32>) {
@@ -1671,22 +1813,35 @@ impl LoopcraftApp {
         match (on, self.held.iter().position(|h| h.0 == note)) {
             (true, None) => {
                 let channel = self.session.channel;
+                let Some(ch) = self.session.project.channels.get(channel) else { return };
+                let held = self.session.live.hold_channel(ch.id);
                 self.exec("record.key", key(channel));
-                self.held.push((note, channel, tick, vel));
+                // Playback that started in this frame's input (this key ending a wait for input, an
+                // external clock's Start or Continue, Space) opens the take now, for this note.
+                if self.recording && !self.rolling() {
+                    let (playing, at, lead) = self.session.with_renderer(|r| (r.playing, r.pos_ticks(), r.leading()));
+                    if playing && lead == LeadIn::None {
+                        (self.transport, self.lead) = (Transport { playing, tick: at }, lead);
+                        self.record_pass();
+                    }
+                }
+                // Only into an open take: not one a wrap ended earlier this frame (Loop record off).
+                let start = (self.recording && self.rolling() && self.session.live.recording_pass()).then_some(self.transport.tick);
+                self.held.push((note, held, start, vel));
             }
             (false, Some(at)) => {
                 let (note, channel, start, vel) = self.held.remove(at);
-                self.exec("record.key", key(channel));
-                if self.recording && rolling {
-                    if self.session.song_mode {
-                        self.status = "Recording writes into a pattern: switch to pattern mode (L)".into();
-                        return;
-                    }
-                    // A note held across the loop point ends at the pattern's end.
-                    let end = if tick < start { f64::from(self.session.project.pattern_len(self.session.pattern)) } else { tick };
-                    let begin = snap(start as f32 + grid as f32 / 2.0, grid);
-                    let len = (snap((end - start) as f32 + grid as f32 / 2.0, grid)).max(grid);
-                    self.record(json!({"channel": channel, "start": begin, "key": note, "len": len, "vel": vel}));
+                let Some(index) = channel.index(&self.session.project) else {
+                    self.session.live.release_key();
+                    return;
+                };
+                self.exec("record.key", key(index));
+                if self.recording
+                    && rolling
+                    && self.session.live.recording_pass()
+                    && let Some(start) = start
+                {
+                    self.record_note(note, channel, start, tick, vel);
                 }
             }
             _ => {}
@@ -1767,9 +1922,6 @@ impl LoopcraftApp {
             self.typing_keyboard(ctx);
         }
         self.midi_input();
-        if let Some(host) = self.plugin_host.as_mut() {
-            host.idle();
-        }
     }
 
     /// The computer keyboard as a two-octave piano for the selected channel: Z S X D C… from C5,
@@ -1837,6 +1989,7 @@ impl LoopcraftApp {
         self.heard.spectra.retain(|(insert, slot, _)| windows.contains(&PluginTarget::Effect(*insert, *slot)));
         let record = self.session.with_renderer(|r| {
             r.snapshot(&mut self.heard);
+            self.recording_move = r.take_recording_move();
             r.take_record()
         });
         // The song passed a record marker: recording starts there.
@@ -2135,7 +2288,8 @@ impl LoopcraftApp {
         let lead = match self.lead {
             LeadIn::None => "",
             LeadIn::Count => "Counting in: recording starts after one bar",
-            LeadIn::Input => "Waiting for input: the first note or sound starts recording",
+            LeadIn::Input if self.recording => "Waiting for input: the first note or sound starts recording",
+            LeadIn::Input => "Waiting for input: the first note starts playback",
         };
         let (text, color) = if !self.status.is_empty() {
             (self.status.clone(), t::RECORD())
@@ -2226,9 +2380,17 @@ impl LoopcraftApp {
                 self.exec("transport.play", json!({}));
             }
             let stop = Rect::from_min_max(pos2(play.right(), capsule.top()), capsule.max).shrink(3.0);
-            if widgets::bare_button(self, ui, "transport.stop", stop, Icon::Stop, false, t::TEXT(), "Stop").clicked() {
+            let resp = widgets::bare_button(self, ui, "transport.stop", stop, Icon::Stop, false, t::TEXT(), "Stop: right-click to remember the start position");
+            if resp.clicked() {
                 self.exec("transport.stop", json!({}));
             }
+            let remember = on(self, "options.rememberStart");
+            resp.context_menu(|ui| {
+                let row = widgets::MenuRow::new("Remember start position").mark(widgets::Mark::Tick(remember));
+                if widgets::menu_entry(self, ui, "transport.stop.menu", "rememberStart", "Remember start position", row, true) {
+                    self.exec("options.rememberStart", json!({}));
+                }
+            });
             let recording = self.recording;
             let hint = "Record: typing-keyboard and MIDI notes go into the playing pattern; with Options > Record audio input, the input is recorded into the playlist in song mode";
             let record = row.slot(27.0, 0.0).shrink2(vec2(0.0, 5.0));
@@ -2273,7 +2435,7 @@ impl LoopcraftApp {
         if row.group(&p, "metronome") {
             for (id, glyph, label) in [
                 ("options.metronome", Icon::Metronome, "Metronome"),
-                ("options.startOnInput", Icon::Hourglass, "Start on input: recording waits for the first note or sound"),
+                ("options.startOnInput", Icon::Hourglass, "Start on input: Play waits for the first note (or, recording, a sound)"),
                 ("options.precount", Icon::Stopwatch, "Recording precount: a bar is counted in before recording"),
                 ("options.blendNotes", Icon::Blend, "Blend recorded notes: a new take adds to the notes already there"),
                 ("options.loopRecord", Icon::Loop, "Loop record: the pattern keeps looping while recording"),
@@ -2447,6 +2609,9 @@ impl LoopcraftApp {
         let well = Rect::from_min_max(pos2(row.x + 7.0, y2 + 1.0), pos2(right, y2 + 33.0));
         if well.width() > 60.0 {
             self.hint_bar(&p, well);
+            if !self.status.is_empty() {
+                ui.interact(well, egui::Id::unique("hint.status"), Sense::hover()).on_hover_text(&self.status);
+            }
         }
     }
 
@@ -3033,9 +3198,14 @@ impl eframe::App for LoopcraftApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        self.clipboard_input(ctx, &mut raw_input.events);
-        let events = self.take_synthetic_input();
-        raw_input.events.extend(events);
+        let mut events = std::mem::take(&mut raw_input.events);
+        events.extend(self.take_synthetic_input());
+        let mut events = self.pace_input(events);
+        self.clipboard_input(ctx, &mut events);
+        raw_input.events = events;
+        if self.input_waits() {
+            ctx.request_repaint();
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -3051,6 +3221,11 @@ impl eframe::App for LoopcraftApp {
             return;
         }
         self.begin_frame(ctx);
+        // Here rather than in `ui`, which does not run while the window is hidden: a plugin's
+        // editor that covers it whole still needs its timers and events.
+        if let Some(host) = self.plugin_host.as_mut() {
+            host.idle();
+        }
         self.drain_control(ctx);
         self.collect_screenshots(ctx);
         if !self.synthetic.is_empty() {
@@ -3083,18 +3258,6 @@ impl eframe::App for LoopcraftApp {
     }
 }
 
-/// The snap grid in ticks where a beat is `beat` ticks and a bar `bar`: `auto` is the calling
-/// editor's own grid. (The playlist asks for each stretch of the song with its own signature.)
-pub(crate) fn snap_cell(snap: Snap, auto: u32, beat: u32, bar: u32) -> u32 {
-    match snap {
-        Snap::Auto => auto,
-        Snap::Step => STEP,
-        Snap::Beat => beat,
-        Snap::Bar => bar.max(1),
-        Snap::None => 1,
-    }
-}
-
 /// The settings an editor's own snap picker offers after Main.
 const SNAPS: [Snap; 5] = [Snap::Auto, Snap::Step, Snap::Beat, Snap::Bar, Snap::None];
 
@@ -3116,9 +3279,12 @@ pub(crate) fn snap(tick: f32, grid: u32) -> u32 {
 }
 
 /// Auto scrolling: turns an editor's page (`scroll`, in ticks, `page` of them wide) when the
-/// playhead leaves it, rather than creeping every frame.
-pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32) {
-    if tick < *scroll || tick >= *scroll + page {
+/// playhead leaves it, or with `smooth` on scrolls every frame so the playhead stays mid-page
+/// (from the start until it gets there). Reduce motion turns pages whatever `smooth` says.
+pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32, smooth: bool) {
+    if smooth && t::eases() {
+        *scroll = (tick - page / 2.0).max(0.0);
+    } else if tick < *scroll || tick >= *scroll + page {
         let bar_start = (tick / bar as f32).floor() * bar as f32;
         *scroll = if tick - bar_start < page { bar_start } else { tick };
     }
@@ -3207,13 +3373,17 @@ mod tests {
 
     /// The audio device plays `frames`, and the next frame of the app begins: it sees the
     /// transport and Record as the session has them, and follows the recording pass.
-    fn advance(app: &mut LoopcraftApp, frames: usize) {
-        let (playing, tick, lead) = app.session.with_renderer(|r| {
-            r.render(&mut vec![0.0; frames * 2]);
-            (r.playing, r.pos_ticks(), r.leading())
+    /// Renders `frames` and returns their peak.
+    fn advance(app: &mut LoopcraftApp, frames: usize) -> f32 {
+        let (playing, tick, lead, movement, peak) = app.session.with_renderer(|r| {
+            let mut out = vec![0.0; frames * 2];
+            r.render(&mut out);
+            (r.playing, r.pos_ticks(), r.leading(), r.take_recording_move(), out.iter().fold(0.0f32, |m, s| m.max(s.abs())))
         });
+        app.recording_move = movement;
         (app.transport, app.lead, app.recording) = (Transport { playing, tick }, lead, app.session.live.armed);
         app.record_pass();
+        peak
     }
 
     /// (start, key, len) of the first channel's notes in the first pattern, in order.
@@ -3222,6 +3392,38 @@ mod tests {
         let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
         notes.sort_unstable();
         notes
+    }
+
+    /// A plugin host that counts how often it is given the interface's thread.
+    struct Idles(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl PluginHost for Idles {
+        fn idle(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+
+        fn open_editor(&mut self, _handle: u64, _title: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn editor_open(&self, _handle: u64) -> bool {
+            false
+        }
+
+        fn stopped(&self, _handle: u64) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn plugins_keep_running_while_the_window_is_hidden() {
+        let idles = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut app = LoopcraftApp::new(Session::default()).with_plugin_host(Box::new(Idles(idles.clone())));
+        // What eframe runs for a window that is covered or minimised: `logic`, and no `ui`.
+        let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| {
+            eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        assert!(idles.get() > 0);
     }
 
     #[test]
@@ -3329,6 +3531,19 @@ mod tests {
     fn start_on_input_waits_for_the_first_note_or_sound() {
         let (mut app, dir) = app("start-on-input");
         app.exec("options.startOnInput", json!({}));
+
+        // Unarmed, the first note starts playback and sounds, and the pattern gains nothing.
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 48000);
+        assert!(app.transport.playing && app.transport.tick == 0.0 && app.lead == LeadIn::Input && !app.rolling(), "Play waits unarmed");
+        app.play(60, true, None);
+        let peak = advance(&mut app, 12000);
+        assert!(app.rolling() && app.transport.tick == 48.0 && peak > 0.0, "the note starts the song and sounds: {peak}");
+        app.play(60, false, None);
+        assert!(notes(&app).is_empty());
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+
         app.exec("transport.record", json!({}));
         app.exec("transport.play", json!({}));
         advance(&mut app, 48000);
@@ -3340,6 +3555,16 @@ mod tests {
         assert!(app.rolling() && app.transport.tick == 48.0);
         app.play(60, false, None);
         assert_eq!(notes(&app), [(0, 60, 48)]);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+
+        // Play and a tap whose press and release all arrive in one frame: the tap is recorded too.
+        assert!(!app.transport.playing);
+        app.exec("transport.play", json!({}));
+        app.play(62, true, None);
+        app.play(62, false, None);
+        advance(&mut app, 12000);
+        assert!(app.rolling() && notes(&app).iter().any(|n| n.0 == 0 && n.1 == 62), "{:?}", notes(&app));
         app.exec("transport.stop", json!({}));
         advance(&mut app, 0);
 
@@ -3416,9 +3641,12 @@ mod tests {
         assert_eq!(notes(&app), [(24, 64, STEP)]);
         assert_eq!(app.session.history().0.len(), steps + 1, "the take is one undo step");
 
-        // Cancelling stops and takes all of it back.
+        // Cancelling takes back the whole pass, including a key still held at Stop.
+        app.play(69, true, None);
+        advance(&mut app, 6000);
         app.invoke("transport.cancelRecording");
         advance(&mut app, 0);
+        app.play(69, false, None);
         assert!(notes(&app) == [(0, 59, STEP)] && !app.transport.playing && app.recording);
 
         // Loop record off: the first wrap ends the recording, and the song plays on.
@@ -3450,6 +3678,490 @@ mod tests {
         app.record_audio();
         let files = std::fs::read_dir(dir.join("recordings")).map_or(0, Iterator::count);
         assert!(app.take.is_none() && app.session.project.channels.len() == channels && app.session.project.clips.is_empty() && files == 0);
+    }
+
+    #[test]
+    fn a_take_over_the_song_lands_where_playback_began_and_grows_a_clip_placed_there() {
+        let (mut app, _) = app("song-take");
+        app.exec("pattern.length", json!({"bars": 1}));
+        let bar = app.session.project.bar_ticks();
+        let clips = |app: &LoopcraftApp| app.session.project.clips.iter().map(|c| (c.track, c.start, c.len)).collect::<Vec<_>>();
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({}));
+        let steps = app.session.history().0.len();
+        // One bar is 96000 frames: from bar 3, a note at its start and one at the start of bar 4.
+        let perform = |app: &mut LoopcraftApp| {
+            app.exec("transport.seek", json!({"tick": 2 * bar}));
+            app.exec("transport.play", json!({}));
+            advance(app, 1000);
+            app.play(60, true, None);
+            advance(app, 12000);
+            app.play(60, false, None);
+            advance(app, 84000);
+            app.play(62, true, None);
+            advance(app, 24000);
+            app.play(62, false, None);
+            advance(app, 84000);
+            assert!(app.transport.playing && app.transport.tick > f64::from(4 * bar), "the song plays on past its end while recording");
+            app.exec("transport.stop", json!({}));
+            advance(app, 0);
+        };
+        perform(&mut app);
+        assert_eq!(notes(&app), [(0, 60, 48), (bar, 62, BEAT)], "at their places from where playback began");
+        assert_eq!(clips(&app), [(0, 2 * bar, bar + BEAT)]);
+        assert_eq!(app.session.history().0.len(), steps + 1);
+
+        // Replayed, the song sounds from bar 3 on and not before.
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.seek", json!({"tick": 0}));
+        app.exec("transport.play", json!({}));
+        let peak = |app: &mut LoopcraftApp, frames: usize| {
+            app.session.with_renderer(|r| {
+                let mut out = vec![0.0; frames * 2];
+                r.render(&mut out);
+                out.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+            })
+        };
+        assert_eq!(peak(&mut app, 2 * 96000 - 4800), 0.0);
+        assert!(peak(&mut app, 24000) > 0.01, "the first note sounds at bar 3");
+        peak(&mut app, 96000 - 19200);
+        assert!(peak(&mut app, 12000) > 0.01, "the note beyond the fixed pattern length sounds at bar 4");
+        app.exec("transport.stop", json!({}));
+
+        app.exec("edit.undo", json!({}));
+        assert!(notes(&app).is_empty() && clips(&app).is_empty(), "one undo takes the take back");
+
+        // An empty clip prepared on a chosen track is recorded into and grows, with no second clip.
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("playlist.addClip", json!({"track": 4, "start": 2 * bar}));
+        perform(&mut app);
+        assert_eq!(notes(&app), [(0, 60, 48), (bar, 62, BEAT)]);
+        assert_eq!(clips(&app), [(4, 2 * bar, bar + BEAT)]);
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.seek", json!({"tick": 3 * bar}));
+        app.exec("transport.play", json!({}));
+        assert!(peak(&mut app, 12000) > 0.01);
+    }
+
+    #[test]
+    fn stopping_commits_held_and_sustained_notes_once() {
+        let (mut app, _) = app("held-take");
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({}));
+        app.exec("options.startOnInput", json!({}));
+        app.exec("transport.seek", json!({"tick": 768}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        app.play(60, true, None);
+        advance(&mut app, 6000);
+        app.pedal(0, true);
+        app.play(60, false, None);
+        app.play(64, true, None);
+        // Stop between UI frames, while the audio clock has advanced another step.
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 12000]));
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(app.session.project.clips[0].start, 768);
+        assert_eq!(notes(&app), [(0, 60, 2 * STEP), (STEP, 64, STEP)]);
+        app.pedal(0, false);
+        app.play(64, false, None);
+        app.exec("edit.undo", json!({}));
+        assert!(notes(&app).is_empty() && app.session.project.clips.is_empty());
+    }
+
+    #[test]
+    fn punching_out_past_the_last_clip_finishes_the_note_before_playback_wraps() {
+        let (mut app, _) = app("punch-out-held");
+        let bar = app.session.project.bar_ticks();
+        app.exec("pattern.length", json!({"bars": 1}));
+        app.exec("playlist.addClip", json!({"start": 0, "len": bar}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 2 * 120000]));
+        app.exec("transport.record", json!({"on": false}));
+        advance(&mut app, 1000);
+        assert!(app.transport.playing && app.transport.tick < f64::from(bar));
+        assert_eq!(notes(&app), [(0, 60, bar + BEAT)]);
+        assert_eq!(app.session.project.clips[0].len, bar + BEAT);
+        app.play(60, false, None);
+        assert_eq!(notes(&app).len(), 1);
+    }
+
+    #[test]
+    fn held_keys_follow_their_channel_through_a_rack_move() {
+        let (mut app, _) = app("held-rack-move");
+        app.exec("channel.add", json!({"kind": "triple-osc", "at": 0})).unwrap();
+        let id = app.session.project.channels[0].id;
+        app.exec("note.add", json!({"channel": 1, "key": 70, "start": 0}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        app.play(64, true, None);
+        app.exec("channel.moveDown", json!({"channel": 0}));
+        advance(&mut app, 6000);
+        assert_eq!(app.session.with_renderer(|r| r.voice_count()), 2);
+        app.play(60, false, None);
+        advance(&mut app, 48000);
+        assert!(app.transport.playing);
+        assert_eq!(app.session.with_renderer(|r| r.voice_count()), 1, "only the still-held key sounds before Stop");
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        app.play(64, false, None);
+        assert_eq!(app.session.project.channels[1].id, id);
+        assert_eq!(app.session.project.patterns[0].notes[&id].iter().map(|n| n.key).collect::<Vec<_>>(), [60, 64]);
+        assert_eq!(notes(&app), [(0, 70, STEP)]);
+    }
+
+    #[test]
+    fn a_removed_held_channel_cannot_record_into_its_replacement() {
+        let (mut app, _) = app("held-channel-removed");
+        let last = app.session.project.channels.len() - 1;
+        app.exec("channel.select", json!({"channel": last}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        app.exec("channel.remove", json!({"channel": last})).unwrap();
+        app.exec("channel.add", json!({})).unwrap();
+        app.exec("note.add", json!({"channel": last, "key": 70, "start": 0})).unwrap();
+        advance(&mut app, 6000);
+        app.play(60, false, None);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        let id = app.session.project.channels[last].id;
+        assert_eq!(app.session.project.patterns[0].notes[&id].iter().map(|n| n.key).collect::<Vec<_>>(), [70]);
+        assert!(app.session.project.clips.is_empty());
+    }
+
+    #[test]
+    fn opening_a_project_discards_the_previous_held_take() {
+        let (mut app, dir) = app("held-project-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("other.loopproj");
+        app.exec("note.add", json!({"key": 70, "start": 0})).unwrap();
+        app.exec("playlist.addClip", json!({"start": 0})).unwrap();
+        app.exec("file.saveAs", json!({"path": path})).unwrap();
+        let clips = app.session.project.clips.clone();
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        app.play(60, true, None);
+        advance(&mut app, 6000);
+        app.exec("file.open", json!({"path": path})).unwrap();
+        advance(&mut app, 0);
+        app.play(60, false, None);
+        assert_eq!(notes(&app), [(0, 70, STEP)]);
+        assert_eq!(app.session.project.clips, clips);
+        assert!(!app.session.live.recording_pass() && !app.session.live.armed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_trimmed_song_clip_records_and_replays_after_a_count_in() {
+        let (mut app, _) = app("trimmed-take");
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("playlist.addClip", json!({"start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "offset": BEAT}));
+        app.exec("options.precount", json!({}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 97000);
+        app.play(60, true, None);
+        advance(&mut app, 6000);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        app.play(60, false, None);
+        assert_eq!(notes(&app), [(BEAT, 60, STEP)]);
+        assert_eq!(app.session.project.clips.len(), 1);
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.play", json!({}));
+        let mut out = vec![0.0; 12000];
+        app.session.with_renderer(|r| r.render(&mut out));
+        assert!(out.iter().any(|s| s.abs() > 0.01));
+    }
+
+    #[test]
+    fn a_backward_seek_closes_held_notes_at_departure_and_preserves_unplayed_notes() {
+        let (mut app, _) = app("seek-take");
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("playlist.addClip", json!({"start": 0, "len": 1536}));
+        app.exec("note.add", json!({"start": 1152, "key": 70}));
+        app.exec("transport.loop", json!({"start": 0, "end": 1536}));
+        app.exec("options.loopRecord", json!({"on": false}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 240 * 250);
+        app.play(60, true, None);
+        // The seek is issued between UI frames, after the device has played up to tick 384.
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 2 * 144 * 250]));
+        app.exec("transport.seek", json!({"tick": 96}));
+        advance(&mut app, 24 * 250);
+        assert!(app.session.live.recording_pass());
+        app.play(60, false, None);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(notes(&app), [(240, 60, 144), (1152, 70, STEP)]);
+        app.exec("edit.undo", json!({}));
+        assert_eq!(notes(&app), [(1152, 70, STEP)]);
+    }
+
+    #[test]
+    fn notes_snapped_to_a_song_boundary_sound_on_replay() {
+        for (looping, cross_boundary) in [(true, true), (false, true), (true, false)] {
+            let (mut app, _) = app("boundary-note");
+            app.exec("transport.mode", json!({"mode": "song"}));
+            if looping {
+                app.exec("transport.loop", json!({"start": 96, "end": 1536}));
+            } else {
+                app.exec("marker.add", json!({"tick": 1536, "kind": "end"}));
+                app.session.with_renderer(|r| r.looping = false);
+            }
+            app.exec("options.blendNotes", json!({"on": false}));
+            app.exec("transport.record", json!({}));
+            app.exec("transport.seek", json!({"tick": 768}));
+            app.exec("transport.play", json!({}));
+            advance(&mut app, (1532 - 768) * 250);
+            // One key released before the boundary, the other still held when it is crossed.
+            app.play(60, true, None);
+            app.play(60, false, None);
+            app.play(64, true, None);
+            if cross_boundary {
+                advance(&mut app, 32 * 250);
+            }
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            app.play(64, false, None);
+            app.exec("transport.record", json!({"on": false}));
+            app.exec("transport.clearLoop", json!({}));
+            let at = if looping && cross_boundary { 96 } else { 1536 - STEP };
+            let clip = app.session.project.clips.iter().find(|c| (c.start..c.end()).contains(&at)).unwrap();
+            let start = at - clip.start + clip.offset;
+            assert_eq!(notes(&app), [(start, 60, STEP), (start, 64, STEP)]);
+            app.exec("transport.seek", json!({"tick": at}));
+            app.exec("transport.play", json!({}));
+            let mut out = vec![0.0; 2 * 250 * STEP as usize];
+            app.session.with_renderer(|r| r.render(&mut out));
+            assert!(out.iter().any(|s| s.abs() > 0.01));
+        }
+    }
+
+    #[test]
+    fn armed_playback_extends_content_but_obeys_the_end_marker() {
+        let (mut app, _) = app("end-marker");
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("playlist.addClip", json!({"start": 0, "len": STEP}));
+        app.exec("marker.add", json!({"tick": 2 * STEP, "kind": "end"}));
+        app.exec("transport.record", json!({}));
+        app.session.with_renderer(|r| r.looping = false);
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 9000);
+        assert!(app.transport.playing && app.transport.tick > f64::from(STEP));
+        advance(&mut app, 9000);
+        assert!(!app.transport.playing && app.transport.tick == f64::from(2 * STEP));
+    }
+
+    #[test]
+    fn recording_audio_alone_leaves_the_notes_under_the_playhead() {
+        // An input that opens, one that does not, and none at all (the web) after a count-in.
+        for (input, precount) in [(Some(true), false), (Some(false), false), (None, true)] {
+            let (app, dir) = app("audio-only");
+            let mut app = match input {
+                Some(opens) => app.with_audio_recorder(Box::new(Input(opens, Default::default(), None))),
+                None => app,
+            };
+            app.exec("note.add", json!({"key": 60, "start": 0}));
+            app.exec("playlist.addClip", json!({"start": 0}));
+            app.exec("options.blendNotes", json!({"on": false}));
+            app.exec("options.precount", json!({"on": precount}));
+            app.exec("tools.recordAudio", json!({}));
+            // Frame by frame, through any count-in bar and half a bar into the song.
+            for frames in [0, 48000, 48000, 48000] {
+                advance(&mut app, frames);
+                app.record_audio();
+            }
+            assert!(app.rolling() && app.session.live.recording_pass() && app.take.is_some() == (input == Some(true)), "{input:?}");
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            app.record_audio();
+            assert_eq!(notes(&app), [(0, 60, STEP)], "input: {input:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn recording_automation_alone_leaves_the_notes_under_the_playhead() {
+        let (mut app, _) = app("automation-only");
+        app.exec("note.add", json!({"key": 60, "start": 0}));
+        app.exec("playlist.addClip", json!({"start": 0}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        for volume in [0.3, 0.9] {
+            advance(&mut app, 12000);
+            app.exec("channel.set", json!({"channel": 0, "volume": volume, "drag": "fader"}));
+        }
+        advance(&mut app, 12000);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert!(app.session.project.automation.first().is_some_and(|a| a.points.len() > 1), "the fader's moves are written");
+        assert_eq!(notes(&app), [(0, 60, STEP)]);
+    }
+
+    #[test]
+    fn a_short_note_that_starts_a_waiting_song_is_recorded_where_it_began() {
+        let (mut app, _) = app("start-on-input-short");
+        let bar = app.session.project.bar_ticks();
+        app.exec("pattern.length", json!({"bars": 1}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("options.startOnInput", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        assert_eq!(app.lead, LeadIn::Input);
+        // Down and up in the same poll of the MIDI input, before the next frame.
+        app.play(60, true, None);
+        app.play(60, false, None);
+        advance(&mut app, 12000);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(notes(&app), [(0, 60, STEP)]);
+        assert_eq!(app.session.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [2 * bar]);
+
+        app.exec("transport.record", json!({"on": false}));
+        // Unarmed, Start on input would hold Play again: the replay is to start at once.
+        app.exec("options.startOnInput", json!({"on": false}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        app.exec("transport.play", json!({}));
+        let mut out = vec![0.0; 2 * 6000];
+        app.session.with_renderer(|r| r.render(&mut out));
+        assert!(out.iter().any(|s| s.abs() > 0.01), "it sounds where the song began");
+    }
+
+    /// A MIDI input that hands over everything the test queued in one poll, sync messages too.
+    struct Queued(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>);
+
+    impl midi::MidiInputHost for Queued {
+        fn ports(&self) -> Vec<String> {
+            vec!["In".into()]
+        }
+
+        fn open(&mut self, _: &std::collections::BTreeSet<String>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<(Arc<str>, midi::MidiEvent)> {
+            self.0.borrow_mut().drain(..).filter_map(|m| Some((Arc::from("In"), midi::MidiEvent::parse_at(&m, 0)?))).collect()
+        }
+    }
+
+    #[test]
+    fn a_note_in_the_poll_that_starts_the_song_is_recorded() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (app, _) = app("clock-continue");
+        let mut app = app.with_midi_input(Box::new(Queued(queued.clone())));
+        let bar = app.session.project.bar_ticks();
+        app.exec("pattern.length", json!({"bars": 1}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.midiClockIn", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        advance(&mut app, 0);
+        let before = app.session.project.clone();
+        // Continue and the first key arrive together, before any frame has seen the song playing.
+        queued.borrow_mut().extend([vec![0xFB], vec![0x90, 60, 100]]);
+        app.midi_input();
+        advance(&mut app, 12000);
+        queued.borrow_mut().push(vec![0x80, 60, 0]);
+        app.midi_input();
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(notes(&app), [(0, 60, 2 * STEP)]);
+        assert_eq!(app.session.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [2 * bar]);
+
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        app.exec("transport.play", json!({}));
+        let mut out = vec![0.0; 2 * 6000];
+        app.session.with_renderer(|r| r.render(&mut out));
+        assert!(out.iter().any(|s| s.abs() > 0.01), "it sounds where the song continued");
+        app.exec("transport.stop", json!({}));
+        app.exec("edit.undo", json!({}));
+        assert_eq!(app.session.project, before);
+    }
+
+    #[test]
+    fn a_seek_during_the_lead_in_moves_where_the_take_begins() {
+        for precount in [false, true] {
+            let (mut app, _) = app("lead-in-seek");
+            let bar = app.session.project.bar_ticks();
+            app.exec("pattern.length", json!({"bars": 1}));
+            app.exec("note.add", json!({"key": 70, "start": 300}));
+            app.exec("playlist.addClip", json!({"start": 0}));
+            // A short clip prepared at bar 3, which the take is to grow.
+            app.exec("playlist.addClip", json!({"track": 3, "start": 2 * bar, "len": 48}));
+            app.exec("transport.mode", json!({"mode": "song"}));
+            app.exec("options.blendNotes", json!({"on": false}));
+            app.exec(if precount { "options.precount" } else { "options.startOnInput" }, json!({"on": true}));
+            app.exec("transport.record", json!({"on": true}));
+            let before = app.session.project.clone();
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 1000);
+            app.exec("transport.seek", json!({"tick": 2 * bar}));
+            advance(&mut app, 1000);
+            assert!(app.lead != LeadIn::None && !app.session.live.recording_pass());
+            if precount {
+                // Through what is left of the count bar.
+                advance(&mut app, 96000);
+            }
+            app.play(60, true, None);
+            app.play(60, false, None);
+            advance(&mut app, 12000);
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            assert_eq!(notes(&app), [(0, 60, STEP), (300, 70, STEP)], "precount: {precount}");
+            let clips: Vec<_> = app.session.project.clips.iter().map(|c| (c.track, c.start, c.len)).collect();
+            assert_eq!(clips, [(0, 0, bar), (3, 2 * bar, bar)], "precount: {precount}");
+            app.exec("edit.undo", json!({}));
+            assert_eq!(app.session.project, before);
+        }
+    }
+
+    #[test]
+    fn a_short_note_after_the_wrap_that_ends_the_take_is_not_written() {
+        let (mut app, _) = app("wrap-ended-take");
+        let bar = app.session.project.bar_ticks();
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.loop", json!({"start": 0, "end": bar}));
+        app.exec("options.loopRecord", json!({"on": false}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        // The frame that sees the wrap ends the take, and the keys of its MIDI poll come after.
+        advance(&mut app, bar as usize * 250 + 1000);
+        assert!(app.recording && !app.session.live.recording_pass());
+        app.play(60, true, None);
+        app.play(60, false, None);
+        advance(&mut app, 6000);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert!(app.session.project.patterns.iter().all(|p| p.notes.values().all(Vec::is_empty)));
+        assert!(app.session.project.clips.is_empty());
     }
 
     /// Record armed, the option on, and the transport as given: one frame of the recording logic.
