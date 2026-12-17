@@ -518,8 +518,9 @@ fn a_count_in_comes_before_the_take_and_loop_record_replaces_lap_by_lap() {
 fn step_entry_writes_typed_notes_at_the_cursor_while_the_song_stands() {
     let mut rig = rig(bare());
     rig.run("options.stepEdit", json!({"on": true}));
-    rig.click("snap");
-    rig.click("snap");
+    for _ in 0..3 {
+        rig.click("snap");
+    }
     assert_eq!(rig.app().session.view.snap, loopcraft_engine::views::Snap::Beat);
     rig.key("Z");
     assert!(notes(&rig).is_empty(), "only with Record armed");

@@ -44,7 +44,7 @@ Any kind of clip can go on any track.
 | Paint | Drag to lay copies of the selected pattern end to end along a track |
 | Delete | Click or drag over clips to remove them |
 | Mute | Click a clip to mute or unmute it |
-| Slice | Click a clip to cut it in two at the grid |
+| Slice | Click a clip to cut it in two at the grid. Drag up or down across lanes to cut every clip you cross (and no other clip of its group) at the grid line nearest where you let go; <kbd>Esc</kbd> calls the stroke off. The cuts undo together |
 | Select | Drag a box around clips, click one to pick it, drag the selection to move it |
 
 With any tool:
@@ -68,6 +68,13 @@ With any tool:
   the playlist's snap on its own, so with Step snap clips at ticks 22 and 50 land at 24 and 48.
   Lengths, offsets and tracks stay; with snap set to (none) nothing moves. It works with the pointer
   over the playlist or while the playlist's grid has the keyboard.
+
+A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
+that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
+left of a note it starts inside, from the clip's start. When playback runs through both pieces
+of a slice, the note rings across the cut. Starting playback or a range export at the cut plays
+the remaining part of the note, and an *As heard* MIDI export of the song writes it as a note from
+the clip's start. The choice is kept with the project.
 
 ## The clip menu
 

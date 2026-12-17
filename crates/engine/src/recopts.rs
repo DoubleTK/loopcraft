@@ -1,6 +1,6 @@
 //! Recording options and the recording in progress: the Options-menu switches (count-in, start on
-//! input, blend, loop record, step edit, auto scrolling), the pass over a pattern that played notes
-//! are recorded in, step recording, and the score log of what was played lately.
+//! input, blend, loop record, step edit, auto and smooth scrolling), the pass over a pattern that
+//! played notes are recorded in, step recording, and the score log of what was played lately.
 //!
 //! A frontend arms Record (`transport.record`), sends every key of the typing keyboard and of its
 //! MIDI inputs through `record.key`, and while a pattern plays with Record armed reports the pass
@@ -38,11 +38,11 @@ pub const COMMANDS: &[Command] = &[
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
     cmd("options.rememberStart", "Remember start position", "Options/Remember start position", "", ON, |s, p| option(s, p, |o| &mut o.remember_start)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
+    cmd("options.smoothScroll", "Smooth scrolling", "Options/Smooth scrolling", "", ON, |s, p| option(s, p, |o| &mut o.smooth_scroll)),
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
-    cmd("transport.record", "Record", "", "Shift+R", ON, |s, p| {
-        s.live.armed = flag(p, "on").unwrap_or(!s.live.armed);
-        Ok(json!({"on": s.live.armed}))
-    }),
+    cmd("options.playOnRecord", "Record starts playback", "Options/Record starts playback", "", ON, |s, p| option(s, p, |o| &mut o.play_on_record)),
+    cmd("options.disarmOnStop", "Stop disarms Record", "Options/Stop disarms Record", "", ON, |s, p| option(s, p, |o| &mut o.disarm_on_stop)),
+    cmd("transport.record", "Record", "", "Shift+R", "on? (toggles when omitted), play? (false: arming never starts the song)", arm),
     no_history(cmd("transport.cancelRecording", "Cancel recording", "Tools/Macros/Cancel recording", "", "", cancel)),
     cmd("tools.recordAudio", "One-click audio recording", "Tools/One-click audio recording", "", "", one_click),
     cmd(
@@ -97,6 +97,8 @@ pub struct RecordOptions {
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
     pub auto_scroll: bool,
+    /// Following scrolls on every frame, the playhead held mid-window; off, a page at a time.
+    pub smooth_scroll: bool,
     /// With Record armed and the song playing, a parameter that is moved writes its automation clip
     /// (see [`crate::autoedit`]).
     pub record_automation: bool,
@@ -105,6 +107,10 @@ pub struct RecordOptions {
     /// Stop goes back to the song position last set (a click on the ruler), not to the start, so
     /// every take starts there.
     pub remember_start: bool,
+    /// Arming Record with the song stopped also starts it.
+    pub play_on_record: bool,
+    /// Stop lets go of Record.
+    pub disarm_on_stop: bool,
 }
 
 impl Default for RecordOptions {
@@ -116,9 +122,12 @@ impl Default for RecordOptions {
             loop_record: true,
             step_edit: false,
             auto_scroll: true,
+            smooth_scroll: false,
             record_automation: false,
             punch: false,
             remember_start: false,
+            play_on_record: false,
+            disarm_on_stop: false,
         }
     }
 }
@@ -344,6 +353,20 @@ impl Live {
     }
 }
 
+/// Arms or disarms Record. Arming it with the song stopped starts the song when Record starts
+/// playback, unless `play` is false (a record marker arms Record and must not restart a stopped song).
+fn arm(s: &mut Session, p: &Value) -> Result<Value> {
+    let was = s.live.armed;
+    s.live.armed = flag(p, "on").unwrap_or(!was);
+    let play = s.record.play_on_record && flag(p, "play").unwrap_or(true);
+    if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
+        // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
+        s.sync();
+        core(s, "transport.play", &json!({}))?;
+    }
+    Ok(json!({"on": s.live.armed}))
+}
+
 fn option(s: &mut Session, p: &Value, pick: fn(&mut RecordOptions) -> &mut bool) -> Result<Value> {
     let on = pick(&mut s.record);
     *on = flag(p, "on").unwrap_or(!*on);
@@ -365,8 +388,8 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A key of the typing keyboard or of a MIDI keyboard going down or coming up: it sounds, the
-/// score log remembers it, and with Record armed it starts a song that waits for input, or (step
-/// edit, the song stopped) is written at the step cursor. Keys held together share a step.
+/// score log remembers it, it starts a song that waits for input, and with Record armed (step
+/// edit, the song stopped) it is written at the step cursor. Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "on").unwrap_or(true);
     core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
@@ -385,16 +408,14 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
             pass.channel = None;
             pass.played.insert(ch.id);
         }
-        if s.live.armed {
-            let playing = s.with_renderer(|r| {
-                r.go();
-                r.playing
-            });
-            if s.record.step_edit && !playing {
-                let grid = step_grid(p);
-                core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
-                s.live.stepped = Some(grid);
-            }
+        let playing = s.with_renderer(|r| {
+            r.go();
+            r.playing
+        });
+        if s.live.armed && s.record.step_edit && !playing {
+            let grid = step_grid(p);
+            core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
+            s.live.stepped = Some(grid);
         }
     }
     Ok(json!({"step": s.live.step}))
@@ -566,10 +587,11 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// What Play starts with: nothing unless Record is armed; then the wait for input, else the count-in.
+    /// What Play starts with: the wait for input when it is on, armed or not; else the count-in
+    /// with Record armed; else nothing.
     pub(crate) fn lead_in(&self) -> LeadIn {
         match (self.live.armed, self.record.start_on_input, self.record.precount) {
-            (true, true, _) => LeadIn::Input,
+            (_, true, _) => LeadIn::Input,
             (true, false, true) => LeadIn::Count,
             _ => LeadIn::None,
         }
@@ -586,12 +608,16 @@ impl Session {
             "options.stepEdit" => o.step_edit,
             "options.loopRecord" => o.loop_record,
             "options.autoScroll" => o.auto_scroll,
+            "options.smoothScroll" => o.smooth_scroll,
             "options.recordAutomation" => o.record_automation,
             "options.punch" => o.punch,
             "options.rememberStart" => o.remember_start,
+            "options.playOnRecord" => o.play_on_record,
+            "options.disarmOnStop" => o.disarm_on_stop,
             "options.monitorInput" => self.monitor_input,
             "options.metronome" => self.metronome,
             "options.typingKeyboard" => self.typing_keyboard,
+            "options.playCutNotes" => self.project.play_cut_notes,
             "options.recordAudio" => self.record_audio,
             "perform.toggle" => self.perform.on,
             "script.record" => self.scripts.recording().is_some(),
@@ -659,7 +685,10 @@ mod tests {
             ("options.stepEdit", "step_edit", false),
             ("options.loopRecord", "loop_record", true),
             ("options.autoScroll", "auto_scroll", true),
+            ("options.smoothScroll", "smooth_scroll", false),
             ("options.rememberStart", "remember_start", false),
+            ("options.playOnRecord", "play_on_record", false),
+            ("options.disarmOnStop", "disarm_on_stop", false),
         ] {
             assert_eq!((s.checked(id), &s.inspect()["options"][name]), (Some(default), &json!(default)), "{id}");
             assert_eq!(run(&mut s, id, json!({}))["on"], !default);
@@ -668,7 +697,7 @@ mod tests {
         }
         assert!(s.checked("file.save").is_none() && s.checked("options.metronome") == Some(false) && !s.can_undo() && !s.dirty);
 
-        // Play counts in or waits only with Record armed; the wait wins over the count.
+        // Play counts in only with Record armed; the wait wins over the count.
         let lead_in = |s: &Session| s.with_renderer(|r| (r.lead_in, r.leading()));
         run(&mut s, "options.precount", json!({}));
         run(&mut s, "transport.play", json!({}));
@@ -686,8 +715,18 @@ mod tests {
         assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
         run(&mut s, "record.key", json!({"key": 60}));
         assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)), "the first note starts the song");
+        run(&mut s, "transport.stop", json!({}));
+
+        // Unarmed, the wait still holds Play, and the note that ends it is heard but not written.
         run(&mut s, "transport.record", json!({"on": false}));
-        assert_eq!(lead_in(&s).0, LeadIn::None);
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
+        run(&mut s, "record.key", json!({"key": 60}));
+        assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)));
+        assert!(notes(&s).is_empty());
+        run(&mut s, "transport.stop", json!({}));
+        run(&mut s, "options.startOnInput", json!({"on": false}));
+        assert_eq!(lead_in(&s).0, LeadIn::None, "unarmed, the count-in does not hold Play");
     }
 
     #[test]
@@ -1196,6 +1235,40 @@ mod tests {
         assert_eq!(s.live.log.len(), LOG_NOTES);
         run(&mut s, "record.key", json!({"key": 60, "seconds": LOG_SECS + 1.0005}));
         assert_eq!(s.live.log.len(), LOG_NOTES - 990, "the notes of the first second went: they are older than the window");
+    }
+
+    #[test]
+    fn record_can_start_the_song_and_stop_can_disarm_it() {
+        let mut s = Session::default();
+        let playing = |s: &Session| s.with_renderer(|r| r.playing);
+        run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "options.playOnRecord", json!({"on": true}));
+        run(&mut s, "options.disarmOnStop", json!({"on": true}));
+        for (disarms, key) in [(true, 64), (false, 67)] {
+            run(&mut s, "options.disarmOnStop", json!({"on": disarms}));
+            assert_eq!(run(&mut s, "transport.record", json!({}))["on"], true);
+            assert!(playing(&s) && !s.song_mode, "Record started the pattern");
+            take(&mut s, json!({"from": 0}));
+            take(&mut s, json!({"key": key, "start": 0}));
+            run(&mut s, "transport.stop", json!({}));
+            take(&mut s, json!({"to": 96}));
+            assert_eq!(s.live.armed, !disarms, "disarm on stop: {disarms}");
+            run(&mut s, "transport.record", json!({"on": false}));
+        }
+        assert_eq!((s.pattern, notes(&s)), (1, vec![(0, 64, 24), (0, 67, 24)]), "both phrases are in the selected pattern");
+
+        // Off, Record only arms; on, arming again what is armed starts nothing.
+        run(&mut s, "options.playOnRecord", json!({"on": false}));
+        run(&mut s, "transport.record", json!({}));
+        assert!(!playing(&s) && s.live.armed);
+        run(&mut s, "options.playOnRecord", json!({"on": true}));
+        run(&mut s, "transport.record", json!({"on": true}));
+        assert!(!playing(&s) && s.live.armed);
+        // A record marker only arms.
+        run(&mut s, "transport.record", json!({"on": false}));
+        run(&mut s, "transport.record", json!({"on": true, "play": false}));
+        assert!(!playing(&s) && s.live.armed);
     }
 
     #[test]

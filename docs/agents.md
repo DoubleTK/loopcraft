@@ -32,6 +32,18 @@ A first session usually goes: `commands` → a few `execute` calls → `inspect`
 
 ## Command line
 
+`loopcraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
+(command-line conventions), and `loopcraft-cli --help` and `<subcommand> --help` are the reference for every flag; this page
+shows what they are for. Exit status: 0 success, 1 a command failed, 2 a usage error (an unknown or repeated flag, a bad
+value, flags that conflict or that the mode doesn't use, all checked before any file is touched), and 128 plus the signal
+number when a signal ends the process. Errors are `error: <message>` on stderr. `--version`/`-V` work on every subcommand.
+`--json` is on `commands`, the one text listing a program would read. The CLI reads no environment variables. A `run --save`
+or `convert` that would replace the file it read needs `--in-place`; `render` never replaces its project.
+
+The Linux packages (deb, rpm and tar.gz) and the FreeBSD package install `loopcraft-cli`'s man pages and its bash,
+zsh and fish completions. The macOS and Windows downloads do not carry them (RFC-0018 leaves those platforms out of scope).
+The ast-grep scan of RFC-0018 section 3 is not switched on yet.
+
 ```bash
 loopcraft-cli run -c 'channel.step {"channel": 0, "step": 0}' -c 'transport.tempo {"bpm": 140}' --save beat
 ```
@@ -205,8 +217,8 @@ them: `jobs.<id>` and `jobs.<id>.cancel` while one runs, then `jobs.done.<id>`,
 `jobs.done.<id>.dismiss`. The question asked when a project is closed under a render has
 `confirm.wait`, `confirm.canceljob` and `confirm.keepworking`.
 
-`loopcraft-cli` with no arguments prints every subcommand: `commands`, `info`, `run`, `render`,
-`convert`, `mcp`, `control`.
+`loopcraft-cli --help` lists every subcommand: `commands`, `info`, `run`, `render`, `convert`, `mcp`, `control`.
+With no arguments it prints that help on stderr and exits 2.
 
 ### Time signature and tempo along the song
 
@@ -355,8 +367,8 @@ without `--bridge`) has no window and is not affected.
   (`floating`), the snap setting (`snap`), and the piano roll's tool, highlighted scale, root and
   ghost switch (`piano`). `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
   it follows the toolbar's; their boxes are `piano.snap` and `playlist.snap` (items `<id>.0`, Main,
-  to `<id>.5`, none). Execute the command with the same id and a `snap` parameter of `auto`
-  (Line), `step`, `beat`, `bar`, `none` or `null` (Main).
+  to `<id>.5`, none, then `<id>.6`, Half beat). Execute the command with the same id and a `snap` parameter of `auto`
+  (Line), `step`, `halfbeat`, `beat`, `bar`, `none` or `null` (Main).
 - `engine.inspect` → `monitor` has what the top bar's load well shows: `load` and `peak` (the
   audio thread's share of its time, 1 = all of it), `memory_mb` (the app's resident memory where
   the platform lets the standard library read it, Linux and Android; `null` elsewhere),
@@ -402,8 +414,10 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
 - `options.monitorInput`; `options.set` with `monitor_track`, `input_channel`, `input_stereo`,
   `mono_files` and `record_offset_ms` (positive moves takes earlier, on top of the latency the
   devices report).
-- A MIDI keyboard's touch, without one: `options.velocity {port, curve?, amount?}` sets a port's
-  velocity curve (`linear`, `soft`, `hard` or `fixed`; kept as `midi_velocity` in `options.get`);
+- A MIDI keyboard's touch, without one: `options.velocity {port, curve?, amount?, points?}` sets a port's
+  velocity curve (`linear`, `soft`, `hard`, `fixed` or `custom`; kept as `midi_velocity` in `options.get`).
+  `points` (`[[struck, played], …]`, MIDI velocities 0–127) are what `custom` runs through, and
+  given alone they make the curve custom: `{"port": "Keys", "points": [[32, 48], [96, 88]]}`;
   `channel.bend {channel?, amount}` moves the pitch wheel (-1 to 1 of the channel's `bend_range`);
   `channel.pressure {channel?, key?, amount}` presses a held key, or every one (for a plugin instrument).
 - `record.import {path, tick?, track?, muted?, group?, insert?}` places a file as a take, as a host
