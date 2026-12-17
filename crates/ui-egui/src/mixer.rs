@@ -269,13 +269,16 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         &id("mute"),
         Rect::from_center_size(pos2(cx, head.bottom() + 9.0), vec2(13.0, 13.0)),
         project.insert_audible(i),
-        "Mute / solo: click to mute, right-click to solo, Ctrl+click to solo this track alone",
+        "Mute / solo: click to mute, right-click to solo, Ctrl+click to solo this track alone, Alt+click to solo it with the tracks routed into and out of it",
     );
     app.focus.cell(ui, resp.id, cell(i, 1));
     widgets::access(app, ui, resp.id, |node| node.set_label("Audible"));
     if resp.clicked() {
-        if i > 0 && ui.input(|input| input.modifiers.command) {
+        let held = ui.input(|input| input.modifiers);
+        if i > 0 && held.command {
             app.exec("mixer.soloOnly", json!({"insert": i}));
+        } else if i > 0 && held.alt {
+            app.exec("mixer.soloRouted", json!({"insert": i}));
         } else {
             app.exec("mixer.set", json!({"insert": i, "muted": !ins.muted}));
         }
@@ -454,6 +457,7 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
         for (label, command, params, enabled) in [
             ("Move left", "mixer.moveInsert", json!({"insert": i, "to": i.saturating_sub(1)}), i > 1),
             ("Move right", "mixer.moveInsert", json!({"insert": i, "to": i + 1}), i > 0 && i < last),
+            ("Solo with its routing", "mixer.soloRouted", json!({"insert": i}), i > 0),
             ("Add track after", "mixer.addInsert", json!({"after": i}), true),
             ("Save state…", "mixer.saveState", json!({"insert": i}), true),
             ("Load state…", "mixer.loadState", json!({"insert": i}), true),
@@ -478,7 +482,7 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
         let Some(path) = app.pick(dialog) else { return };
         params["path"] = json!(path);
     }
-    if !matches!(command, "channel.set" | "mixer.set" | "mixer.saveState") {
+    if !matches!(command, "channel.set" | "mixer.set" | "mixer.saveState" | "mixer.soloRouted") {
         renumbered(app);
     }
     app.exec(command, params);
@@ -901,6 +905,24 @@ mod tests {
         assert!(solos(&h).is_empty() && !h.state().session.project.mixer[2].muted);
         click(&mut h, "mixer.2.mute", Modifiers::NONE);
         assert!(h.state().session.project.mixer[2].muted);
+        // Alt+click, Alt+S and the track menu solo a track with what is routed into and out of it.
+        run(&mut h, "mixer.set", json!({"insert": 2, "muted": false}));
+        run(&mut h, "mixer.routeTo", json!({"insert": 1, "to": 2}));
+        click(&mut h, "mixer.2.mute", Modifiers::ALT);
+        assert_eq!(solos(&h), [1, 2]);
+        run(&mut h, "mixer.select", json!({"insert": 1}));
+        h.key_press_modifiers(Modifiers::ALT, egui::Key::S);
+        h.run_steps(3);
+        assert!(solos(&h).is_empty());
+        let head = rect(&h, "mixer.2.select").center();
+        h.event(Event::PointerMoved(head));
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: head, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+        click(&mut h, "mixer.2.menu.soloWithItsRouting", Modifiers::NONE);
+        assert_eq!(solos(&h), [1, 2]);
+        run(&mut h, "mixer.routeTo", json!({"insert": 1, "to": 0}));
 
         // With more tracks than fit, a newly selected one scrolls into view; the master stays put.
         let master = rect(&h, "mixer.0.select");

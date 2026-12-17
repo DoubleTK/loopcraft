@@ -40,6 +40,14 @@ pub const COMMANDS: &[Command] = &[
         mixer_sidechain,
     ),
     cmd("mixer.soloOnly", "Solo this mixer track alone", "", "", "insert? (already the only solo: the solo goes)", solo_only),
+    cmd(
+        "mixer.soloRouted",
+        "Solo with its routing",
+        "",
+        "Alt+S",
+        "insert? (solos it and every track that sends into it or that it sends into, however indirectly; already so: the solo goes)",
+        solo_routed,
+    ),
     cmd("mixer.moveInsert", "Move mixer track", "", "", "insert?, to (index; the master stays first)", move_insert),
     cmd("mixer.addInsert", "Add mixer track", "", "", "after? (index; at the end when omitted)", add_insert),
     cmd(
@@ -325,11 +333,42 @@ fn track(s: &Session, p: &Value) -> Result<usize> {
 
 fn solo_only(s: &mut Session, p: &Value) -> Result<Value> {
     let i = track(s, p)?;
-    let alone = s.project.mixer.iter().enumerate().skip(1).all(|(n, ins)| ins.solo == (n == i));
+    solo_set(s, |n| n == i)
+}
+
+/// Solos the tracks `on` picks and no others, or, when exactly those are soloed already, ends the solo.
+fn solo_set(s: &mut Session, on: impl Fn(usize) -> bool) -> Result<Value> {
+    let alone = s.project.mixer.iter().enumerate().skip(1).all(|(n, ins)| ins.solo == on(n));
     for (n, ins) in s.edit().mixer.iter_mut().enumerate() {
-        ins.solo = !alone && n == i;
+        ins.solo = !alone && n > 0 && on(n);
     }
     Ok(json!({"solo": !alone}))
+}
+
+fn solo_routed(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = track(s, p)?;
+    let on = routed(&s.project.mixer, i);
+    solo_set(s, |n| on.get(n).copied().unwrap_or(false))
+}
+
+/// Insert `i` and every insert whose audio reaches it, or that its audio reaches, over the sends,
+/// however indirectly. (A sidechain send carries no audio onward, so it links nothing.)
+fn routed(mixer: &[Insert], i: usize) -> Vec<bool> {
+    let feeds = |from: usize, to: usize| mixer.get(from).is_some_and(|ins| ins.sends.iter().any(|send| send.to == to && !send.sidechain && send.level > 0.0));
+    let mut on: Vec<bool> = (0..mixer.len()).map(|n| n == i).collect();
+    for downstream in [true, false] {
+        let mut queue = vec![i];
+        while let Some(at) = queue.pop() {
+            for n in 1..mixer.len() {
+                let linked = if downstream { feeds(at, n) } else { feeds(n, at) };
+                if let Some(seen) = on.get_mut(n).filter(|seen| linked && !**seen) {
+                    *seen = true;
+                    queue.push(n);
+                }
+            }
+        }
+    }
+    on
 }
 
 /// The insert index inside `target`, when it names one.
@@ -1605,6 +1644,54 @@ mod tests {
         );
         assert_eq!(layout(&mut s, json!({"layout": "large"})), Ok(json!("large")));
         assert!(layout(&mut s, json!({"layout": "huge"})).is_err() && s.view.mixer_layout == MixerLayout::Large);
+    }
+
+    #[test]
+    fn a_bus_solos_with_its_sources_and_destinations_in_one_undo_step() {
+        use loopcraft_audio::{PlayMode, render_offline};
+        let mut s = Session::default();
+        // Channels 0 and 1 play into inserts 1 and 2, which feed only bus 3; 3 feeds only insert 4.
+        // Channel 2 plays into insert 5, straight to the master. Insert 6 keys bus 3's sidechain.
+        for (channel, insert) in [(0, 1), (1, 2), (2, 5)] {
+            s.execute("channel.set", &json!({"channel": channel, "insert": insert})).unwrap();
+            s.execute("channel.step", &json!({"channel": channel, "step": 0})).unwrap();
+        }
+        for (insert, to) in [(1, 3), (2, 3), (3, 4)] {
+            s.execute("mixer.routeTo", &json!({"insert": insert, "to": to})).unwrap();
+        }
+        s.execute("mixer.sidechain", &json!({"insert": 6, "to": 3, "on": true})).unwrap();
+        s.execute("mixer.set", &json!({"insert": 7, "solo": true, "muted": true})).unwrap();
+        let solos = |s: &Session| s.project.mixer.iter().enumerate().filter(|(_, ins)| ins.solo).map(|(i, _)| i).collect::<Vec<_>>();
+        let before = s.project.mixer.clone();
+
+        assert_eq!(s.execute("mixer.soloRouted", &json!({"insert": 3})).unwrap(), json!({"solo": true}));
+        assert_eq!(solos(&s), [1, 2, 3, 4], "the sidechain source and the other solo are left out");
+        assert!((1..=4).all(|i| s.project.insert_audible(i)) && !s.project.insert_audible(5));
+        // Both sources reach the master through insert 4, and insert 5 is silent: the same as no
+        // solo with insert 5 muted, and not the same as everything playing.
+        let render = |muted: &[usize]| {
+            let mut p = (*s.project).clone();
+            for (i, ins) in p.mixer.iter_mut().enumerate() {
+                (ins.solo, ins.muted) = (false, ins.muted || muted.contains(&i));
+            }
+            render_offline(std::sync::Arc::new(p), s.bank(), 22050, PlayMode::Pattern(0), 0.2).channels
+        };
+        let soloed = render_offline(s.project.clone(), s.bank(), 22050, PlayMode::Pattern(0), 0.2);
+        assert!(soloed.peak() > 0.01);
+        assert_eq!(soloed.channels, render(&[5]));
+        assert_ne!(soloed.channels, render(&[]));
+        assert_ne!(soloed.channels, render(&[1, 5]), "both sources are heard");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project.mixer, before, "one undo: the old solo, the sends and the mutes as they were");
+        // Again on the same track (the selection here) ends the solo; the master is refused.
+        s.execute("mixer.soloRouted", &json!({"insert": 3})).unwrap();
+        s.insert = 3;
+        assert_eq!(s.execute("mixer.soloRouted", &json!({})).unwrap(), json!({"solo": false}));
+        assert!(solos(&s).is_empty() && s.execute("mixer.soloRouted", &json!({"insert": 0})).is_err());
+        // From a source: its destinations down to the master, not the other source.
+        s.execute("mixer.soloRouted", &json!({"insert": 1})).unwrap();
+        assert_eq!(solos(&s), [1, 3, 4]);
     }
 
     #[test]
