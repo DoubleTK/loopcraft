@@ -1021,7 +1021,9 @@ impl Instance {
                     .collect::<Vec<i32>>()
             }
         };
+        #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
         let (audio, events) = (MediaTypes_::kAudio as i32, MediaTypes_::kEvent as i32);
+        #[allow(clippy::unnecessary_cast)]
         let (input, output) = (BusDirections_::kInput as i32, BusDirections_::kOutput as i32);
         let (mut ins, mut outs) = self.call(|| (buses(audio, input), buses(audio, output)))?;
         // Stereo on the buses played, as each bus has it elsewhere.
@@ -1055,6 +1057,7 @@ impl Instance {
             if has_events {
                 component.activateBus(events, input, 0, 1);
             }
+            #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
             let mut setup = ProcessSetup {
                 processMode: ProcessModes_::kRealtime as i32,
                 symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
@@ -1477,6 +1480,7 @@ impl Played for Vst3 {
         let (events, changes, reported) =
             (self.events.as_com_ref::<IEventList>(), self.changes.as_com_ref::<IParameterChanges>(), self.reported.as_com_ref::<IParameterChanges>());
         let mut context = context_of(transport, self.rate);
+        #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
         let mut data = ProcessData {
             processMode: ProcessModes_::kRealtime as i32,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,

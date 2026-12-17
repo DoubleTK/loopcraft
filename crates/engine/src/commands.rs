@@ -115,6 +115,18 @@ pub const CORE: &[Command] = &[
         s.typing_keyboard = flag(p, "on").unwrap_or(!s.typing_keyboard);
         Ok(json!({"on": s.typing_keyboard}))
     }),
+    cmd(
+        "options.playCutNotes",
+        "Play cut-off notes in clips",
+        "Options/Play cut-off notes in clips",
+        "",
+        "on? (toggles when omitted): a pattern clip that starts inside a note plays what is left of it",
+        |s, p| {
+            let on = flag(p, "on").unwrap_or(!s.project.play_cut_notes);
+            s.edit().play_cut_notes = on;
+            Ok(json!({"on": on}))
+        },
+    ),
     cmd("transport.swing", "Set swing", "", "", "amount (0–1)", |s, p| {
         s.edit().swing = (need(p, "amount")? as f32).clamp(0.0, 1.0);
         Ok(json!({"amount": s.project.swing}))
@@ -197,6 +209,7 @@ pub const CORE: &[Command] = &[
         note_edit,
     ),
     cmd("note.removeMany", "Delete notes", "", "", "channel?, pattern?, indexes? (all when omitted)", note_remove_many),
+    cmd("note.stacked", "Find stacked duplicates", "", "", "channel?, pattern?", note_stacked),
     cmd("note.duplicate", "Duplicate notes", "", "Ctrl+D", "channel?, pattern?, indexes?, offset? (ticks; the notes' own span when omitted)", note_duplicate),
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),
     cmd("edit.cut", "Cut", "Edit/Cut", "Ctrl+X", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, true)),
@@ -1309,6 +1322,17 @@ fn note_remove_many(s: &mut Session, p: &Value) -> Result<Value> {
         doomed.binary_search(&(i - 1)).is_err()
     });
     Ok(json!({"removed": doomed.len()}))
+}
+
+/// The extra notes of exact stacks, by index: every note with the key, start and length of an
+/// earlier one, so the first of each stack stays out. Reads only.
+fn note_stacked(s: &mut Session, p: &Value) -> Result<Value> {
+    let (ch, pat) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let notes = s.project.patterns.get(pat).ok_or_else(|| missing("pattern", pat))?.notes.get(&id);
+    let mut seen = std::collections::HashSet::new();
+    let extra: Vec<usize> = notes.into_iter().flatten().enumerate().filter(|(_, n)| !seen.insert((n.key, n.start, n.len))).map(|(i, _)| i).collect();
+    Ok(json!({"indexes": extra}))
 }
 
 fn note_duplicate(s: &mut Session, p: &Value) -> Result<Value> {

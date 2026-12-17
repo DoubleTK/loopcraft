@@ -69,6 +69,13 @@ With any tool:
   Lengths, offsets and tracks stay; with snap set to (none) nothing moves. It works with the pointer
   over the playlist or while the playlist's grid has the keyboard.
 
+A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
+that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
+left of a note it starts inside, from the clip's start. When playback runs through both pieces
+of a slice, the note rings across the cut. Starting playback or a range export at the cut plays
+the remaining part of the note, and an *As heard* MIDI export of the song writes it as a note from
+the clip's start. The choice is kept with the project.
+
 ## The clip menu
 
 Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-click the clip.
