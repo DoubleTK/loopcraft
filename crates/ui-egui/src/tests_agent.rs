@@ -515,6 +515,36 @@ fn a_count_in_comes_before_the_take_and_loop_record_replaces_lap_by_lap() {
 }
 
 #[test]
+fn a_count_in_of_two_bars_in_three_four_waits_six_beats_and_keeps_nothing_played_in_it() {
+    let mut session = bare();
+    session.execute("transport.tempo", &json!({"bpm": 120})).unwrap();
+    session.execute("pattern.timeSignature", &json!({"name": "3/4"})).unwrap();
+    let mut rig = rig(session);
+    use loopcraft_engine::recopts::LeadIn;
+
+    // The count-in switch's right-click menu chooses the bars, and turns it on.
+    let switch = rig.rect("options.precount").center();
+    rig.click_at(switch, json!({"button": "secondary"}));
+    rig.click("options.precount.menu.2Bars");
+    assert_eq!((rig.app().session.record.precount, rig.app().session.record.precount_bars), (true, 2), "{}", rig.app().status);
+
+    // Two bars of three beats are three seconds: a note played and let go in them is not kept.
+    rig.run("transport.record", json!({}));
+    rig.run("transport.play", json!({}));
+    advance(&mut rig, 1.0);
+    hold(&mut rig, "X", 0.5);
+    advance(&mut rig, 1.25);
+    assert_eq!(transport(&rig), (true, 0.0, LeadIn::Count, true), "the second bar of the count is still counting");
+    assert!(notes(&rig).is_empty(), "{:?}", notes(&rig));
+    advance(&mut rig, 0.5);
+    assert_eq!(transport(&rig), (true, 48.0, LeadIn::None, true), "six beats are over: the song has played a quarter of a second from its start");
+
+    // What is played now lands as far into the song as it was played, from where the song started.
+    hold(&mut rig, "Z", 0.5);
+    assert_eq!(notes(&rig), [(48, 60, 96)], "{}", rig.app().status);
+}
+
+#[test]
 fn step_entry_writes_typed_notes_at_the_cursor_while_the_song_stands() {
     let mut rig = rig(bare());
     rig.run("options.stepEdit", json!({"on": true}));

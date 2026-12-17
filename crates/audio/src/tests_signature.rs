@@ -82,6 +82,26 @@ fn the_count_in_is_a_bar_of_the_signature_at_the_playhead() {
 }
 
 #[test]
+fn a_count_in_of_two_bars_in_three_four_clicks_six_times_then_the_song_starts_where_it_stood() {
+    let mut r = song(&[(0, 3, 4)]);
+    (r.lead_in, r.count_bars) = (LeadIn::Count, 2);
+    r.seek(288.0);
+    r.play();
+    assert_eq!(r.lead, Some(576.0));
+    // Six counted beats, high on each bar, then the song's own downbeat where it stood.
+    let heard = clicks(&mut r, 6 * QUARTER + 100);
+    let beats: Vec<(usize, bool)> = (0..7).map(|n| (n * QUARTER, n % 3 == 0)).collect();
+    assert_eq!(heard.len(), 7, "{heard:?}");
+    assert!(heard.iter().zip(&beats).all(|(heard, beat)| heard.0.abs_diff(beat.0) < 4 && heard.1 == beat.1), "{heard:?}");
+    assert!(r.leading() == LeadIn::None && (288.0..292.0).contains(&r.pos_ticks()), "the song moves from where it stood: {}", r.pos_ticks());
+    // Bars set to none count one.
+    let mut r = song(&[(0, 3, 4)]);
+    (r.lead_in, r.count_bars) = (LeadIn::Count, 0);
+    r.play();
+    assert_eq!(r.lead, Some(288.0));
+}
+
+#[test]
 fn a_song_that_changes_metre_allocates_nothing_and_sounds_like_one_that_does_not() {
     let mut r = changing();
     r.play();

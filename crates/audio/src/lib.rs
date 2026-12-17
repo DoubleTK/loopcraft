@@ -99,7 +99,7 @@ pub enum PlayMode {
 pub enum LeadIn {
     #[default]
     None,
-    /// One bar of metronome clicks at the tempo.
+    /// [`Renderer::count_bars`] bars of metronome clicks at the tempo.
     Count,
     /// Whatever the player does first: see [`Renderer::go`].
     Input,
@@ -530,7 +530,9 @@ pub struct Renderer {
     clicks: Vec<(usize, f32, f32)>,
     /// The lead-in [`Renderer::play`] starts with.
     pub lead_in: LeadIn,
-    /// The lead-in in progress: the ticks of the count bar still to come, infinite while waiting
+    /// How many bars a count-in ([`LeadIn::Count`]) clicks; 0 counts as 1.
+    pub count_bars: u32,
+    /// The lead-in in progress: the ticks of the count bars still to come, infinite while waiting
     /// for [`Renderer::go`].
     lead: Option<f64>,
     /// A file being auditioned from the browser, and how far into it we are (in its frames).
@@ -734,6 +736,7 @@ impl Renderer {
             metronome: false,
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
+            count_bars: 1,
             lead: None,
             preview: None,
             load: Load::default(),
@@ -944,7 +947,7 @@ impl Renderer {
         self.ended_tempo = None;
         self.lead = match self.lead_in {
             LeadIn::None => None,
-            LeadIn::Count => Some(f64::from(self.metre(self.pos).len)),
+            LeadIn::Count => Some(f64::from(self.metre(self.pos).len) * f64::from(self.count_bars.max(1))),
             LeadIn::Input => Some(f64::INFINITY),
         };
     }
@@ -1787,9 +1790,10 @@ impl Renderer {
         if left.is_infinite() {
             return frames;
         }
-        // The count is a bar like the one the song starts in, clicked from its first beat.
+        // The count is bars like the one the song starts in, each clicked from its first beat: where
+        // it stands in its bar is all the clicks need, however many bars are counted.
         let count = Section { tick: 0, ..self.metre(self.pos) };
-        let (n, at) = (((left / tps).ceil() as usize).min(frames), f64::from(count.len) - left);
+        let (n, at) = (((left / tps).ceil() as usize).min(frames), (-left).rem_euclid(f64::from(count.len)));
         self.click(at, at + left.min(n as f64 * tps), 0, tps, Some(count));
         let left = left - n as f64 * tps;
         self.lead = (left > 0.0).then_some(left);

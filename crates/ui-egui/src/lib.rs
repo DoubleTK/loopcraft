@@ -2135,17 +2135,18 @@ impl LoopcraftApp {
     fn hint_bar(&self, p: &egui::Painter, well: Rect) {
         widgets::sunken(p, well, 5.0, t::INSET());
         let inner = well.shrink2(vec2(8.0, 0.0));
-        let lead = match self.lead {
-            LeadIn::None => "",
-            LeadIn::Count => "Counting in: recording starts after one bar",
-            LeadIn::Input => "Waiting for input: the first note or sound starts recording",
+        let lead = match (self.lead, self.session.record.precount_bars) {
+            (LeadIn::None, _) => String::new(),
+            (LeadIn::Count, 1) => "Counting in: recording starts after one bar".into(),
+            (LeadIn::Count, bars) => format!("Counting in: recording starts after {bars} bars"),
+            (LeadIn::Input, _) => "Waiting for input: the first note or sound starts recording".into(),
         };
         let (text, color) = if !self.status.is_empty() {
             (self.status.clone(), t::RECORD())
         } else if !self.notice.is_empty() {
             (self.notice.clone(), t::TEXT())
         } else if !lead.is_empty() {
-            (lead.to_string(), t::ACCENT())
+            (lead, t::ACCENT())
         } else if !self.hint_shown.is_empty() {
             (self.hint_shown.clone(), t::TEXT())
         } else {
@@ -2153,6 +2154,24 @@ impl LoopcraftApp {
             (format!("{}:{:02}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32, (secs.fract() * 100.0) as u32), t::TEXT_DIM())
         };
         widgets::label(p, inner, &text, 12.5, color);
+    }
+
+    /// The right-click menu of the count-in switch: how many bars it counts, the one chosen marked.
+    /// Agents click an entry as `options.precount.menu.2Bars`.
+    fn precount_menu(&mut self, resp: &egui::Response) {
+        let chosen = self.session.record.precount_bars;
+        let mut picked = None;
+        resp.context_menu(|ui| {
+            for (bars, label) in [(1, "1 bar"), (2, "2 bars"), (3, "3 bars"), (4, "4 bars")] {
+                let row = widgets::MenuRow::new(label).mark(widgets::Mark::Radio(bars == chosen));
+                if widgets::menu_entry(self, ui, "options.precount.menu", &widgets::menu_id(label), label, row, true) {
+                    picked = Some(bars);
+                }
+            }
+        });
+        if let Some(bars) = picked {
+            self.exec("options.precount", json!({"bars": bars}));
+        }
     }
 
     /// The top bar, two rows read left to right. Row one: the project panel, the transport,
@@ -2277,14 +2296,18 @@ impl LoopcraftApp {
             for (id, glyph, label) in [
                 ("options.metronome", Icon::Metronome, "Metronome"),
                 ("options.startOnInput", Icon::Hourglass, "Start on input: recording waits for the first note or sound"),
-                ("options.precount", Icon::Stopwatch, "Recording precount: a bar is counted in before recording"),
+                ("options.precount", Icon::Stopwatch, "Recording precount: bars are counted in before recording; right-click to choose how many"),
                 ("options.blendNotes", Icon::Blend, "Blend recorded notes: a new take adds to the notes already there"),
                 ("options.loopRecord", Icon::Loop, "Loop record: the pattern keeps looping while recording"),
                 ("transport.panic", Icon::Panic, "Stop sound"),
             ] {
                 let lit = on(self, id);
-                if widgets::icon_button(self, ui, id, row.key(), glyph, lit, t::KNOB_MARK(), &widgets::shortcut_hint(label, id)).clicked() {
+                let resp = widgets::icon_button(self, ui, id, row.key(), glyph, lit, t::KNOB_MARK(), &widgets::shortcut_hint(label, id));
+                if resp.clicked() {
                     self.exec(id, json!({}));
+                }
+                if id == "options.precount" {
+                    self.precount_menu(&resp);
                 }
             }
         }
