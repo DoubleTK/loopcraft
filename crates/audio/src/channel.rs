@@ -114,7 +114,18 @@ pub fn cuts(channels: &[Channel], by: usize, of: usize) -> bool {
 /// shifts of the note written on it; empty for the note alone) and echoed as the channel's settings say, and the same again on every channel layered
 /// under it. Nothing is allocated while `out` has room for [`MAX_EVENTS`].
 pub fn expand(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>) {
-    layers(channels, channel, |index, ch| own(ch, index, note, chord, note.len * f64::from(ch.settings.gate()), out));
+    rest(channels, channel, note, chord, 0.0, out);
+}
+
+/// [`expand`] for a note that started `into` ticks ago: each instrument plays what it has left
+/// of its own gate-scaled length, and nothing where that has already ended.
+pub fn rest(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], into: f64, out: &mut Vec<Event>) {
+    layers(channels, channel, |index, ch| {
+        let len = note.len * f64::from(ch.settings.gate()) - into;
+        if into <= 0.0 || len > 0.0 {
+            own(ch, index, note, chord, len, out);
+        }
+    });
 }
 
 /// Visits the channel itself, then the instruments layered under it in playback order.

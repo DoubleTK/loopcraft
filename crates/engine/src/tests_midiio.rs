@@ -1442,3 +1442,28 @@ fn preview_reports_limits_that_affect_the_audition() {
     assert!(summary.starts_with("first 20000 notes, first 300 seconds, 1 s hold limit · Partial preview"), "{summary}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_as_heard_song_plays_the_rest_of_a_note_its_clip_cuts_once() {
+    let dir = folder("cut-notes");
+    let path = dir.join("song.mid");
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 2 * PPQ}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+    let export = |s: &mut Session| {
+        run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        smf.tracks.iter().flat_map(|t| t.notes.iter().map(|n| (n.start, n.len, n.key))).collect::<Vec<_>>()
+    };
+    let whole = vec![(0, 2 * PPQ, 60)];
+    assert_eq!(export(&mut s), whole);
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    assert_eq!(export(&mut s), whole, "the piece after the slice carries the note: no second one");
+    run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+    assert_eq!(export(&mut s), [(PPQ, PPQ, 60)], "the piece alone plays the beat that is left");
+    run(&mut s, "options.playCutNotes", json!({"on": false}));
+    assert!(export(&mut s).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

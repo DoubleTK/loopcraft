@@ -260,13 +260,18 @@ impl Placement {
     /// was sliced there, its left edge trimmed to it, or its left piece removed. A copy stacked
     /// over a placement that still plays on past the boundary starts notes of its own.
     fn meets(&self, clip: &Clip, clips: &[Clip]) -> bool {
-        if clip.track != self.track || self.start >= clip.start || self.end < clip.start {
+        if self.start >= clip.start || self.end < clip.start {
             return false;
         }
+        // Compared on the clip's track as it is now: moving the track renumbers both pieces.
         let same = |c: &Clip| {
-            c.track == self.track && c.start == self.start && c.source == clip.source && c.offset.checked_add(clip.start - self.start) == Some(clip.offset)
+            c.track == clip.track && c.start == self.start && c.source == clip.source && c.offset.checked_add(clip.start - self.start) == Some(clip.offset)
         };
-        !clips.iter().any(|c| same(c) && c.end() > clip.start)
+        if clips.iter().any(|c| same(c) && c.end() > clip.start) {
+            return false;
+        }
+        // On another track index, the left piece beside it shows the track moved with both.
+        clip.track == self.track || clips.iter().any(|c| same(c) && c.end() == clip.start)
     }
 }
 

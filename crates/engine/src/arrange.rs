@@ -1132,10 +1132,15 @@ mod tests {
             r.render(&mut vec![0.0; 2 * (beat / 2)]);
             r
         };
-        let (mut whole, mut sliced, mut reordered, mut deleted, mut trimmed) = (start(&s), start(&s), start(&s), start(&s), start(&s));
+        let (mut whole, mut sliced, mut reordered, mut deleted, mut trimmed, mut moved) = (start(&s), start(&s), start(&s), start(&s), start(&s), start(&s));
         run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
         sliced.set_project(s.project.clone());
         deleted.set_project(s.project.clone());
+        // Moving the track renumbers both pieces while the note sounds.
+        run(&mut s, "playlist.moveTrack", json!({"track": 0, "to": 1}));
+        assert!(s.project.clips.iter().all(|c| c.track == 1));
+        moved.set_project(s.project.clone());
+        run(&mut s, "playlist.moveTrack", json!({"track": 1, "to": 0}));
         s.edit().clips.reverse();
         reordered.set_project(s.project.clone());
         // Deleting the left piece, or trimming the left edge to the cut, leaves only the right one.
@@ -1153,6 +1158,8 @@ mod tests {
         assert!(actual == expected, "deleting the left piece before the cut keeps the voice");
         trimmed.render(&mut actual);
         assert!(actual == expected, "trimming the left edge keeps the voice");
+        moved.render(&mut actual);
+        assert!(actual == expected, "moving the track keeps the voice");
 
         // A fresh render of the surviving piece alone still plays the remaining beat.
         let rest = loopcraft_audio::render_span(s.project.clone(), s.bank(), 8000, PlayMode::Song, Some((PPQ, 2 * PPQ)), 0.0).0;
