@@ -126,9 +126,12 @@ impl Rows {
         let pitch = (rect.width() + 4.0) / choices.len() as f32;
         for (n, (choice, id, name)) in choices.iter().enumerate() {
             let at = Rect::from_min_size(rect.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, rect.height()));
-            if widgets::text_button(app, ui, &format!("{}.{key}.{id}", self.prefix), at, name, choice == value, hint) {
+            let id = format!("{}.{key}.{id}", self.prefix);
+            if widgets::text_button(app, ui, &id, at, name, choice == value, hint) {
                 *value = *choice;
             }
+            // A screen reader hears which choice is lit, as the eye sees it.
+            widgets::access(app, ui, egui::Id::unique(&id), |node| node.set_selected(choice == value));
         }
     }
 
@@ -428,6 +431,24 @@ mod tests {
         rig.click("export.format.wav");
         rig.click("export.channels.mono");
         assert_eq!(channels(&rig), Some(Channels::Mono));
+    }
+
+    #[test]
+    fn a_screen_reader_hears_which_wav_layout_is_selected() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.h.state_mut().invoke("file.export");
+        rig.frames(2);
+        let selected = |rig: &crate::rig::Rig| {
+            ["Stereo", "Mono", "Left only", "Right only"].map(|label| rig.h.get_by_role_and_label(Role::Button, label).accesskit_node().is_selected())
+        };
+        assert_eq!(selected(&rig), [Some(true), Some(false), Some(false), Some(false)]);
+        rig.h.get_by_role_and_label(Role::Button, "Right only").click_accesskit();
+        rig.frames(4);
+        assert_eq!(rig.app().session.view.export.map(|o| o.channels), Some(Channels::Right));
+        assert_eq!(selected(&rig), [Some(false), Some(false), Some(false), Some(true)]);
     }
 
     #[test]

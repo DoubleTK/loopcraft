@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history};
-use crate::package::{Format, RenderOptions, Split};
+use crate::package::{Channels, Format, RenderOptions, Split};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -263,11 +263,14 @@ impl RenderJob {
             self.out.audio = Some(audio);
             return Ok(None);
         };
+        // A stem is heard when its stereo render is: the one side a file keeps may be silent.
+        let heard = audio.peak();
         let audio = o.shape(audio, body);
         let (frames, peak) = (audio.frames(), audio.peak());
+        let quiet = |peak: f32| peak == 0.0 || (o.split != Split::Lanes && peak < 1e-5);
         if o.split == Split::Single {
             self.out.value = json!({"path": file, "frames": frames, "seconds": frames as f64 / f64::from(o.sample_rate), "peak": peak});
-        } else if peak == 0.0 || (o.split != Split::Lanes && peak < 1e-5) {
+        } else if quiet(peak) && (o.channels == Channels::Stereo || quiet(heard)) {
             // What is silent in the mix gets no file.
             return Ok(None);
         }

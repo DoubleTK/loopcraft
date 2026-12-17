@@ -257,11 +257,15 @@ impl RenderOptions {
         }
         if self.format == Format::Wav && self.channels != Channels::Stereo {
             // A render is stereo; a mono one stands for both sides.
-            let side = |i: usize| audio.channels.get(i).or(audio.channels.first()).cloned().unwrap_or_default();
-            let one = match self.channels {
-                Channels::Left => side(0),
-                Channels::Right => side(1),
-                _ => side(0).iter().zip(side(1)).map(|(l, r)| (l + r) * 0.5).collect(),
+            let mut sides = std::mem::take(&mut audio.channels).into_iter();
+            let (mut left, right) = (sides.next().unwrap_or_default(), sides.next());
+            let one = match (self.channels, right) {
+                (Channels::Right, Some(right)) => right,
+                (Channels::Mono, Some(right)) => {
+                    left.iter_mut().zip(right).for_each(|(l, r)| *l = (*l + r) * 0.5);
+                    left
+                }
+                _ => left,
             };
             audio.channels = vec![one];
         }
@@ -935,44 +939,73 @@ mod tests {
                 .map(|c| (peak(&c[..half]) > 0.05, peak(&c[half..]) > 0.05, peak(&c[..half]) < 1e-4 || peak(&c[half..]) < 1e-4))
                 .collect::<Vec<_>>()
         };
-        let mut files = Vec::new();
-        for (name, channels) in [("stereo.wav", Value::Null), ("mono.wav", json!("mono")), ("left.wav", json!("left")), ("right.wav", json!("right"))] {
-            let out = export(&mut s, "file.export", &dir.join(name), &[base.clone(), json!({"channels": channels})]);
-            files.push((read(&at(name)), std::fs::read(at(name)).unwrap().len(), out["frames"].as_u64().unwrap()));
+        // The size of a WAV file's audio data, as its data chunk gives it.
+        let data = |bytes: &[u8]| {
+            let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 4;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        // The files at `path` (one, or a folder of stems), by name.
+        let written = |path: std::path::PathBuf| {
+            let mut files: Vec<_> = if path.is_dir() { std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()).collect() } else { vec![path] };
+            files.sort();
+            files.into_iter().map(|f| (f.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&f).unwrap())).collect::<Vec<_>>()
+        };
+        // Exports `name` at once and in the background: the two write the same files.
+        std::fs::create_dir_all(dir.join("background")).unwrap();
+        s.jobs.sliced = true;
+        let both = |s: &mut Session, name: &str, more: Value| {
+            export(s, "file.export", &dir.join(name), &[base.clone(), more.clone()]);
+            export(s, "file.export", &dir.join("background").join(name), &[base.clone(), more, json!({"background": true})]);
+            while s.jobs.busy() {
+                s.poll_jobs();
+            }
+            assert!(s.jobs.finished.last().is_some_and(|ended| ended.result.is_ok()), "{name}");
+            let files = written(dir.join(name));
+            assert!(files == written(dir.join("background").join(name)), "{name}: the background export differs");
+            files
+        };
+        // Per layout, what each channel of the mix (or master), insert 1 and insert 2 holds: stereo keeps
+        // the sides apart, merged mono holds both tones, each side only its own, and a stem whose side is
+        // silent is still written, silent.
+        let (low, high, silent, both_tones) = ((true, false, true), (false, true, true), (false, false, true), (true, true, false));
+        let layouts = [
+            ("stereo", [vec![low, high], vec![low, silent], vec![silent, high]]),
+            ("mono", [vec![both_tones], vec![low], vec![high]]),
+            ("left", [vec![low], vec![low], vec![silent]]),
+            ("right", [vec![high], vec![silent], vec![high]]),
+        ];
+        // Per layout, the frames and audio data size of the mix and of each stem.
+        let mut sizes = Vec::new();
+        for (layout, holds) in layouts {
+            let mix = both(&mut s, &format!("{layout}.wav"), json!({"channels": layout}));
+            let stems = both(&mut s, layout, json!({"channels": layout, "split": "tracks"}));
+            let names: Vec<&str> = stems.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["00 Master.wav", "01 Insert 1.wav", "02 Insert 2.wav"], "{layout}: every audible insert has a file");
+            let want = std::iter::once(&holds[0]).chain(&holds);
+            sizes.push(
+                mix.iter()
+                    .chain(&stems)
+                    .zip(want)
+                    .map(|((name, bytes), want)| {
+                        let audio = loopcraft_audiofile::decode(bytes.clone(), Some("wav")).unwrap();
+                        assert_eq!(halves(&audio), *want, "{layout}: {name}");
+                        (audio.frames(), data(bytes))
+                    })
+                    .collect::<Vec<_>>(),
+            );
         }
-        let [(stereo, stereo_bytes, frames), (mono, mono_bytes, _), (left, _, _), (right, _, _)] = &files[..] else { panic!("four files") };
-        // Stereo keeps the sides apart; merged mono holds both tones; each side only its own.
-        assert_eq!(halves(stereo), [(true, false, true), (false, true, true)]);
-        assert_eq!(halves(mono), [(true, true, false)]);
-        assert_eq!(halves(left), [(true, false, true)]);
-        assert_eq!(halves(right), [(false, true, true)]);
-        for (file, _, n) in &files {
-            assert_eq!((file.frames() as u64, *n), (*frames, *frames), "the length is the stereo file's");
+        // A one-channel file is as long as its stereo counterpart, with half its audio data.
+        let stereo = &sizes[0];
+        assert!(stereo.iter().all(|&(frames, data)| frames > 0 && data == frames * 4), "{stereo:?}");
+        for one in &sizes[1..] {
+            assert_eq!(*one, stereo.iter().map(|&(frames, data)| (frames, data / 2)).collect::<Vec<_>>());
         }
-        // One channel of 16-bit samples fewer, under the same header: half the audio data.
-        assert_eq!(stereo_bytes - mono_bytes, stereo.frames() * 2);
         // Normalising comes after the channels are chosen: the one side left reaches the peak asked for.
         let out = export(&mut s, "file.export", &dir.join("loud.wav"), &[base.clone(), json!({"channels": "right", "normalize": -1.0, "bits": 32})]);
         assert!((read(&at("loud.wav")).peak() - db_to_gain(-1.0)).abs() < 1e-4, "{out}");
         // Other formats stay stereo.
         export(&mut s, "file.exportFlac", &dir.join("still.flac"), &[base.clone(), json!({"channels": "mono"})]);
         assert_eq!(read(&at("still.flac")).channels.len(), 2);
-
-        // Mixer track stems: each file one channel; a side that is silent in a stem leaves it out.
-        let stems = |s: &mut Session, name: &str, channels: &str| {
-            let out = export(s, "file.export", &dir.join(name), &[base.clone(), json!({"split": "tracks", "channels": channels})]);
-            let files: Vec<(String, AudioBuffer)> =
-                out["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).map(|f| (f.to_string(), read(f))).collect();
-            assert!(files.iter().all(|(_, audio)| audio.channels.len() == 1 && audio.frames() as u64 == *frames), "{out}");
-            files.into_iter().map(|(f, audio)| (Path::new(&f).file_name().unwrap().to_string_lossy().into_owned(), halves(&audio))).collect::<Vec<_>>()
-        };
-        let named = |names: &[(&str, (bool, bool, bool))]| names.iter().map(|(n, h)| (n.to_string(), vec![*h])).collect::<Vec<_>>();
-        assert_eq!(
-            stems(&mut s, "mono", "mono"),
-            named(&[("00 Master.wav", (true, true, false)), ("01 Insert 1.wav", (true, false, true)), ("02 Insert 2.wav", (false, true, true))])
-        );
-        assert_eq!(stems(&mut s, "left", "left"), named(&[("00 Master.wav", (true, false, true)), ("01 Insert 1.wav", (true, false, true))]));
-        assert_eq!(stems(&mut s, "right", "right"), named(&[("00 Master.wav", (false, true, true)), ("02 Insert 2.wav", (false, true, true))]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
