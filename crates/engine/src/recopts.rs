@@ -203,8 +203,8 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A key of the typing keyboard or of a MIDI keyboard going down or coming up: it sounds, the
-/// score log remembers it, and with Record armed it starts a song that waits for input, or (step
-/// edit, the song stopped) is written at the step cursor. Keys held together share a step.
+/// score log remembers it, it starts a song that waits for input, and with Record armed (step
+/// edit, the song stopped) it is written at the step cursor. Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "on").unwrap_or(true);
     core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
@@ -220,16 +220,14 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         s.live.held = s.live.held.saturating_add(1);
-        if s.live.armed {
-            let playing = s.with_renderer(|r| {
-                r.go();
-                r.playing
-            });
-            if s.record.step_edit && !playing {
-                let grid = step_grid(p);
-                core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
-                s.live.stepped = Some(grid);
-            }
+        let playing = s.with_renderer(|r| {
+            r.go();
+            r.playing
+        });
+        if s.live.armed && s.record.step_edit && !playing {
+            let grid = step_grid(p);
+            core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
+            s.live.stepped = Some(grid);
         }
     }
     Ok(json!({"step": s.live.step}))
@@ -347,10 +345,11 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// What Play starts with: nothing unless Record is armed; then the wait for input, else the count-in.
+    /// What Play starts with: the wait for input when it is on, armed or not; else the count-in
+    /// with Record armed; else nothing.
     pub(crate) fn lead_in(&self) -> LeadIn {
         match (self.live.armed, self.record.start_on_input, self.record.precount) {
-            (true, true, _) => LeadIn::Input,
+            (_, true, _) => LeadIn::Input,
             (true, false, true) => LeadIn::Count,
             _ => LeadIn::None,
         }
@@ -447,7 +446,7 @@ mod tests {
         }
         assert!(s.checked("file.save").is_none() && s.checked("options.metronome") == Some(false) && !s.can_undo() && !s.dirty);
 
-        // Play counts in or waits only with Record armed; the wait wins over the count.
+        // Play counts in only with Record armed; the wait wins over the count.
         let lead_in = |s: &Session| s.with_renderer(|r| (r.lead_in, r.leading()));
         run(&mut s, "options.precount", json!({}));
         run(&mut s, "transport.play", json!({}));
@@ -465,8 +464,18 @@ mod tests {
         assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
         run(&mut s, "record.key", json!({"key": 60}));
         assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)), "the first note starts the song");
+        run(&mut s, "transport.stop", json!({}));
+
+        // Unarmed, the wait still holds Play, and the note that ends it is heard but not written.
         run(&mut s, "transport.record", json!({"on": false}));
-        assert_eq!(lead_in(&s).0, LeadIn::None);
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
+        run(&mut s, "record.key", json!({"key": 60}));
+        assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)));
+        assert!(notes(&s).is_empty());
+        run(&mut s, "transport.stop", json!({}));
+        run(&mut s, "options.startOnInput", json!({"on": false}));
+        assert_eq!(lead_in(&s).0, LeadIn::None, "unarmed, the count-in does not hold Play");
     }
 
     #[test]
