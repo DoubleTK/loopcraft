@@ -15,7 +15,7 @@ use loopcraft_project::{Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, apply_note, cmd, flag, need, notes_mut, text};
+use crate::commands::{Command, apply_note, cmd, flag, index, need, notes_mut, text};
 use crate::{Error, Result, Session};
 
 macro_rules! addressed {
@@ -110,6 +110,16 @@ pub const COMMANDS: &[Command] = &[
         chop,
     ),
     cmd("note.flip", "Flip notes", "", "", addressed!(", axis (time|pitch)"), flip),
+    cmd(
+        "note.rotate",
+        "Rotate notes",
+        "",
+        "",
+        addressed!(
+            ", by (ticks; negative is left), span? (ticks they go round; default the pattern's length, answered as span): a note pushed past the end comes in at the start keeping its key and length, and one starting past the span stays"
+        ),
+        rotate,
+    ),
     cmd(
         "note.claw",
         "Claw machine",
@@ -560,6 +570,24 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
             n.key = (sum - i64::from(n.key)).clamp(0, 127) as u8;
         }
     }))
+}
+
+/// Moves the picked notes `by` ticks round the first `span` ticks of the pattern, by default its
+/// length as it plays. A note that starts past the span is not in the loop and stays where it is.
+/// The span is answered: a rotation may change an automatic length (a note brought round from the
+/// last bar), so a run of rotations passes the first one's span on to stay reversible.
+fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
+    let by = ranged(p, "by", -(MAX_TICK as f64), MAX_TICK as f64, None)? as i64;
+    let length = f64::from(s.project.pattern_len(index(p, "pattern", s.pattern)?));
+    let span = ranged(p, "span", 1.0, MAX_TICK as f64, Some(length))? as i64;
+    let (notes, indexes) = picked(s, p)?;
+    let mut out = change(notes, &indexes, |n| {
+        if i64::from(n.start) < span {
+            n.start = to_tick((i64::from(n.start) + by).rem_euclid(span));
+        }
+    });
+    out["span"] = json!(span);
+    Ok(out)
 }
 
 /// The key of the scale nearest to `key`; the lower one when two are equally near.
@@ -1225,6 +1253,32 @@ mod tests {
     }
 
     #[test]
+    fn rotate_wraps_round_the_score_and_back() {
+        let mut s = session(&[(0, 48, 60), (336, 48, 64)]);
+        run(&mut s, "note.rotate", json!({"by": 48}));
+        assert_eq!(notes(&s), [(48, 48, 60), (0, 48, 64)]);
+        run(&mut s, "note.rotate", json!({"by": -48}));
+        assert_eq!(notes(&s), [(0, 48, 60), (336, 48, 64)]);
+        // An automatic two-bar length becomes one as the last note comes round: passing the
+        // answered span on keeps going round two bars, and left undoes right.
+        let mut s = session(&[(0, 48, 60), (720, 48, 64)]);
+        let span = run(&mut s, "note.rotate", json!({"by": 48}))["span"].clone();
+        assert_eq!((notes(&s), span.clone()), (vec![(48, 48, 60), (0, 48, 64)], json!(768)));
+        run(&mut s, "note.rotate", json!({"by": -48, "span": span}));
+        assert_eq!(notes(&s), [(0, 48, 60), (720, 48, 64)]);
+        // A set length is the span, whatever starts later (here on another channel, and on this
+        // one, which stays put); only the selection moves, one undo step.
+        let mut s = session(&[(0, 24, 60), (96, 24, 62), (500, 24, 64)]);
+        run(&mut s, "note.add", json!({"channel": 1, "start": 1000, "key": 60}));
+        run(&mut s, "pattern.length", json!({"bars": 1}));
+        let undo = s.undo.len();
+        let out = run(&mut s, "note.rotate", json!({"indexes": [1, 2], "by": -192}));
+        assert_eq!((notes(&s), s.undo.len(), out), (vec![(0, 24, 60), (288, 24, 62), (500, 24, 64)], undo + 1, json!({"changed": 1, "span": 384})));
+        assert!(s.execute("note.rotate", &json!({})).is_err() && s.execute("note.rotate", &json!({"by": 24, "indexes": [9]})).is_err());
+        assert!(s.execute("note.rotate", &json!({"by": 24, "span": 0})).is_err());
+    }
+
+    #[test]
     fn flip_mirrors_in_time_and_pitch() {
         let mut s = session(&[(0, 24, 60), (48, 48, 64), (96, 24, 67)]);
         run(&mut s, "note.flip", json!({"axis": "time"}));
@@ -1368,7 +1422,7 @@ mod tests {
     #[test]
     fn empty_selections_and_empty_patterns_change_nothing() {
         let params = |extra: Value| {
-            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major"});
+            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major", "by": 24});
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             p
         };

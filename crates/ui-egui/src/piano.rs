@@ -55,6 +55,9 @@ const TRANSPOSE: [(Modifiers, Key, i32, &str, &str); 4] = [
     (Modifiers::SHIFT, Key::ArrowDown, -1, "semitoneDown", "Semitone down (Shift+Down)"),
 ];
 
+/// The arrows that rotate the notes with Ctrl+Shift, and the way each goes (in grid steps).
+const ROTATE: [(Key, i64); 2] = [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)];
+
 /// What the lane under the grid edits.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Lane {
@@ -170,6 +173,8 @@ enum Pick {
     Run(&'static str, Value),
     /// A command acting on the ruler selection, independently of the picked notes.
     Time(&'static str, Value),
+    /// The notes rotated this many ticks round the pattern ([`LoopcraftApp::rotate_notes`]).
+    Rotate(i64),
     /// A tool of [`pianotools::TOOLS`] whose dialog to open.
     Dialog(&'static str),
     Props,
@@ -229,6 +234,10 @@ pub(crate) struct View {
     pub said: Option<(String, Said)>,
     /// The pattern and channel the cursor's Shift range (`anchor`) and `passing` belong to.
     keys_in: (usize, usize),
+    /// The span the last rotation went round, in the channel and pattern it was in, on the notes
+    /// it rotated (`None`: all of them) and the project it left: the next rotation of the same
+    /// notes goes round the same span while nothing has changed.
+    rotated: Option<(std::sync::Arc<Project>, (usize, usize), Option<Vec<usize>>, u64)>,
 }
 
 /// The project revision, pattern and channel a grid command's words were said in.
@@ -282,6 +291,7 @@ impl Default for View {
             passing: None,
             said: None,
             keys_in: (0, 0),
+            rotated: None,
         }
     }
 }
@@ -343,6 +353,14 @@ fn keyboard(
             grid_command(app, command, far, (channel, pattern), (step, bar));
             continue;
         }
+        // Ctrl+Shift and Left or Right rotate the notes a grid step, as with the pointer over the roll.
+        if let Some((_, way)) =
+            ROTATE.into_iter().find(|(arrow, _)| *arrow == key).filter(|_| focus::same_held(Modifiers::COMMAND | Modifiers::SHIFT, modifiers))
+        {
+            settle_range(app);
+            app.rotate_notes(way * i64::from(step));
+            continue;
+        }
         // Only the arrows are left: the cursor's own. (With Alt they belong to a move bound elsewhere.)
         let (across, up) = if modifiers.command { (i64::from(bar), 12) } else { (i64::from(step), 1) };
         let (dtick, dkey) = match key {
@@ -376,15 +394,19 @@ fn keyboard(
     }
 }
 
+/// A Shift range that a command acts on is done: the next Shift move starts one where the cursor is.
+fn settle_range(app: &mut LoopcraftApp) {
+    if app.piano.anchor.take().is_some() {
+        app.piano.passing = Some(app.piano.selected.clone());
+    }
+}
+
 /// Runs the grid command `command` at the cursor (on the selection, when there is one), and brings
 /// the selection, the cursor and what is told in line with what it did. `far`: a move by a bar or
 /// an octave.
 fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, pattern): (usize, usize), (step, bar): (u32, u32)) {
     let (tick, pitch) = app.piano.cursor;
-    // A Shift range that a command acts on is done: the next Shift move starts one where the cursor is.
-    if app.piano.anchor.take().is_some() {
-        app.piano.passing = Some(app.piano.selected.clone());
-    }
+    settle_range(app);
     let mut params = json!({"channel": channel, "pattern": pattern, "start": tick, "key": pitch});
     let writes = matches!(command, "pianoRoll.addNote" | "pianoRoll.selectNote");
     if !writes && !app.piano.selected.is_empty() {
@@ -743,6 +765,31 @@ impl LoopcraftApp {
         // Run from the tools' dialog as well as from the roll: the selection is in line either way.
         self.piano.held.keep(&self.session.project);
         true
+    }
+
+    /// Rotates [`Self::note_targets`] `by` ticks round the pattern (`note.rotate`), so that the other
+    /// way brings them back: notes a time selection gave become the selection (once round they may
+    /// have left it), and while the same notes go round with nothing else changed the span is the
+    /// last rotation's (one that brought a note round from the last bar, or took a long one there,
+    /// may have changed an automatic pattern length). Other notes go round the length as it is.
+    pub(crate) fn rotate_notes(&mut self, by: i64) {
+        let within = (self.session.channel, self.session.pattern);
+        let targets = self.note_targets();
+        let mut params = json!({"by": by});
+        if let Some((project, at, rotated, span)) = &self.piano.rotated
+            && (*at, rotated) == (within, &targets)
+            && std::sync::Arc::ptr_eq(project, &self.session.project)
+        {
+            params["span"] = json!(span);
+        }
+        if let Some(targets) = &targets {
+            params["indexes"] = json!(targets);
+        }
+        let Some(out) = self.exec("note.rotate", params) else { return };
+        if let Some(targets) = &targets {
+            self.piano.select(targets.clone(), &self.session.project);
+        }
+        self.piano.rotated = out["span"].as_u64().map(|span| (self.session.project.clone(), within, targets, span));
     }
 }
 
@@ -1612,9 +1659,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let moves = nudges
             .into_iter()
             .flat_map(|(modifiers, by)| [(modifiers, Key::ArrowLeft, json!({"dstart": -by})), (modifiers, Key::ArrowRight, json!({"dstart": by}))]);
-        let keyed = TRANSPOSE
+        // Ctrl+Shift rotates a grid step round the pattern, as on the grid with the keyboard. Tried
+        // first: plain Ctrl's keys would take it too.
+        let keyed = ROTATE
             .into_iter()
-            .map(|(modifiers, key, semitones, ..)| (modifiers, key, Pick::Run("note.transpose", json!({"semitones": semitones}))))
+            .map(|(key, way)| (Modifiers::COMMAND | Modifiers::SHIFT, key, Pick::Rotate(way * i64::from(tool_grid))))
+            .chain(TRANSPOSE.into_iter().map(|(modifiers, key, semitones, ..)| (modifiers, key, Pick::Run("note.transpose", json!({"semitones": semitones})))))
             .chain(moves.map(|(modifiers, key, by)| (modifiers, key, Pick::Run("note.edit", by))))
             .chain([
                 (Modifiers::COMMAND, Key::A, Pick::SelectAll),
@@ -1816,6 +1866,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 
     match pick {
         Some(Pick::Run(command, params)) => drop(app.note_tool(command, params)),
+        Some(Pick::Rotate(by)) => app.rotate_notes(by),
         Some(Pick::Time(command, params)) => {
             if app.exec(command, params).and_then(|result| result["removed"].as_u64()).unwrap_or(0) > 0 {
                 app.piano.selected.clear();
@@ -2131,6 +2182,70 @@ mod tests {
         assert_eq!(h.state().session.view.piano.snap, None);
         click_cell(&mut h, 900.0, 67, Modifiers::NONE);
         assert_eq!(notes(&h).last().map(|n| n.0), Some(864));
+    }
+
+    #[test]
+    fn ctrl_shift_arrows_rotate_the_notes_a_snap_step_round_the_bar() {
+        let both = Modifiers::COMMAND | Modifiers::SHIFT;
+        let add = |h: &mut Harness<'_, LoopcraftApp>, starts: &[u32]| {
+            h.state_mut().exec("note.removeMany", json!({}));
+            for (i, start) in starts.iter().enumerate() {
+                h.state_mut().exec("note.add", json!({"start": start, "key": 60 + 4 * i, "len": 48}));
+            }
+            h.state_mut().piano.selected.clear();
+            h.run_steps(2);
+        };
+        let mut h = harness();
+        // A half beat of its own in 4/4: 48 ticks, last in the picker so the others keep their ids.
+        for (item, snap) in [("piano.snap.3", Snap::Beat), ("piano.snap.6", Snap::HalfBeat)] {
+            click(&mut h, "piano.snap");
+            click(&mut h, item);
+            assert_eq!(h.state().session.view.piano.snap, Some(snap));
+        }
+        add(&mut h, &[0, 336]);
+        press(&mut h, both, Key::ArrowRight);
+        assert_eq!(notes(&h), [(48, 48, 60), (0, 48, 64)], "the last half beat comes round to the first");
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!(notes(&h), [(0, 48, 60), (336, 48, 64)]);
+        assert_eq!(h.state().session.history().0.last(), Some(&"Rotate notes"));
+        // An automatic two-bar length that the first rotation shortens: the second goes round two bars still.
+        add(&mut h, &[0, 720]);
+        press(&mut h, both, Key::ArrowRight);
+        assert_eq!(notes(&h), [(48, 48, 60), (0, 48, 64)]);
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!(notes(&h), [(0, 48, 60), (720, 48, 64)]);
+        // Other notes go round the length as it is now: a long note taken to the last half beat
+        // makes the pattern two bars, and the next note selected goes on into the second.
+        add(&mut h, &[336]);
+        h.state_mut().exec("note.add", json!({"start": 0, "key": 72, "len": 96}));
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![1];
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!((notes(&h), h.state().session.project.pattern_len(0)), (vec![(336, 48, 60), (336, 96, 72)], 768));
+        h.state_mut().piano.selected = vec![0];
+        press(&mut h, both, Key::ArrowRight);
+        assert_eq!(notes(&h), [(384, 48, 60), (336, 96, 72)]);
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!(notes(&h), [(336, 48, 60), (336, 96, 72)], "the same notes back the same way");
+        // A note the time selection gave stays the target once it has come round out of it.
+        add(&mut h, &[0, 336]);
+        h.state_mut().session.view.piano.range = Some((336, 384));
+        press(&mut h, both, Key::ArrowRight);
+        assert_eq!((notes(&h), h.state().piano.selected.clone()), (vec![(0, 48, 60), (0, 48, 64)], vec![1]));
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!(notes(&h), [(0, 48, 60), (336, 48, 64)], "the note outside the range is untouched");
+        h.state_mut().session.view.piano.range = None;
+        // With the keyboard on the grid the same keys rotate, once; plain Ctrl still moves the cursor a bar.
+        add(&mut h, &[0, 336]);
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("piano.grid")));
+        h.run_steps(1);
+        press(&mut h, both, Key::ArrowRight);
+        assert_eq!(notes(&h), [(48, 48, 60), (0, 48, 64)]);
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!(notes(&h), [(0, 48, 60), (336, 48, 64)]);
+        let cursor = h.state().piano.cursor.0;
+        press(&mut h, Modifiers::COMMAND, Key::ArrowRight);
+        assert_eq!((h.state().piano.cursor.0, notes(&h)), (cursor + 384, vec![(0, 48, 60), (336, 48, 64)]));
     }
 
     #[test]
