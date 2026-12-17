@@ -279,13 +279,6 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
                 "clip {i} starts or ends inside a curved or stepped stretch of its curve, which merging would reshape: move that edge onto a point first"
             )));
         }
-        // Song time under a bent or stepped tempo curve is summed in steps counted from its clip's start, which
-        // a merge moves; under straight lines and holds it is exact wherever the steps fall.
-        if curve.target == Target::Tempo && !curve.points.iter().all(|pt| pt.straight() || pt.mode == CurveMode::Hold) {
-            return Err(Error::BadParam(format!(
-                "clip {i} is a tempo clip with curved or stepped stretches, and merging could change the song's timing: only straight and held tempo stretches are merged"
-            )));
-        }
         chosen.push((i, clip, curve));
     }
     chosen.sort_by_key(|(_, clip, _)| clip.start);
@@ -306,6 +299,21 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if b.muted != a.muted {
             return Err(Error::BadParam(format!("clip {j} is muted and clip {i} is not, or the other way round")));
+        }
+    }
+    // Song time is summed between the ticks where tempo clips start, end and have points (those of their
+    // whole curves, inside the clip or not), and under a bent or stepped curve in steps from its clip's
+    // start. A merge moves such ticks: under straight lines and holds alone time is exact wherever they fall.
+    if head.target == Target::Tempo {
+        let bent = project.clips.iter().enumerate().find(|(_, c)| {
+            matches!(c.source, ClipSource::Automation { index } if project.automation.get(index).is_some_and(|a| {
+                a.target == Target::Tempo && (a.lfo.on || !a.points.iter().all(|pt| pt.straight() || pt.mode == CurveMode::Hold))
+            }))
+        });
+        if let Some((u, _)) = bent {
+            return Err(Error::BadParam(format!(
+                "clip {u} is a tempo clip with curved or stepped stretches, and merging tempo clips could change the song's timing: only straight and held tempo curves are merged"
+            )));
         }
     }
     let (start, len) = (first.start, last.end() - first.start);
@@ -768,6 +776,21 @@ mod tests {
             // (To the f32 rounding of the tempo read at a span's middle: nanoseconds.)
             assert!((a - b).abs() < 1e-6, "{tick}: {a} {b}");
         }
+
+        // Two flat clips under a pulsed one that is not merged: the first's point past its end (tick 148)
+        // is where song time is cut under the pulse, and a merge would take it away.
+        let mut s = Session::default();
+        for points in [json!([[0, 0.25], [148, 0.25]]), json!([[0, 0.25], [96, 0.25]]), json!([[0, 0.25], [56, 0.5]])] {
+            run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": points}));
+        }
+        run(&mut s, "automation.shape", json!({"automation": 2, "index": 0, "mode": "pulse", "steps": 1}));
+        for (automation, track, start, len) in [(0, 0, 0, 116), (1, 0, 116, 96), (2, 1, 120, 56)] {
+            run(&mut s, "playlist.addClip", json!({"automation": automation, "track": track, "start": start, "len": len}));
+        }
+        let before = (s.project.clone(), s.history().0.len());
+        let refused = s.execute("playlist.mergeAutomation", &json!({"clips": [0, 1]})).unwrap_err().to_string();
+        assert!(refused.contains("clip 2") && refused.contains("timing"), "{refused}");
+        assert_eq!((s.project.clone(), s.history().0.len()), before);
     }
 
     #[test]
