@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+
+[lib]
+name = "loopcraft_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "loopcraft-cli"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 
@@ -13,3 +22,9 @@ loopcraft-engine = { workspace = true }
 loopcraft-automation = { workspace = true }
 loopcraft-audiofile = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+
+[dev-dependencies]
+clap_complete = { workspace = true }
+clap_mangen = { workspace = true }

@@ -69,6 +69,13 @@ With any tool:
   Lengths, offsets and tracks stay; with snap set to (none) nothing moves. It works with the pointer
   over the playlist or while the playlist's grid has the keyboard.
 
+A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
+that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
+left of a note it starts inside, from the clip's start. When playback runs through both pieces
+of a slice, the note rings across the cut. Starting playback or a range export at the cut plays
+the remaining part of the note, and an *As heard* MIDI export of the song writes it as a note from
+the clip's start. The choice is kept with the project.
+
 ## The clip menu
 
 Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-click the clip.
@@ -80,6 +87,8 @@ Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-c
 | Quantize start times | Moves the start of the clip, or of each selected clip, to the nearest snap line (<kbd>Shift</kbd>+<kbd>Q</kbd>) |
 | Split selected at the playhead | Cuts every selected clip the playhead lies inside (<kbd>Ctrl</kbd>+<kbd>E</kbd>) |
 | Make unique | Gives a pattern clip its own copy of the pattern, or an audio clip its own sampler channel. Both samplers use the original WAV, so you can retune one placement independently. Unfreeze a frozen track first. |
+| Replace with full pattern | Choose another pattern. This clip stays in place and plays the replacement from its beginning for its full length. |
+| Replace pattern and keep trim | Choose another pattern. This clip keeps its position, source offset and length. A clip trimmed to its second bar plays the replacement's second bar. |
 | Group, Ungroup | With two or more clips selected: they then move, mute and delete as one while **Options ▸ Enable groups** is on |
 | Consolidate selected clips to audio… | Bounces the clip, or the selected clips, in place: see below |
 | Select all of this source | Selects every clip of the same pattern or sound |
@@ -92,6 +101,8 @@ also removes other clips in the same groups.
 
 Automation can get the selected clip indices from the `clips` result of `playlist.selectStacked`
 or `playlist.selectOverlapping`. Both commands skip the hidden originals on frozen tracks.
+
+Undo after either replacement restores the clip's original pattern and trim.
 
 ### Consolidating clips to audio
 
@@ -246,7 +257,9 @@ Use it to save processor load on a finished track.
 
 ## The ruler
 
-- Click or drag to move the song position.
+- Click or drag to move the song position. With **Remember start position** on (Options menu, or
+  right-click the Stop button), Stop
+  goes back to the position you last set instead of the start, so every take starts there.
 - <kbd>Ctrl</kbd>+drag sets the **loop region**: in song mode, playback loops over it.
   <kbd>Ctrl</kbd>+click clears it.
 - <kbd>Shift</kbd>+drag makes a **time selection**. <kbd>Shift</kbd>+click clears it.
@@ -274,7 +287,7 @@ Right-click a marker to choose what it does in song mode, or to delete it.
 | End the song here | Red | The song ends here: playback wraps or stops, and an export is this long |
 | Jump to another marker | Blue | Playback goes on at the marker you pick in its submenu, or at the start of the song. Moving that marker takes the jump with it |
 | Pause here | Amber | Playback stops on the marker; Play goes on from it |
-| Stop here | Salmon | Playback stops and goes back to the start, as Stop does |
+| Stop here | Salmon | Playback stops and goes back to the start, as Stop does: with **Remember start position** on, to the position you last set instead |
 | Start recording | Pink | Record turns on as the song passes it |
 | Skip to the next marker | Teal | Playback passes over what lies between it and the next marker |
 

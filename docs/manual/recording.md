@@ -64,7 +64,26 @@ A click on the piano roll's ruler places the cursor. Nothing has to be playing.
 3. Stop. The take is one undo step. **Tools ▸ Macros ▸ Cancel recording** throws the take away
    instead.
 
-Recording writes into a pattern: in song mode the hint bar asks you to switch.
+### Recording into the song
+
+In song mode the notes go into the selected pattern, and the pattern goes into the playlist where
+playback began, on the first free track. To choose the track, place an empty clip of the pattern
+there first: the take records into it and the clip grows to fit what you play, with no second clip.
+While **Record** is armed, playback can continue past the last clip. An End marker still sets the
+song boundary. Stop finishes held and sustained notes. If the song loops back before the take’s
+clip, notes played there go in a clip covering that earlier part of the loop. One undo restores
+the notes and clips to their state before the take.
+
+The take stays in the pattern selected when recording began, even if you move it in the pattern
+list. Removing that pattern, using Undo or Redo, or opening another project ends the active take.
+Held notes follow their channel when you reorder the rack. With Blend off, switching channels
+before Stop keeps replacement on the channels you played. A pass over the song where you play no
+keys (recording only audio or automation, say) leaves the notes as they are. Seeking ends held
+notes at the position you left.
+
+A note that snaps to the end of a loop lands at the start of the next lap if recording continues
+there. At an End marker, or if you stop before the loop repeats, it lands on the last playable
+grid position.
 
 Options that change how a take is made, all in the Options menu:
 
@@ -72,12 +91,13 @@ Options that change how a take is made, all in the Options menu:
 |---|---|
 | Metronome (<kbd>Ctrl</kbd>+<kbd>M</kbd>) | A click on every beat while playing |
 | Recording precount | Recording starts after one bar of count-in |
-| Start on input | The song waits; the first note or sound starts it |
+| Start on input | The song waits; the first note or sound starts it. With Record off, the first note starts playback and is not written |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
 | Loop record | On: the pattern keeps looping and every lap adds notes. Off: writing stops after the first lap |
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |
 | Monitor input | The live audio input is heard through a mixer track (off by default: use headphones) |
-| Auto scrolling | The windows follow the playhead |
+| Auto scrolling | The playlist and the piano roll follow the playhead, turning a page when it reaches the edge |
+| Smooth scrolling | With Auto scrolling on, they scroll continuously instead, the playhead held in the middle of the window (not with Reduce motion on: they turn pages) |
 
 ## Recording audio
 
