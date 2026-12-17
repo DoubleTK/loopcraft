@@ -1,6 +1,7 @@
 //! Crash recovery. While a project has unsaved changes, the session keeps a copy in the user's
 //! data folder; a clean save, a clean exit or a new project removes it. If the copy is still there
-//! at start-up, the last session did not end cleanly and its work can be recovered.
+//! at start-up, the last session did not end cleanly and its work can be recovered. Each changed
+//! copy of a project that has a file is also kept among its backups (see [`crate::workspace`]).
 
 use std::path::PathBuf;
 
@@ -89,6 +90,10 @@ impl Session {
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
         self.autosaved = Some(self.revision);
+        // A named project also keeps each changed copy among its backups, stamped with the copy's time.
+        if let Some(project) = &self.path {
+            crate::workspace::copy_aside(project, &path).map_err(|e| Error::Io(format!("no backup: {e}")))?;
+        }
         Ok(true)
     }
 }
