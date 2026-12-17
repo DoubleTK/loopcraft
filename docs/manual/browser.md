@@ -31,7 +31,12 @@ folders and removes them. The browser shows audio files, SoundFonts and MIDI fil
 
 ![The Files tab with one folder open and the right-click menu of a sound](images/browser-files.png)
 
-- Click a sound to hear it.
+- Click a sound to hear it. Click a MIDI file to hear its notes, at the file's timing, played by a
+  plain preview tone: nothing is added to the project until you open it (right-click ▸ **Import**,
+  or a double-click), which offers the [import choices](files.md#import). Clicking another file
+  stops the one playing. The hint bar flags a partial MIDI preview when the five-minute window,
+  20,000-note limit or one-second limit on held notes affects playback. Hover over the hint bar
+  to read the full warning.
 - Right-click it for **Preview**, **Load into selected channel**, **Add as new channel**,
   **Add to favourites** and **Show in file manager**.
 - Right-click a folder to **Rescan** it, or to **Process…** its audio files: trim, mix to mono,

@@ -50,7 +50,7 @@ fn window(
     size: egui::Vec2,
     body: impl FnOnce(&mut LoopcraftApp, &mut Ui, Rect, Rect) -> Option<bool>,
 ) -> Option<bool> {
-    let (id, mut done) = (egui::Id::new(("composer", title)), None);
+    let (id, mut done) = (egui::Id::unique(("composer", title)), None);
     let open = widgets::window(app, ctx, id, title, workspace.center() - size / 2.0, workspace, frame, |app, ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter().clone();

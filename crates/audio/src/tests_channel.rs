@@ -2,7 +2,7 @@
 
 use super::channel::{Event, MAX_EVENTS, Played, Tone, cuts, expand, start};
 use super::*;
-use loopcraft_project::{Channel, ChannelSettings, Note, Plugin, PluginKind, STEP, drum};
+use loopcraft_project::{Channel, ChannelSettings, EffectSlot, Note, Plugin, PluginKind, STEP, drum, sampler as sm};
 
 const SR: u32 = 24000;
 
@@ -19,7 +19,7 @@ fn channel(set: &[(&str, f32)]) -> Channel {
 }
 
 fn note(key: u8, len: f64) -> Played {
-    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len, seed: 7 }
+    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len, seed: 7, porta: false }
 }
 
 fn expanded(channels: &[Channel], note: &Played, chord: &[u8]) -> Vec<Event> {
@@ -42,10 +42,10 @@ fn keys(set: &[(&str, f32)], note: &Played, chord: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_plain_channel_plays_the_note_as_written() {
-    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0, seed: 0 };
+    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, release: 0.0, len: 48.0, seed: 0, porta: false };
     assert_eq!(
         expanded(&[channel(&[])], &played, &[]),
-        [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0 }]
+        [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, release: 0.0, len: 48.0, porta: false }]
     );
     assert!(expanded(&[], &played, &[]).is_empty(), "a channel that is not there plays nothing");
 }
@@ -76,12 +76,16 @@ fn the_arpeggiator_walks_the_chord_in_its_direction_at_its_rate() {
 
 #[test]
 fn each_arpeggiated_tone_keeps_its_own_notes_filter_through_octaves_and_echoes() {
-    let chord = [Tone { key: 60, cutoff: -0.5, resonance: 0.25 }, Tone { key: 64, cutoff: 0.5, resonance: -0.25 }];
+    let chord = [
+        Tone { key: 60, cutoff: -0.5, resonance: 0.25, release: 0.0, porta: false },
+        Tone { key: 64, cutoff: 0.5, resonance: -0.25, release: 0.0, porta: true },
+    ];
     let set = [("arp", 1.0), ("arp_range", 2.0), ("echoes", 1.0)];
     let bar = Played { cutoff: -0.5, resonance: 0.25, ..note(60, 4.0 * f64::from(STEP)) };
-    let played: Vec<(u8, f32, f32)> = expanded_tones(&[channel(&set)], &bar, &chord).iter().map(|e| (e.key, e.cutoff, e.resonance)).collect();
-    let (low, high) = ((-0.5, 0.25), (0.5, -0.25));
-    let tone = |key: u8, (cutoff, resonance): (f32, f32)| [(key, cutoff, resonance); 2];
+    let played: Vec<(u8, f32, f32, bool)> = expanded_tones(&[channel(&set)], &bar, &chord).iter().map(|e| (e.key, e.cutoff, e.resonance, e.porta)).collect();
+    // And its own portamento flag: only the tones of the flagged note glide in, whatever the first note is.
+    let (low, high) = ((-0.5, 0.25, false), (0.5, -0.25, true));
+    let tone = |key: u8, (cutoff, resonance, porta): (f32, f32, bool)| [(key, cutoff, resonance, porta); 2];
     assert_eq!(played, [tone(60, low), tone(64, high), tone(72, low), tone(76, high)].concat());
     // A chord with filters sorted into order, one tone a key.
     let mut messy = vec![chord[1], chord[0], Tone::of(64)];
@@ -304,6 +308,685 @@ fn a_mono_channel_plays_one_note_and_glides_with_portamento() {
 }
 
 #[test]
+fn a_portamento_note_glides_in_from_the_note_before_it_over_the_porta_time() {
+    // A3 for a step and a half; A4 starts on the second beat, after A3 has let go, flagged or not.
+    let play = |set: &[(&str, f32)], porta: bool| render(&project(vec![(tone(set), vec![at(0, 2, 57), Note { porta, ..at(4, 8, 69) }])]));
+    let (plain, flagged) = (play(&[("porta", 250.0)], false), play(&[("porta", 250.0)], true));
+    assert!(near(hz(&plain, 0.52, 0.7), 69), "unflagged it starts at its key: {}", hz(&plain, 0.52, 0.7));
+    let rising = [hz(&flagged, 0.5, 0.6), hz(&flagged, 0.62, 0.72)];
+    assert!(225.0 < rising[0] && rising[0] < rising[1] && rising[1] < 435.0, "flagged it glides up from A3: {rising:?}");
+    assert!(near(hz(&flagged, 0.8, 1.4), 69), "and arrives at its key in the porta time: {}", hz(&flagged, 0.8, 1.4));
+    assert_eq!(plain.channels[0][..11900], flagged.channels[0][..11900], "the note before it is untouched");
+    // Without a porta time there is nothing to glide over; a flagged note with no note before it starts at its key.
+    assert_eq!(play(&[], true), play(&[], false));
+    let alone = render(&project(vec![(tone(&[("porta", 250.0)]), vec![Note { porta: true, ..at(4, 8, 69) }])]));
+    assert!(near(hz(&alone, 0.52, 0.7), 69), "{}", hz(&alone, 0.52, 0.7));
+    // Its own fine pitch is where it glides to; another channel's notes are not the one before it.
+    let fine = render(&project(vec![(tone(&[("porta", 250.0)]), vec![at(0, 2, 57), Note { porta: true, fine: 100.0, ..at(4, 8, 68) }])]));
+    assert!(near(hz(&fine, 0.8, 1.4), 69), "{}", hz(&fine, 0.8, 1.4));
+    let apart = render(&project(vec![(tone(&[]), vec![at(0, 2, 57)]), (tone(&[("porta", 250.0)]), vec![Note { porta: true, ..at(4, 8, 69) }])]));
+    assert!(near(hz(&apart, 0.52, 0.7), 69), "{}", hz(&apart, 0.52, 0.7));
+}
+
+/// `p` played live from the start for `secs`, in blocks of `frames`: the left channel.
+fn live(r: &mut Renderer, frames: usize, secs: f64) -> AudioBuffer {
+    let mut block = vec![0.0f32; frames * 2];
+    let mut heard = Vec::new();
+    while (heard.len() as f64) < secs * f64::from(SR) {
+        r.render(&mut block);
+        heard.extend(block.iter().step_by(2).copied());
+    }
+    AudioBuffer { sample_rate: SR, channels: vec![heard] }
+}
+
+#[test]
+fn a_portamento_note_glides_from_the_note_sounding_before_it_not_from_one_scheduled_before_it() {
+    // A3's echo, two octaves up, is scheduled with A3 and comes a second later: after A4 starts.
+    let set = [("porta", 250.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_pitch", 24.0)];
+    let out = render(&project(vec![(tone(&set), vec![at(0, 2, 57), Note { porta: true, ..at(4, 8, 69) }])]));
+    let rising = [hz(&out, 0.5, 0.6), hz(&out, 0.62, 0.72)];
+    assert!(225.0 < rising[0] && rising[0] < rising[1] && rising[1] < 435.0, "up from A3, not down from the echo: {rising:?}");
+    // Played from the other end of the keyboard, it starts all the way down there.
+    let wide = render(&project(vec![(tone(&[("porta", 250.0)]), vec![at(0, 2, 36), Note { porta: true, ..at(4, 8, 96) }])]));
+    let start = hz(&wide, 0.5, 0.54);
+    assert!(60.0 < start && start < 110.0, "from C2, not four octaves under C7: {start}");
+    assert!(near(hz(&wide, 0.9, 1.4), 96), "{}", hz(&wide, 0.9, 1.4));
+}
+
+#[test]
+fn starting_again_a_portamento_note_has_nothing_to_glide_from() {
+    // The flagged note is the first; the pass before ended on A3.
+    let p = project(vec![(tone(&[("porta", 250.0)]), vec![Note { porta: true, ..at(0, 4, 69) }, at(8, 4, 57)])]);
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
+    r.play();
+    let first = live(&mut r, 1200, 1.9);
+    r.stop();
+    r.play();
+    let again = live(&mut r, 1200, 1.9);
+    assert!(near(hz(&first, 0.02, 0.2), 69) && near(hz(&first, 1.1, 1.4), 57), "{} {}", hz(&first, 0.02, 0.2), hz(&first, 1.1, 1.4));
+    assert!(near(hz(&again, 0.02, 0.2), 69), "as from fresh, not from A3: {}", hz(&again, 0.02, 0.2));
+}
+
+#[test]
+fn a_portamento_glide_slides_and_legato_notes_each_take_over_at_their_frame_in_any_size_of_block() {
+    // In blocks of 1000 frames each starts in a block of its own; in blocks of 12000, all in one.
+    let heard = |p: &Project| {
+        [1000, 12000].map(|frames| {
+            let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+            r.play();
+            live(&mut r, frames, 1.5)
+        })
+    };
+    let alike = |heard: &[AudioBuffer; 2], from: f64, to: f64| {
+        let [small, large] = [&heard[0], &heard[1]].map(|out| hz(out, from, to));
+        assert!((small / large - 1.0).abs() < 0.01, "{from}–{to} s: {small} {large}");
+        small
+    };
+    // A4 glides in from A3 from 0.5 s to 0.75 s; a slide to C5 starts halfway, at 0.625 s, and
+    // one to D5 after it has arrived, at 0.875 s: all in one block of 12000 frames.
+    let slides = heard(&project(vec![(
+        tone(&[("porta", 250.0)]),
+        vec![at(0, 2, 57), Note { porta: true, ..at(4, 8, 69) }, Note { slide: true, ..at(5, 1, 72) }, Note { slide: true, ..at(7, 1, 74) }],
+    )]));
+    let before = alike(&slides, 0.55, 0.62);
+    assert!(240.0 < before && before < 435.0, "gliding before the first slide starts: {before}");
+    assert!(near(alike(&slides, 0.77, 0.87), 72), "the first slide is heard: {}", hz(&slides[1], 0.77, 0.87));
+    assert!(near(alike(&slides, 1.05, 1.3), 74), "and then the second: {}", hz(&slides[1], 1.05, 1.3));
+    // On a mono channel a legato note takes over the glide in, at its frame.
+    let legato = heard(&project(vec![(tone(&[("mono", 1.0), ("porta", 250.0)]), vec![at(0, 2, 57), Note { porta: true, ..at(4, 2, 69) }, at(5, 6, 72)])]));
+    let before = alike(&legato, 0.55, 0.62);
+    assert!(240.0 < before && before < 435.0, "gliding in before the legato note: {before}");
+    assert!(near(alike(&legato, 1.0, 1.3), 72), "{}", hz(&legato[1], 1.0, 1.3));
+}
+
+#[test]
+fn a_delayed_echo_of_a_portamento_note_glides_in_from_the_note_sounding_before_it() {
+    // E4 (flagged) at once, its echo a second later; C5 in between, at 0.5 s.
+    let set = [("porta", 250.0), ("echoes", 1.0), ("echo_time", 10.0)];
+    let out = render(&project(vec![(tone(&set), vec![Note { porta: true, ..at(0, 2, 64) }, at(4, 2, 72)])]));
+    assert!(near(hz(&out, 0.02, 0.2), 64), "nothing before the first: {}", hz(&out, 0.02, 0.2));
+    let falling = [hz(&out, 1.02, 1.1), hz(&out, 1.12, 1.2)];
+    assert!(515.0 > falling[0] && falling[0] > falling[1] && falling[1] > 335.0, "down from C5: {falling:?}");
+    assert!(near(hz(&out, 1.3, 1.45), 64), "{}", hz(&out, 1.3, 1.45));
+}
+
+#[test]
+fn the_polyphony_limit_holds_for_portamento_notes_in_any_size_of_block() {
+    // A flagged note and a plain one a step later, with room for one: the second ends the first.
+    let p = project(vec![(tone(&[("porta", 50.0), ("max_voices", 1.0)]), vec![Note { porta: true, ..at(4, 8, 57) }, at(5, 8, 69)])]);
+    let alone = render(&project(vec![(tone(&[]), vec![at(5, 8, 69)])]));
+    for frames in [1000, 12000] {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.play();
+        let out = live(&mut r, frames, 1.5);
+        let level = energy(&out, 0.8, 1.0) / energy(&alone, 0.8, 1.0);
+        assert!((level - 1.0).abs() < 0.05, "in blocks of {frames}, one note sounds: {level}");
+        assert!(near(hz(&out, 0.8, 1.0), 69), "{}", hz(&out, 0.8, 1.0));
+    }
+}
+
+#[test]
+fn what_a_channel_played_last_is_remembered_by_channel_and_by_chord() {
+    // Voices that have ended: what was kept in mind of them stands.
+    let gone = |_: u64| None;
+    let mut struck = Vec::with_capacity(2);
+    assert!(glided_from(&struck, 7, 0, gone).is_nan(), "nothing before the first note");
+    remember(&mut struck, 7, 0, (1, 57.0), gone);
+    assert!(glided_from(&struck, 7, 0, gone).is_nan(), "nor for a note of its chord");
+    remember(&mut struck, 7, 100, (2, 60.0), gone);
+    remember(&mut struck, 7, 100, (3, 64.0), gone);
+    assert_eq!(glided_from(&struck, 7, 100, gone), 57.0, "a tone of a chord glides from the note before the chord");
+    assert_eq!(glided_from(&struck, 7, 200, gone), 64.0, "the next from its last tone");
+    // While its voice sounds, the pitch it is at now; and the pitch it was at when the next came.
+    let at_62 = |id: u64| (id == 3).then_some(62.0);
+    assert_eq!(glided_from(&struck, 7, 200, at_62), 62.0);
+    // A note that started before the last one kept in mind changes nothing.
+    remember(&mut struck, 7, 50, (4, 40.0), gone);
+    assert_eq!(glided_from(&struck, 7, 200, gone), 64.0);
+    remember(&mut struck, 7, 300, (5, 48.0), at_62);
+    assert_eq!(glided_from(&struck, 7, 300, gone), 62.0);
+    assert!(glided_from(&struck, 8, 200, gone).is_nan(), "each channel its own");
+    remember(&mut struck, 8, 300, (6, 40.0), gone);
+    // Past the room made, the channel that played longest ago makes way, and nothing grows.
+    remember(&mut struck, 9, 400, (7, 50.0), gone);
+    assert_eq!((struck.len(), struck.capacity()), (2, 2));
+    assert!(glided_from(&struck, 7, 500, gone).is_nan());
+    assert_eq!((glided_from(&struck, 8, 500, gone), glided_from(&struck, 9, 500, gone)), (40.0, 50.0));
+}
+
+#[test]
+fn many_slides_in_one_block_each_take_over_at_their_frame() {
+    // A4 glides in from A3 from 0.5 s; from 0.55 s ten slides follow 8 ticks apart, the last to E5.
+    let slides = (0..10u32).map(|n| Note { start: 4 * STEP + 10 + 8 * n, len: 8, slide: true, ..at(0, 1, if n == 9 { 76 } else { 72 + 2 * (n as u8 % 2) }) });
+    let notes = [at(0, 2, 57), Note { porta: true, ..at(4, 12, 69) }].into_iter().chain(slides).collect();
+    let p = project(vec![(tone(&[("porta", 250.0)]), notes)]);
+    // In blocks of 12000 frames all of them fall in one; in blocks of 1000, a few in each.
+    let [small, large] = [1000, 12000].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.play();
+        live(&mut r, frames, 1.5)
+    });
+    for (from, to) in [(0.6, 0.7), (0.75, 0.85), (1.0, 1.4)] {
+        let (a, b) = (hz(&small, from, to), hz(&large, from, to));
+        assert!((a / b - 1.0).abs() < 0.01, "{from}–{to} s: {a} {b}");
+    }
+    assert!(near(hz(&large, 1.0, 1.4), 76), "the last slide is heard: {}", hz(&large, 1.0, 1.4));
+}
+
+#[test]
+fn a_note_played_while_porta_was_off_is_glided_from_when_it_sounds() {
+    // C5 echoes at 0.75 s, its voice made while the channel has no porta time; the porta time is
+    // set at 0.2 s, before A3 (flagged, at 0.625 s), which glides in from C5, not from the echo
+    // still to come. In blocks of 4800 frames A3 and the echo start in one, in blocks of 1000 in two.
+    let off = project(vec![(tone(&[("echoes", 1.0), ("echo_time", 9.0)]), vec![at(0, 2, 72), Note { porta: true, ..at(5, 1, 57) }])]);
+    let mut on = off.clone();
+    assert!(on.channels[0].settings.set("porta", 100.0));
+    let heard = [4800, 1000].map(|frames| {
+        let mut r = Renderer::new(Arc::new(off.clone()), bank(), SR as f32);
+        r.play();
+        let mut heard = live(&mut r, frames, 0.2);
+        drop(r.install(r.basis().stage(Arc::new(on.clone()))));
+        heard.channels[0].extend(live(&mut r, frames, 0.6).channels[0].iter());
+        heard
+    });
+    for out in &heard {
+        let falling = [hz(out, 0.63, 0.67), hz(out, 0.68, 0.72)];
+        assert!(520.0 > falling[0] && falling[0] > falling[1] && falling[1] > 225.0, "down from C5: {falling:?}");
+    }
+    let [one, two] = [&heard[0], &heard[1]].map(|out| hz(out, 0.63, 0.67));
+    assert!((one / two - 1.0).abs() < 0.01, "{one} {two}");
+}
+
+#[test]
+fn a_plucked_string_glides_in_from_the_whole_keyboard_away_at_a_bounded_cost() {
+    // Eight strings, each G9 then a flagged C-1 at 0.25 s: started ten octaves up, a string
+    // would take a thousand steps a frame.
+    let strings = |porta: bool| {
+        let mut plucked = tone(&[("porta", 250.0)]);
+        plucked.plugin = Plugin::new(PluginKind::Pluck);
+        let mut r = Renderer::new(
+            Arc::new(project((0..8).map(|_| (plucked.clone(), vec![at(0, 1, 127), Note { porta, ..at(2, 8, 0) }])).collect())),
+            bank(),
+            SR as f32,
+        );
+        r.play();
+        live(&mut r, 1200, 0.25);
+        r
+    };
+    let mut r = strings(true);
+    // 50 ms into its glide down from G9 itself, a fifth of the way.
+    let heard = live(&mut r, 1200, 0.05);
+    let low = r.voices.iter().find(|v| v.key == 0).map(|v| v.pitch());
+    assert!(low.is_some_and(|pitch| 95.0 < pitch && pitch < 110.0), "from G9: {low:?}");
+    assert!(heard.channels[0].iter().all(|s| s.is_finite() && s.abs() <= 1.0) && energy(&heard, 0.0, 0.05) > 0.0, "and heard");
+    // Over the first 50 ms of the glide, the steepest, its work stays within a few times a
+    // string played at its own pitch (the quickest of five tries of each).
+    let time = |porta: bool| {
+        let tries = (0..5).map(|_| {
+            let mut r = strings(porta);
+            let started = std::time::Instant::now();
+            live(&mut r, 1200, 0.05);
+            started.elapsed().as_secs_f64()
+        });
+        tries.fold(f64::INFINITY, f64::min)
+    };
+    let (gliding, plain) = (time(true), time(false));
+    assert!(gliding < plain * 20.0, "{gliding} s against {plain} s");
+}
+
+#[test]
+fn a_plucked_string_under_its_lowest_pitch_glides_in_from_the_pitch_heard_before_it() {
+    // C7, then a flagged C-1 at 0.25 s: the string has no length for C-1 and is tuned to its
+    // lowest pitch, but it starts at C7 all the same. Its pitch is how far round its loop the
+    // string goes in a frame.
+    let mut plucked = tone(&[("porta", 2000.0)]);
+    plucked.plugin = Plugin::new(PluginKind::Pluck);
+    let p = project(vec![(plucked, vec![at(0, 1, 96), Note { porta: true, ..at(2, 8, 0) }])]);
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
+    r.play();
+    live(&mut r, 100, 0.25);
+    let heard = live(&mut r, 1, 0.002);
+    let string = |r: &Renderer| r.voices.iter().find(|v| v.key == 0).and_then(|v| v.string());
+    let mut went = 0.0;
+    for _ in 0..10 {
+        let before = string(&r).unwrap();
+        r.render(&mut [0.0; 2]);
+        went += (string(&r).unwrap().0 - before.0).rem_euclid(before.1);
+    }
+    let start = went / 10.0 * SR as f32 / string(&r).unwrap().2;
+    assert!((start / loopcraft_dsp::note_hz(96.0) - 1.0).abs() < 0.01, "at C7: {start} Hz");
+    assert!(heard.channels[0].iter().any(|s| *s != 0.0), "and heard");
+}
+
+#[test]
+fn a_block_crowded_with_onsets_and_slides_sounds_as_small_blocks_of_it_do() {
+    // Sixteen channels, each with a held note, four flagged notes and ninety-six slides, a tick
+    // or two apart within half a second, and sixteen held notes nothing takes over: dozens of
+    // onsets and over a thousand slides of their voices in one block of 12000 frames, or a few
+    // in each of 48 blocks of 250.
+    let notes = |c: u32| {
+        let flagged = (0..4).map(move |k| Note { porta: true, start: 1 + 4 * c + 64 * k, ..at(0, 16, 55 + k as u8) });
+        let slides = (0..96).map(move |n| Note { start: 2 + c % 4 + n, len: 1, slide: true, ..at(0, 1, 50 + (n % 5) as u8) });
+        [at(0, 16, 48)].into_iter().chain(flagged).chain(slides).collect()
+    };
+    let held = (0..16).map(|_| (tone(&[]), vec![at(0, 16, 60)]));
+    let p = project((0..16).map(|c| (Channel { volume: 0.03, ..tone(&[("porta", 50.0)]) }, notes(c))).chain(held).collect());
+    let [one, many] = [12000, 250].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.play();
+        live(&mut r, frames, 0.5)
+    });
+    for from in (0..10).map(|n| f64::from(n) * 0.05) {
+        let (a, b) = (energy(&one, from, from + 0.05), energy(&many, from, from + 0.05));
+        assert!(a > 0.0 && (a / b - 1.0).abs() < 0.01, "{from} s: {a} {b}");
+    }
+}
+
+#[test]
+fn a_legato_note_whose_voice_has_run_out_starts_its_own_and_glides_in_from_the_last_heard() {
+    // A sample played as it was recorded, its note held a step and a half; C6 (flagged) comes
+    // at 0.25 s, legato, but the voice has ended by then: C6 starts a voice of its own and glides
+    // in from C5. A tenth of a second of sample ends before C6, a quarter of a second right
+    // there (its last frame the one before C6's); in one block, or in blocks of 1000.
+    let heard = [(SR / 10, 12000), (SR / 10, 1000), (SR / 4, 12000), (SR / 4, 1000)].map(|(len, frames)| {
+        let mut bank = SampleBank::new();
+        bank.insert("short".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![(0..len).map(|i| (i as f32 * 0.1).sin() * 0.5).collect()] }));
+        let mut sampler = Plugin::new(PluginKind::Sampler);
+        sampler.sample = "short".into();
+        let channel = Channel { plugin: sampler, volume: 1.0, ..channel(&[("mono", 1.0), ("porta", 250.0)]) };
+        let p = project(vec![(channel, vec![at(0, 3, 60), Note { porta: true, ..at(2, 2, 72) }])]);
+        let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
+        r.play();
+        let heard = live(&mut r, frames, 0.5);
+        let x = &heard.channels[0];
+        if len == SR / 4 {
+            assert!(x[len as usize - 1] != 0.0, "the sample's last frame is heard");
+        }
+        let c5 = hz(&heard, 0.01, 0.09);
+        let rising = [hz(&heard, 0.252, 0.28), hz(&heard, 0.30, 0.33)];
+        assert!(x[SR as usize / 4] == 0.0 && x[SR as usize / 4 + 1] != 0.0, "C6 starts at its own frame");
+        assert!(
+            c5 * 0.99 < rising[0] && rising[0] < c5 * 1.1 && rising[0] < rising[1],
+            "{len} frames of sample in blocks of {frames}: from {c5} Hz, {rising:?}"
+        );
+        rising
+    });
+    for [a, b] in &heard {
+        assert!((a / heard[0][0] - 1.0).abs() < 0.01 && (b / heard[0][1] - 1.0).abs() < 0.01, "{heard:?}");
+    }
+}
+
+/// A mono sampler channel with a sine of `len` frames, played as recorded on C5, and porta `ms`.
+fn short_sample(len: u32, ms: f32, notes: Vec<Note>) -> (Project, Arc<SampleBank>) {
+    let mut bank = SampleBank::new();
+    bank.insert("short".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![(0..len).map(|i| (i as f32 * 0.1).sin() * 0.5).collect()] }));
+    let mut sampler = Plugin::new(PluginKind::Sampler);
+    sampler.sample = "short".into();
+    let channel = Channel { plugin: sampler, volume: 1.0, ..channel(&[("mono", 1.0), ("porta", ms)]) };
+    (project(vec![(channel, notes)]), Arc::new(bank))
+}
+
+#[test]
+fn legato_notes_after_a_voice_that_ran_out_take_over_the_one_that_started_in_its_place() {
+    // A fifth of a second of sample under a note held half a second; E5 at 0.25 s and G5 at
+    // 0.375 s, legato. The sample has run out by E5, which starts a voice of its own; G5 glides
+    // that one on. One attack, then one glide, whatever the size of the blocks.
+    let (p, bank) = short_sample(SR / 5, 50.0, vec![at(0, 4, 60), at(2, 2, 64), at(3, 1, 67)]);
+    let heard = [12000, 1000, 250].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+        r.play();
+        live(&mut r, frames, 0.5).channels.swap_remove(0)
+    });
+    for other in &heard[1..] {
+        let far = heard[0].iter().zip(other).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(far < 1e-4, "{far}");
+    }
+    // G5 is heard on E5's voice: a sample started at 0.375 s would still sound at 0.5 s.
+    let (e5, g5) = (hz_of(&heard[0], 0.27, 0.36), hz_of(&heard[0], 0.39, 0.4));
+    assert!(e5 > 0.0 && g5 > e5, "{e5} {g5}");
+    assert!(heard[0][(0.44 * f64::from(SR)) as usize..].iter().all(|s| *s == 0.0), "one sample's length from E5, nothing");
+}
+
+/// Renders `p` with `bank` for `secs` in blocks of 24000, 1000 and 250 frames, and asserts all
+/// three play the same left channel.
+fn same_in_any_blocks(p: &Project, bank: &Arc<SampleBank>, secs: f64) -> Vec<f32> {
+    let heard = [24000, 1000, 250].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+        r.play();
+        live(&mut r, frames, secs).channels.swap_remove(0)
+    });
+    for (n, other) in heard.iter().enumerate().skip(1) {
+        let far = heard[0].iter().zip(other).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(far < 1e-4, "blocks #{n}: {far}");
+    }
+    heard[0].clone()
+}
+
+#[test]
+fn a_legato_note_in_the_amp_delay_of_a_voice_started_in_place_of_one_that_ran_out_starts_its_own() {
+    // A tenth of a second of sample a tenth of a second into its note, and a glide of a tenth
+    // of a second; E5 (flagged) at 0.25 s, legato, after the sample has run out: E5 starts a
+    // voice of its own, sounding from 0.35 s. G5 (flagged) at 0.3 s comes before that voice
+    // sounds, so starts one of its own too, from 0.4 s, gliding in from where E5 got to by then.
+    // C6 at 0.375 s, legato, takes E5's voice over, the one held there.
+    let notes = vec![at(0, 4, 60), Note { porta: true, ..at(2, 2, 64) }, Note { start: 58, len: 24, porta: true, ..at(0, 1, 67) }, at(3, 1, 72)];
+    let (mut p, bank) = short_sample(SR / 10, 100.0, notes);
+    if let Some(ch) = p.channels.first_mut() {
+        assert!(ch.plugin.set(sm::ENV_DELAY, 0.1));
+    }
+    let heard = same_in_any_blocks(&p, &bank, 0.6);
+    // E5's sample has ended by 0.45 s; G5's sounds on.
+    let g5 = energy(&AudioBuffer { sample_rate: SR, channels: vec![heard] }, 0.46, 0.5);
+    assert!(g5 > 0.0, "{g5}");
+    // At 0.41 s, in one block or in blocks of 240 frames: E5's voice glides on to C6 (to E5,
+    // a quarter of the way from C5 to E5 at 0.375 s, it would be at E♭5), and G5 has glided in
+    // from where it had got to at 0.4 s.
+    let [one, many] = [SR as usize * 41 / 100, 240].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+        r.play();
+        live(&mut r, frames, 0.41);
+        [64, 67].map(|key| r.voices.iter().find(|v| v.key == key).map_or(0.0, Voice::heard_pitch))
+    });
+    assert!(one[0] > 64.0 && one[1] > 62.0 && one[1] < 66.0, "{one:?}");
+    assert!((one[0] - many[0]).abs() < 0.01 && (one[1] - many[1]).abs() < 0.01, "{one:?} {many:?}");
+}
+
+#[test]
+fn a_legato_note_that_starts_in_place_of_a_voice_that_ran_out_cuts_off_its_cut_group() {
+    // A fifth of a second of sample under a note held half a second, on a channel whose notes
+    // cut a held tone off, which an Envelope Controller follows; E5 at 0.25 s (the first frame
+    // of a block of 1000 or 250 frames) or just after, legato, after the sample has run out,
+    // starts a voice of its own, and cuts the tone off there, whatever the size of the blocks.
+    // The controller lets go of the tone there too.
+    use loopcraft_project::envelope_controller as ev;
+    for start in [48, 49] {
+        let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
+        let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
+        assert!(sampled.settings.set("cut", 1.0));
+        let held = tone(&[("cut_by", 1.0)]);
+        let e5 = Note { start, len: 47, ..at(0, 1, 64) };
+        let mut p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57)])]);
+        let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+        for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0), (ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)] {
+            assert!(envelope.set(param, value));
+        }
+        p.mixer[1].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+        let heard = same_in_any_blocks(&p, &bank, 0.5);
+        let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
+        let (before, after) = (energy(&x, 0.1, 0.24), energy(&x, 0.27, 0.5));
+        assert!(before > 0.0 && after == 0.0, "tick {start}: {before} {after}");
+        // Where the controller is at 0.24 s and at 0.5 s, in one block to there or in blocks of 240 frames.
+        let levels = [(0.24, 5760), (0.24, 240), (0.5, 12000), (0.5, 240)].map(|(secs, frames)| {
+            let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+            r.play();
+            live(&mut r, frames, secs);
+            r.fx.get(1).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN)
+        });
+        assert!(levels[0] > 0.5 && (levels[0] - levels[1]).abs() < 1e-3, "tick {start}: {levels:?}");
+        assert!(levels[2] < 0.01 && (levels[2] - levels[3]).abs() < 1e-3, "tick {start}: {levels:?}");
+    }
+}
+
+#[test]
+fn a_legato_note_whose_voice_a_restarted_note_cut_off_starts_its_own() {
+    // A tone held under a note half a second long, which an Envelope Controller follows, and
+    // which a restarted note of another channel cuts off just after 0.25 s (its sample ran out):
+    // a legato note of the tone's at that frame (its voice fading out), or a few milliseconds
+    // later, finds no voice held and starts one of its own, in any size of block. The controller
+    // holds on through that note.
+    use loopcraft_project::envelope_controller as ev;
+    for start in [49, 50] {
+        let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
+        let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
+        assert!(sampled.settings.set("cut", 1.0));
+        let held = tone(&[("cut_by", 1.0), ("mono", 1.0), ("porta", 50.0)]);
+        let (e5, d5) = (Note { start: 49, len: 47, ..at(0, 1, 64) }, Note { start, len: 47, ..at(0, 1, 62) });
+        let mut p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57), d5])]);
+        let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+        for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0), (ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)] {
+            assert!(envelope.set(param, value));
+        }
+        p.mixer[1].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+        let heard = same_in_any_blocks(&p, &bank, 0.5);
+        // D5 from its first frame on, not A4 gliding there.
+        let d5 = hz_of(&heard, 0.28, 0.31);
+        assert!((d5 / 293.66 - 1.0).abs() < 0.01, "tick {start}: {d5} Hz");
+        // Where the controller is at 0.3 s, in one block to there or in blocks of 240 frames.
+        let levels = [7200, 240].map(|frames| {
+            let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+            r.play();
+            live(&mut r, frames, 0.3);
+            r.fx.get(1).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN)
+        });
+        assert!(levels[0] > 0.5 && (levels[0] - levels[1]).abs() < 1e-3, "tick {start}: {levels:?}");
+    }
+}
+
+#[test]
+fn a_slide_on_the_frame_of_a_legato_note_that_starts_its_own_voice_bends_it() {
+    // A fifth of a second of sample under a note held half a second; at 0.25 s E5, legato,
+    // after the sample has run out, starts a voice of its own, and a slide to G5 there bends
+    // it, in any size of block: also with a silent channel after it in the rack cutting the
+    // sampler's group off there, which cuts the voice that has run out, not E5's. (Its porta time
+    // has its note wait as the sampler's do, so it is played after them.)
+    let slide = Note { start: 48, len: 6, slide: true, ..at(0, 1, 67) };
+    let notes = vec![at(0, 4, 60), Note { start: 48, len: 24, ..at(0, 1, 64) }, slide];
+    for cut in [false, true] {
+        let (p, bank) = short_sample(SR / 5, 20.0, vec![]);
+        let mut sampled = p.channels.into_iter().next().unwrap_or_default();
+        assert!(sampled.settings.set("cut_by", 1.0));
+        let hit = (Channel { volume: 0.0, ..tone(&[("cut", 1.0), ("porta", 1.0)]) }, if cut { vec![at(2, 1, 60)] } else { vec![] });
+        let p = project(vec![(sampled, notes.clone()), hit]);
+        let heard = same_in_any_blocks(&p, &bank, 0.5);
+        let (c5, g5) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.3, 0.33));
+        assert!((g5 / c5 / 2f64.powf(7.0 / 12.0) - 1.0).abs() < 0.02, "cut {cut}: {c5} Hz, then {g5} Hz");
+    }
+}
+
+#[test]
+fn a_replacement_voice_applies_same_tick_slides_in_order_even_when_a_target_repeats() {
+    // The slides to G5 and C6 start with E5's replacement voice. A third slide back to G5
+    // has the same destination and duration as the first. The last slide sets the pitch.
+    for (keys, expected) in [(&[67, 72][..], 12.0), (&[67, 72, 67][..], 7.0)] {
+        let slides = keys.iter().map(|&key| Note { start: 48, len: 6, slide: true, ..at(0, 1, key) });
+        let notes = [at(0, 4, 60), Note { start: 48, len: 24, ..at(0, 1, 64) }].into_iter().chain(slides).collect();
+        let (p, bank) = short_sample(SR / 5, 20.0, notes);
+        let heard = same_in_any_blocks(&p, &bank, 0.5);
+        let (c5, to) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.3, 0.33));
+        let semis = 12.0 * (to / c5).log2();
+        assert!((semis - expected).abs() < 0.3, "{keys:?}: {c5} Hz, then {to} Hz");
+    }
+}
+
+#[test]
+fn a_note_that_starts_with_a_legato_note_whose_sample_runs_out_there_is_not_cut_by_it() {
+    // A quarter of a second of sample under a held C5, its last frame the one before C6's
+    // (legato) at 0.25 s, on a channel whose notes cut a tone off; the tone starts at 0.25 s too.
+    // C6 starts a voice of its own there, which does not cut the tone off: they start together.
+    let (p, bank) = short_sample(SR / 4, 20.0, vec![]);
+    let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
+    assert!(sampled.settings.set("cut", 1.0));
+    let tone = tone(&[("cut_by", 1.0)]);
+    let p = project(vec![(sampled, vec![at(0, 3, 60), at(2, 2, 72)]), (tone, vec![at(2, 2, 57)])]);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
+    assert!(energy(&x, 0.3, 0.45) > 0.0, "the tone sounds on");
+}
+
+#[test]
+fn a_legato_key_let_go_before_it_was_played_is_not_held() {
+    // On a mono channel with portamento, C5 is held; between two blocks E5 is pressed and let
+    // go. The voice that was to glide to E5 is let go, and nothing holds E5 after it.
+    let p = project(vec![(tone(&[("mono", 1.0), ("porta", 50.0)]), vec![])]);
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
+    let mut out = vec![0.0f32; 2 * 256];
+    r.note_on(0, 60, 0.8);
+    r.render(&mut out);
+    r.note_on(0, 64, 0.8);
+    r.note_off(0, 64);
+    for _ in 0..SR as usize / 256 {
+        r.render(&mut out);
+    }
+    let held: Vec<u8> = r.voices.iter().filter(|v| v.held_at(0)).map(|v| v.key).collect();
+    assert!(!held.contains(&64), "{held:?}");
+}
+
+#[test]
+fn releasing_a_pending_legato_key_does_not_retrigger_a_one_shot_sample() {
+    let (mut p, bank) = short_sample(SR / 2, 50.0, vec![]);
+    assert!(p.channels[0].plugin.set(sm::ONE_SHOT, 1.0));
+    let p = Arc::new(p);
+    let [release, tapped] = [false, true].map(|tap| {
+        let mut r = Renderer::new(p.clone(), bank.clone(), SR as f32);
+        let mut out = [0.0; 2 * 256];
+        r.note_on(0, 60, 0.8);
+        r.render(&mut out);
+        assert!(out.iter().any(|s| *s != 0.0), "C5 sounds before release");
+        if tap {
+            r.note_on(0, 64, 0.8);
+            r.note_off(0, 64);
+        } else {
+            r.note_off(0, 60);
+        }
+        live(&mut r, 256, 0.5).channels.swap_remove(0)
+    });
+    assert!(release == tapped, "tapping E5 between blocks should leave only C5's release");
+}
+
+#[test]
+fn a_slide_on_the_frame_a_sample_runs_out_at_bends_the_voice_its_legato_note_starts() {
+    // A quarter of a second of sample under a held C5, its last frame the one before C6's
+    // (legato) at 0.25 s, where a slide to E6 is too: C6 starts a voice of its own there, which
+    // the slide bends, in any size of block.
+    let slide = Note { start: 48, len: 6, slide: true, ..at(0, 1, 76) };
+    let (p, bank) = short_sample(SR / 4, 20.0, vec![at(0, 3, 60), at(2, 2, 72), slide]);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let (c5, e6) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.29, 0.32));
+    assert!((e6 / c5 / 2f64.powf(16.0 / 12.0) - 1.0).abs() < 0.02, "{c5} Hz, then {e6} Hz");
+}
+
+#[test]
+fn a_restarted_sampler_voice_starts_its_song_synced_lfo_where_the_song_is() {
+    // A sampler whose LFO, a beat long, runs with the song and shakes its volume: a legato note
+    // after the sample ran out starts a voice of its own in the middle of a block, with the LFO
+    // at its rate and where the song has it, as in blocks of any size.
+    let notes = vec![at(0, 4, 60), Note { start: 49, len: 47, ..at(0, 1, 64) }];
+    let (mut p, bank) = short_sample(SR / 5, 50.0, notes);
+    if let Some(ch) = p.channels.first_mut() {
+        for (param, value) in [(sm::LFO_VOLUME, 1.0), (sm::LFO_SYNC, 5.0), (sm::LFO_RUN, 1.0)] {
+            assert!(ch.plugin.set(param, value));
+        }
+    }
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    assert!(energy(&AudioBuffer { sample_rate: SR, channels: vec![heard] }, 0.26, 0.4) > 0.0);
+}
+
+#[test]
+fn a_slide_bends_the_voice_a_legato_note_held_on_past_it() {
+    // A fifth of a second of sample under a note held half a second; E5 at 0.25 s, legato and
+    // short, after the sample has run out, starts a voice of its own; G5 takes it over before it
+    // ends and holds it on past a slide to C6 at 0.3125 s, which bends it, in any size of block.
+    let slide = Note { start: 60, len: 6, slide: true, ..at(0, 1, 72) };
+    let notes = vec![at(0, 4, 60), Note { start: 48, len: 6, ..at(0, 1, 64) }, Note { start: 52, len: 30, ..at(0, 1, 67) }, slide];
+    let (p, bank) = short_sample(SR / 5, 20.0, notes);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let (g5, c6) = (hz_of(&heard, 0.285, 0.31), hz_of(&heard, 0.34, 0.36));
+    assert!(c6 > g5 * 1.2, "{g5} Hz, then {c6} Hz");
+}
+
+#[test]
+fn a_cut_meant_for_a_voice_that_ran_out_cuts_the_one_started_in_its_place() {
+    // A fifth of a second of sample under a note held half a second; E5 at 0.25 s, legato,
+    // after it has run out, starts a voice of its own. A silent channel cuts the group off at
+    // 0.37 s, before that sample ends (by 0.41 s): E5 is cut off there, whatever the size of
+    // the blocks.
+    let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
+    let mut sampled = p.channels.into_iter().next().unwrap_or_default();
+    assert!(sampled.settings.set("cut_by", 1.0));
+    let cutter = Channel { volume: 0.0, ..tone(&[("cut", 1.0)]) };
+    let p = project(vec![(sampled, vec![at(0, 4, 60), at(2, 2, 64)]), (cutter, vec![Note { start: 71, ..at(0, 1, 60) }])]);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
+    let (before, after) = (energy(&x, 0.3, 0.36), energy(&x, 0.38, 0.5));
+    assert!(before > 0.0 && after == 0.0, "{before} {after}");
+}
+
+/// [`hz`] of a left channel at [`SR`].
+fn hz_of(x: &[f32], from: f64, to: f64) -> f64 {
+    hz(&AudioBuffer { sample_rate: SR, channels: vec![x.to_vec()] }, from, to)
+}
+
+#[test]
+fn a_frame_a_voice_does_not_play_is_no_pitch_it_was_heard_at() {
+    // A quarter of a second of sample under a held C5; at 0.25 s, as the sample ends, C9
+    // (flagged) takes over, legato, with a glide of a millisecond. The voice ends at that frame
+    // without playing it: C9 starts a voice of its own, gliding up from C5, not from a glide
+    // step the old voice never played.
+    let (p, bank) = short_sample(SR / 4, 1.0, vec![at(0, 3, 60), Note { porta: true, ..at(2, 2, 108) }]);
+    let mut r = Renderer::new(Arc::new(p), bank, SR as f32);
+    r.play();
+    live(&mut r, SR as usize / 4, 0.25);
+    r.render(&mut [0.0; 2]);
+    // One frame of 24 into its 48-semitone glide.
+    let up = r.voices.iter().find(|v| v.key == 108).map(Voice::heard_pitch);
+    assert!(up.is_some_and(|pitch| (pitch - 62.0).abs() < 0.01), "{up:?}");
+}
+
+#[test]
+fn a_portamento_note_glides_in_from_where_the_note_before_it_got_to() {
+    // A3, then A4 at 0.25 s gliding in from it over 400 ms, but cut off on the way by A2 at 0.5 s:
+    // A4 got about five eighths of the way up, and A2 glides down from there, not from A4.
+    let p = project(vec![(
+        tone(&[("mono", 1.0), ("porta", 400.0)]),
+        vec![at(0, 1, 57), Note { porta: true, ..at(2, 1, 69) }, Note { porta: true, ..at(4, 4, 45) }],
+    )]);
+    let out = render(&p);
+    let start = hz(&out, 0.502, 0.53);
+    let (low, high) = (loopcraft_dsp::note_hz(62.0), loopcraft_dsp::note_hz(66.0));
+    assert!(f64::from(low) < start && start < f64::from(high), "from where A4 was: {start} Hz");
+}
+
+#[test]
+fn a_legato_note_further_than_a_glide_goes_is_glided_from_where_its_glide_arrives() {
+    // C#1, then B6 seventy semitones up at 0.25 s, legato: the glide stops four octaves up, at
+    // C#5. A flagged note after it glides in from there.
+    let p = project(vec![(tone(&[("mono", 1.0), ("porta", 50.0)]), vec![at(0, 4, 25), at(2, 2, 95), Note { porta: true, ..at(6, 2, 60) }])]);
+    let id = p.channels[0].id;
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
+    r.play();
+    let heard = live(&mut r, 1000, 0.7);
+    assert!(near(hz(&heard, 0.3, 0.45), 73), "{}", hz(&heard, 0.3, 0.45));
+    assert_eq!(glided_from(&r.struck, id, u64::MAX, sounding(&r.voices)), 73.0);
+}
+
+#[test]
+fn a_note_that_never_sounds_is_never_glided_from() {
+    // A Sampler with no sample makes no voice: nothing is kept in mind.
+    let mut r = Renderer::new(Arc::new(project(vec![(Channel { plugin: Plugin::new(PluginKind::Sampler), ..channel(&[]) }, vec![])])), bank(), SR as f32);
+    r.note_on(0, 57, 1.0);
+    live(&mut r, 1000, 0.1);
+    assert_eq!((r.voice_count(), r.struck.len()), (0, 0));
+}
+
+#[test]
+fn the_pitch_memory_has_room_for_the_rack_made_when_the_project_is_staged() {
+    let p = |channels: usize| project((0..channels).map(|_| (tone(&[]), vec![])).collect());
+    let mut r = Renderer::new(Arc::new(p(3)), bank(), SR as f32);
+    assert_eq!(r.struck.capacity(), 4);
+    r.note_on(0, 57, 1.0);
+    live(&mut r, 1000, 0.05);
+    drop(r.install(r.basis().stage(Arc::new(p(300)))));
+    assert_eq!((r.struck.capacity(), r.struck.len()), (512, 1), "grown, and what was remembered moved over");
+    drop(r.install(r.basis().stage(Arc::new(p(2)))));
+    assert_eq!((r.struck.capacity(), r.struck.len()), (512, 1), "never shrunk under the renderer");
+    // A channel taken out of the rack is forgotten with it.
+    let mut fewer = p(3);
+    fewer.channels.remove(0);
+    drop(r.install(r.basis().stage(Arc::new(fewer))));
+    assert!(r.struck.is_empty());
+}
+
+#[test]
 fn the_polyphony_limit_ends_the_oldest_held_note() {
     let play = |set: &[(&str, f32)]| render(&project(vec![(tone(set), vec![at(0, 8, 57), at(2, 6, 64), at(4, 4, 69)])]));
     let (all, two, one) = (play(&[]), play(&[("max_voices", 2.0)]), play(&[("max_voices", 1.0)]));
@@ -375,6 +1058,20 @@ fn a_layer_plays_both_children_from_the_song_and_from_the_keys() {
         r.render(&mut block);
     }
     assert_eq!((r.voice_count(), r.peaks[1][0]), (0, 0.0));
+
+    // The layer removed while its key is held: the children it holds are let go, and the key
+    // coming up on what is now the first channel ends nothing else.
+    r.note_on(0, 60, 1.0);
+    r.render(&mut block);
+    let mut rest = (*r.project()).clone();
+    rest.channels.remove(0);
+    r.set_project(Arc::new(rest));
+    r.play();
+    r.note_off(0, 60);
+    for _ in 0..20 {
+        r.render(&mut block);
+    }
+    assert!(r.playing && r.voice_count() == 0 && block.iter().all(|s| *s == 0.0));
 }
 
 #[test]

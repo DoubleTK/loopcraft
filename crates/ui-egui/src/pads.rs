@@ -26,7 +26,7 @@ const SOFTEST: f32 = 0.25;
 
 /// The pad the window shows the sample and the settings of: the one last touched.
 pub(crate) fn selected(ui: &Ui, tag: &str) -> usize {
-    ui.data(|d| d.get_temp::<usize>(egui::Id::new((tag, "pad")))).unwrap_or(0).min(dp::PADS - 1)
+    ui.data(|d| d.get_temp::<usize>(egui::Id::unique((tag, "pad")))).unwrap_or(0).min(dp::PADS - 1)
 }
 
 /// The parameters the knobs show: the pad's own, then the kit's.
@@ -53,8 +53,8 @@ pub(crate) fn key_pad(plugin: &Plugin, key: u8) -> Option<String> {
 /// keyboard or a pad, and those a note of the playing pattern or song has under the playhead.
 /// shortcut: a clip longer than its pattern shows the pattern's first pass only; follow the loop
 /// if kits are ever watched through one.
-fn sounding(app: &LoopcraftApp, project: &Project, channel: usize, id: u32) -> u16 {
-    let mut lit = app.held.iter().filter(|held| held.1 == channel).filter_map(|held| dp::pad_of(held.0)).fold(0u16, |lit, pad| lit | 1 << pad);
+fn sounding(app: &LoopcraftApp, project: &Project, id: u32) -> u16 {
+    let mut lit = app.held.iter().filter(|held| held.1.id() == Some(id)).filter_map(|held| dp::pad_of(held.0)).fold(0u16, |lit, pad| lit | 1 << pad);
     if !app.rolling() {
         return lit;
     }
@@ -91,14 +91,14 @@ fn sounding(app: &LoopcraftApp, project: &Project, channel: usize, id: u32) -> u
 pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: usize, plugin: &Plugin, tag: &str) {
     let p = ui.painter().clone();
     let project = app.session.project.clone();
-    let lit = sounding(app, &project, channel, project.channels.get(channel).map_or(0, |c| c.id));
-    let (chosen, copied_at, struck_at) = (selected(ui, tag), egui::Id::new((tag, "copied")), egui::Id::new((tag, "struck")));
+    let lit = sounding(app, &project, project.channels.get(channel).map_or(0, |c| c.id));
+    let (chosen, copied_at, struck_at) = (selected(ui, tag), egui::Id::unique((tag, "copied")), egui::Id::unique((tag, "struck")));
     let copied = ui.data(|d| d.get_temp::<usize>(copied_at));
     let names: Vec<String> = (0..dp::PADS).map(|pad| dp::label(plugin, pad)).collect();
     // What the pointer does this frame: the pad it holds down and how hard, the pad it touched, and what a menu asked for.
     let (mut struck, mut touched, mut asked): (Option<(u8, f32)>, Option<usize>, Option<(&'static str, Value)>) = (None, None, None);
     // To the keyboard the pads are one Tab stop: the arrows go from pad to pad, Enter and Space strike.
-    let grid = egui::Id::new((tag, "pads"));
+    let grid = egui::Id::unique((tag, "pads"));
     let keyed = ui.input(|i| i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
     for (pad, name) in names.iter().enumerate() {
         // Numbered from the bottom left, row by row, as drum pads are.
@@ -182,7 +182,7 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
         });
     }
     if let Some(pad) = touched {
-        ui.data_mut(|d| d.insert_temp(egui::Id::new((tag, "pad")), pad));
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique((tag, "pad")), pad));
     }
     // The pad under the pointer is a held key: it goes down once and comes up when let go.
     let was = ui.data(|d| d.get_temp::<u8>(struck_at));
@@ -302,10 +302,10 @@ mod tests {
             let held = rig.app().held.clone();
             rig.frames(20);
             assert!(done.try_recv().unwrap()["ok"] == true && rig.app().held.is_empty());
-            (held.len(), held[0].0, held[0].1, held[0].3.unwrap())
+            (held.len(), held[0].0, held[0].1.index(&rig.app().session.project), held[0].3.unwrap())
         };
         let hard = press(fourth.center_top() + vec2(0.0, 2.0));
-        assert!((hard.0, hard.1, hard.2) == (1, 63, channel) && hard.3 > 0.9, "{hard:?}");
+        assert!((hard.0, hard.1, hard.2) == (1, 63, Some(channel)) && hard.3 > 0.9, "{hard:?}");
         assert!(press(fourth.center_bottom() - vec2(0.0, 2.0)).3 < 0.35);
         assert_eq!(rig.app().session.channel, channel, "the kit is the selected channel from then on");
         // The pad that was touched is the one the knobs and the sample are of.
@@ -342,8 +342,8 @@ mod tests {
     #[test]
     fn the_pads_are_one_tab_stop_walked_by_the_arrows_and_struck_by_enter() {
         let (mut rig, channel, tag) = rig();
-        let on = |rig: &Rig| (0..dp::PADS).find(|pad| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::new(format!("{tag}.pad{pad}"))));
-        rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(format!("{tag}.pad0"))));
+        let on = |rig: &Rig| (0..dp::PADS).find(|pad| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(format!("{tag}.pad{pad}"))));
+        rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(format!("{tag}.pad0"))));
         rig.frames(3);
         // Right is the pad beside it, Up the one above (four on); at the edge an arrow stays.
         for (key, pad) in [("ArrowRight", 1), ("ArrowUp", 5), ("ArrowLeft", 4), ("ArrowLeft", 4), ("ArrowDown", 0), ("ArrowDown", 0), ("ArrowUp", 4)] {
@@ -353,7 +353,7 @@ mod tests {
         // Enter strikes the pad for as long as it is held: a key of the kit's channel goes down and comes up.
         rig.send("ui.key", json!({"key": "Enter", "action": "down"}));
         let held = rig.app().held.clone();
-        assert!(held.len() == 1 && (held[0].0, held[0].1) == (dp::key_of(4), channel), "{held:?}");
+        assert!(held.len() == 1 && (held[0].0, held[0].1.index(&rig.app().session.project)) == (dp::key_of(4), Some(channel)), "{held:?}");
         rig.send("ui.key", json!({"key": "Enter", "action": "up"}));
         assert!(rig.app().held.is_empty());
         // A tap is a strike too, and the pad struck is the one the knobs are of.

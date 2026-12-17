@@ -15,18 +15,18 @@
 //! counted in the answer's `dropped`, never passed over in silence.
 //!
 //! **Export** (`file.exportMidi`) writes the song (the playlist's pattern clips, as they play: a
-//! clip plays the notes that start inside it, once; muted clips and tracks are left out) or one
-//! pattern, a track per channel, with the tempo map of the tempo automation, the time signature
-//! and the markers. `expand` writes what is heard instead of what is written: arpeggios, echoes
+//! clip plays the notes that start inside it, once; muted clips and tracks are left out), one
+//! pattern, or one channel of a pattern (the score of a piano roll), a track per channel, with
+//! the tempo map of the tempo automation, the time signature and the markers. `expand` writes what is heard instead of what is written: arpeggios, echoes
 //! and layers played out, swing and the channel's time shift applied, silent channels left out.
 //! Cut groups, mono and polyphony limits end sounds, not notes, and are not written. Muted notes
 //! and slide notes are never written; a note's own pan and fine pitch are dropped (a pan would be
 //! a controller for the whole MIDI channel, not for the note) and counted.
 //!
-//! Drum instruments go to MIDI channel 10 on the General MIDI percussion keys of their pieces, and
-//! come back from them.
+//! Songs and patterns use General MIDI percussion keys on channel 10 for drums. A piano-roll
+//! score keeps each drum note at its written pitch on a pitched MIDI channel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -51,7 +51,7 @@ pub(crate) const IMPORT_PARAMS: &str = "path, mode? (appendChannels|newProject|i
      soundfont? (path of an .sf2: every channel plays its preset of the file's program), tick? (where it lands), track? (the playlist track of its clips), \
      intoPattern: channel?, pattern?, part? (one track or channel of the file; all of them merged when omitted). Answers channels, patterns, notes, bpm, dropped, warnings";
 
-pub(crate) const EXPORT_PARAMS: &str = "path, what? (song|pattern; `mode` says the same), split? (byChannel|single: one track for all), expand? (true writes what is heard: arpeggios, echoes, layers, swing)";
+pub(crate) const EXPORT_PARAMS: &str = "path, what? (song|pattern|channel; channel is the piano roll's score, one channel of the selected pattern; `mode` says the same), channel? (for channel: the selected one when omitted), split? (byChannel|single: one track for all), expand? (true writes what is heard: arpeggios, echoes, layers, swing)";
 
 pub const COMMANDS: &[Command] = &[
     no_history(cmd("file.midiInfo", "MIDI file summary", "", "", "path: answers summary, tracks, notes, seconds, bpm, signature, warnings", |_, p| {
@@ -360,24 +360,120 @@ fn stem(path: &str) -> String {
 
 /// The file at `path`, its ticks counted as the project's.
 fn load(path: &str) -> Result<midi::Smf> {
-    let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
-    if std::fs::metadata(path).map_err(|e| failed(&e))?.len() > MAX_FILE {
-        return Err(failed(&format!("a MIDI file of more than {} MB is not read", MAX_FILE >> 20)));
-    }
-    let mut smf = midi::read(&crate::read_file(path).map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
+    project_midi(path, &read_midi_bytes(path)?)
+}
+
+fn project_midi(path: &str, bytes: &[u8]) -> Result<midi::Smf> {
+    let mut smf = midi::read(bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     smf.rescale(PPQ as u16);
     Ok(smf)
 }
 
+fn read_midi_bytes(path: &str) -> Result<Vec<u8>> {
+    let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
+    if std::fs::metadata(path).map_err(|e| failed(&e))?.len() > MAX_FILE {
+        return Err(failed(&format!("a MIDI file of more than {} MB is not read", MAX_FILE >> 20)));
+    }
+    crate::read_file(path).map_err(|e| failed(&e))
+}
+
+/// When a tick of the file plays, in seconds from its start, by its tempo map.
+fn clock(smf: &midi::Smf) -> impl Fn(u32) -> f64 {
+    let per_tick = move |bpm: f64| 60.0 / (bpm.max(1e-3) * f64::from(smf.ppq));
+    // (tick, seconds there, BPM from there on) at each tempo change.
+    let mut marks = vec![(0u32, 0.0f64, 120.0f64)];
+    for t in &smf.tempos {
+        let (at, secs, bpm) = marks.last().copied().unwrap_or((0, 0.0, 120.0));
+        let tick = t.tick.max(at);
+        marks.push((tick, secs + f64::from(tick - at) * per_tick(bpm), t.bpm));
+    }
+    move |tick| {
+        let i = marks.partition_point(|m| m.0 <= tick).saturating_sub(1);
+        marks.get(i).map_or(0.0, |&(at, secs, bpm)| secs + f64::from(tick.saturating_sub(at)) * per_tick(bpm))
+    }
+}
+
 /// How long the file plays, by its tempo map.
 fn seconds(smf: &midi::Smf) -> f64 {
-    let (mut at, mut bpm, mut secs) = (0u32, 120.0f64, 0.0);
-    let ends = std::iter::once((smf.ticks, 0.0));
-    for (tick, next) in smf.tempos.iter().map(|t| (t.tick.min(smf.ticks), t.bpm)).chain(ends) {
-        secs += f64::from(tick.saturating_sub(at)) * 60.0 / (bpm.max(1e-3) * f64::from(PPQ));
-        (at, bpm) = (at.max(tick), next);
+    clock(smf)(smf.ticks)
+}
+
+/// The sample rate of a MIDI file's preview: enough for its plain tone.
+const PREVIEW_RATE: u32 = 32_000;
+/// The most of a MIDI file a preview plays, the most notes it sounds, and the longest one note
+/// rings (the tone has died away by then), so that a huge file costs a bounded moment and memory.
+const PREVIEW_SECONDS: f64 = 300.0;
+const PREVIEW_NOTES: usize = 20_000;
+const PREVIEW_RING: f64 = 1.0;
+/// The fade in and out of each note of the preview tone.
+const PREVIEW_ATTACK: f64 = 0.005;
+const PREVIEW_RELEASE: f64 = 0.05;
+
+/// The notes of the MIDI file at `path` played at its timing by a plain, soft tone (no channel,
+/// no instrument, nothing in the project), and what the file holds as `file.midiInfo` says it.
+pub(crate) fn preview(path: &str) -> Result<(loopcraft_dsp::AudioBuffer, Value)> {
+    // The import reader normalizes through 960 PPQ. Audition the original event ticks.
+    let bytes = read_midi_bytes(path)?;
+    let mut result = info(&project_midi(path, &bytes)?, path);
+    let source = midi::read_legacy(&bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let (audio, limits) = render_preview(&source);
+    let mut warnings = source.warnings;
+    if !limits.is_empty() {
+        let notice = limits.join(", ");
+        result["summary"] = json!(format!("{notice} · Partial preview · {}", result["summary"].as_str().unwrap_or_default()));
+        warnings.insert(0, notice);
     }
-    secs
+    result["warnings"] = json!(warnings);
+    Ok((audio, result))
+}
+
+fn render_preview(smf: &midi::Smf) -> (loopcraft_dsp::AudioBuffer, Vec<String>) {
+    let time = clock(smf);
+    let mut notes: Vec<_> = smf.tracks.iter().flat_map(|t| &t.notes).collect();
+    notes.sort_by_key(|n| n.start);
+    let mut limits = Vec::new();
+    if notes.len() > PREVIEW_NOTES {
+        limits.push(format!("first {PREVIEW_NOTES} notes"));
+        notes.truncate(PREVIEW_NOTES);
+    }
+    let mut time_limited = false;
+    let mut ring_limited = false;
+    let rate = f64::from(PREVIEW_RATE);
+    let length = time(smf.ticks).min(PREVIEW_SECONDS) + PREVIEW_RELEASE;
+    let mut out = vec![0.0f32; (length * rate) as usize];
+    for n in notes {
+        let from = time(n.start);
+        if from >= PREVIEW_SECONDS {
+            time_limited = true;
+            break;
+        }
+        let duration = time(n.start.saturating_add(n.len)) - from;
+        ring_limited |= duration > PREVIEW_RING;
+        let held = duration.clamp(PREVIEW_ATTACK, PREVIEW_RING);
+        time_limited |= from + held > PREVIEW_SECONDS;
+        let hz = f64::from(loopcraft_dsp::note_hz(f32::from(n.key & 127)));
+        let w = std::f64::consts::TAU * hz;
+        let harmonic = if 2.0 * hz < rate / 2.0 { 0.3 } else { 0.0 };
+        let gain = f64::from(n.vel.clamp(1, 127)) / 127.0 * 0.25;
+        let first = (from * rate) as usize;
+        for (i, x) in out.iter_mut().skip(first).take(((held + PREVIEW_RELEASE) * rate) as usize).enumerate() {
+            let t = i as f64 / rate;
+            let envelope = (t / PREVIEW_ATTACK).min(1.0) * ((held + PREVIEW_RELEASE - t) / PREVIEW_RELEASE).clamp(0.0, 1.0) * (-3.0 * t).exp();
+            *x += (gain * envelope * ((w * t).sin() + harmonic * (2.0 * w * t).sin())) as f32;
+        }
+    }
+    // Many notes at once are turned down together, never clipped.
+    let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    if peak > 0.9 {
+        out.iter_mut().for_each(|x| *x *= 0.9 / peak);
+    }
+    if time_limited {
+        limits.push(format!("first {PREVIEW_SECONDS} seconds"));
+    }
+    if ring_limited {
+        limits.push(format!("{PREVIEW_RING} s hold limit"));
+    }
+    (loopcraft_dsp::AudioBuffer { sample_rate: PREVIEW_RATE, channels: vec![out] }, limits)
 }
 
 fn signature(smf: &midi::Smf) -> (u32, u32) {
@@ -1052,7 +1148,7 @@ fn thinned(map: Vec<(u32, f32)>, what: &str, r: &mut Report) -> Vec<(u32, f32)> 
 /// holds as many tracks as it can.
 fn playing_track(project: &mut Project, from: u32, to: u32) -> Option<usize> {
     let clear = |t: usize| !project.clips.iter().any(|c| c.track == t && c.start < to && c.start.saturating_add(c.len) > from);
-    let open = project.tracks.iter().enumerate().find(|(t, track)| !track.locked && !track.muted && clear(*t)).map(|(t, _)| t);
+    let open = project.tracks.iter().enumerate().find(|(t, track)| !track.locked && project.track_audible(*t) && clear(*t)).map(|(t, _)| t);
     open.or_else(|| {
         (project.tracks.len() < loopcraft_project::MAX_TRACKS).then(|| {
             project.tracks.push(loopcraft_project::Track::default());
@@ -1141,7 +1237,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
                 project.apply_automation(&target, *first);
             }
             // (Thinning that left out changes is said, even where what is kept holds still.)
-            let name = describe_target(project, &target).map_or_else(|_| String::new(), |(name, _)| name);
+            let name = describe_target(project, &loopcraft_audio::Hosts::default(), &target).map_or_else(|_| String::new(), |(name, _)| name);
             said(&name, had, r);
             if levels.len() > 1 {
                 curves.push((name, target, levels));
@@ -1159,11 +1255,14 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     // from where the file lands, on a playlist track that plays it and is free there
     // ([`playing_track`]); false when no track takes it.
     let steps = |project: &mut Project, name: String, target: Target, levels: Vec<(u32, f32)>, length: &dyn Fn(u32) -> u32| {
-        let length = length(levels.last().map_or(0, |(tick, _)| *tick)).clamp(1, MAX_TICK);
+        let curve_end = levels.last().map_or(0, |(tick, _)| *tick);
+        let length = length(curve_end).clamp(1, MAX_TICK);
         let Some(lane) = playing_track(project, at, at.saturating_add(length)) else { return false };
         let points = levels.into_iter().map(|(tick, level)| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(tick, level) }).collect();
         project.automation.push(AutomationClip { name, target, points, ..AutomationClip::default() });
-        project.clips.push(clip(lane, at, length, ClipSource::Automation { index: project.automation.len() - 1 }));
+        let mut placement = clip(lane, at, length, ClipSource::Automation { index: project.automation.len() - 1 });
+        placement.audio.automation_trimmed = Some(length != curve_end.max(project.bars().at(at).len));
+        project.clips.push(placement);
         true
     };
 
@@ -1350,6 +1449,7 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
 /// pattern as the patterns move: `now` gives a pattern's new place by its old one, or nothing when
 /// it is gone, and then the dialog closes rather than import into whatever took its place.
 pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usize>) {
+    s.live.follow_patterns(&now);
     let Some(dialog) = &mut s.view.midi_import else { return };
     let Some(was) = dialog.options.pattern else { return };
     match now(was) {
@@ -1424,7 +1524,7 @@ fn tempo_clips(project: &Project) -> impl Iterator<Item = (&Clip, &AutomationCli
 }
 
 fn plays(project: &Project, clip: &Clip) -> bool {
-    !clip.muted && !project.tracks.get(clip.track).is_some_and(|t| t.muted)
+    !clip.muted && project.track_audible(clip.track)
 }
 
 /// The tempo map of the song: the tempo wherever a tempo clip starts, ends or has a point, and
@@ -1454,8 +1554,8 @@ fn tempo_map(project: &Project, song: bool) -> Vec<midi::Tempo> {
     map
 }
 
-/// The file of the song (or of pattern `pattern`): see the module documentation for what is in it.
-fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: bool, r: &mut Report) -> midi::Smf {
+/// The file of the song (or of pattern `pattern`, or of its channel `only`): see the module documentation for what is in it.
+fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, single: bool, expand: bool, r: &mut Report) -> midi::Smf {
     // (pattern, first tick taken, one past the last tick taken, shift into song time)
     let spans: Vec<(usize, u32, u32, i64)> = if song {
         let clips = project.clips.iter().filter(|c| plays(project, c));
@@ -1468,7 +1568,10 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
     } else {
         vec![(pattern, 0, u32::MAX, 0)]
     };
-    let midi_channels: Vec<u8> = (0..project.channels.len()).map(|i| midi_channel(project, i)).collect();
+    let score = only.is_some() && !expand;
+    // A drum score carries piano-roll keys. Channel ten would make a kit interpret them as GM pieces.
+    let midi_channels: Vec<u8> =
+        project.channels.iter().enumerate().map(|(i, ch)| if score && is_drums(ch.plugin.kind) { 0 } else { midi_channel(project, i) }).collect();
     let mut notes: Vec<Vec<midi::Note>> = vec![Vec::new(); project.channels.len()];
     // Swing delays every second sixteenth by up to a third of a step, as playback does.
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
@@ -1477,7 +1580,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
         let Some(pattern) = project.patterns.get(pattern) else { continue };
         for (id, written) in &pattern.notes {
             let Some((ch, live)) = project.channels.iter().enumerate().find(|(_, c)| c.id == *id) else { continue };
-            if expand && !project.channel_audible(ch) {
+            if only.is_some_and(|only| only != ch) || expand && !project.channel_audible(ch) {
                 continue;
             }
             let sounds = |n: &&Note| !n.muted && !n.slide;
@@ -1499,6 +1602,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
                 r.lost("note pans", usize::from(n.pan != 0.0));
                 r.lost("note fine pitches", usize::from(n.fine != 0.0));
                 r.lost("note filter cutoffs and resonances", usize::from(n.cutoff != 0.0 || n.resonance != 0.0));
+                r.lost("note releases", usize::from(n.release != 0.0));
                 events.clear();
                 if expand {
                     chord.clear();
@@ -1520,8 +1624,10 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
                         fine: n.fine.clamp(-100.0, 100.0) / 100.0,
                         cutoff: 0.0,
                         resonance: 0.0,
+                        release: 0.0,
                         len: f64::from(n.len.max(1)),
                         seed,
+                        porta: false,
                     };
                     channel::expand(&project.channels, ch, &played, &chord, &mut events);
                 } else {
@@ -1534,7 +1640,9 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
                         fine: 0.0,
                         cutoff: 0.0,
                         resonance: 0.0,
+                        release: 0.0,
                         len: f64::from(n.len.max(1)),
+                        porta: false,
                     });
                 }
                 for e in &events {
@@ -1544,7 +1652,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
                     out.push(midi::Note {
                         start: (shift as f64 + at + e.at).round().clamp(0.0, f64::from(MAX_TICK)) as u32,
                         len: e.len.round().clamp(1.0, f64::from(MAX_TICK)) as u32,
-                        key: file_key(&owner.plugin, e.key),
+                        key: if score { e.key } else { file_key(&owner.plugin, e.key) },
                         vel: (e.vel * 127.0).round().clamp(1.0, 127.0) as u8,
                         channel: *on,
                     });
@@ -1578,14 +1686,67 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
     }
 }
 
+/// A note-off ends the oldest note of its key on its MIDI channel. For a written score,
+/// give notes that end out of start order another channel with the same instrument settings.
+/// When the pitched channels run out, format 1 can use another track.
+fn separate_score_notes(smf: &mut midi::Smf) -> Result<()> {
+    let [score] = smf.tracks.as_mut_slice() else { return Ok(()) };
+    let Some(first) = score.notes.first() else { return Ok(()) };
+    let primary = first.channel;
+    let mut channels = vec![primary];
+    channels.extend((0..16).filter(|&ch| ch != primary && ch != midi::DRUMS));
+
+    // For each key, the last end on each voice, in descending order. Reuse the first
+    // voice whose note-off can precede this one's, even if both notes are still sounding.
+    let mut ends: [Vec<u32>; 128] = std::array::from_fn(|_| Vec::new());
+    let mut tracks = Vec::new();
+    let mut voices = 0;
+    for mut note in std::mem::take(&mut score.notes) {
+        let end = note.start.saturating_add(note.len);
+        let last = &mut ends[usize::from(note.key & 127)];
+        let voice = last.partition_point(|&previous| previous > end);
+        if let Some(previous) = last.get_mut(voice) {
+            *previous = end;
+        } else {
+            last.push(end);
+        }
+        let track = voice / channels.len();
+        if track == tracks.len() {
+            if track > 0 && smf.format == 0 {
+                return Err(Error::BadParam("nested notes of one pitch need more MIDI channels than a single track allows; use split byChannel".into()));
+            }
+            if track >= MAX_PARTS {
+                return Err(Error::BadParam("too many nested notes of one pitch to round-trip this score".into()));
+            }
+            tracks.push(midi::Track { name: score.name.clone(), ..midi::Track::default() });
+        }
+        note.channel = channels[voice % channels.len()];
+        let output = &mut tracks[track];
+        if voice == voices {
+            output.changes.extend(score.changes.iter().cloned().map(|c| midi::Change { channel: note.channel, ..c }));
+            voices += 1;
+        }
+        output.notes.push(note);
+    }
+    smf.tracks = tracks;
+    Ok(())
+}
+
 pub(crate) fn export_midi(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let project = &s.project;
-    let song = match text(p, "what").or(text(p, "mode")) {
-        Some("song") => true,
-        Some("pattern") => false,
-        None => !project.clips.is_empty(),
-        Some(what) => return Err(Error::BadParam(format!("'{what}' is not song or pattern"))),
+    let (song, only) = match text(p, "what").or(text(p, "mode")) {
+        Some("song") => (true, None),
+        Some("pattern") => (false, None),
+        Some("channel") => {
+            let ch = index(p, "channel", s.channel)?;
+            if ch >= project.channels.len() {
+                return Err(missing("channel", ch));
+            }
+            (false, Some(ch))
+        }
+        None => (!project.clips.is_empty(), None),
+        Some(what) => return Err(Error::BadParam(format!("'{what}' is not song, pattern or channel"))),
     };
     let single = match text(p, "split") {
         None | Some("byChannel") => false,
@@ -1593,9 +1754,22 @@ pub(crate) fn export_midi(s: &mut Session, p: &Value) -> Result<Value> {
         Some(split) => return Err(Error::BadParam(format!("'split' is byChannel or single, not '{split}'"))),
     };
     let mut r = Report::default();
-    let smf = file_of(project, s.pattern, song, single, flag(p, "expand").unwrap_or(false), &mut r);
-    if shares_midi_channels(project) {
-        r.warn("more than fifteen melodic channels: some share a MIDI channel (each still has its own track)".into());
+    let expand = flag(p, "expand").unwrap_or(false);
+    let mut smf = file_of(project, s.pattern, song, only, single, expand, &mut r);
+    let mut used = BTreeSet::new();
+    if smf.tracks.iter().filter_map(|t| t.notes.first()).any(|n| n.channel != midi::DRUMS && !used.insert(n.channel)) {
+        r.warn("some exported instruments share a melodic MIDI channel".into());
+    }
+    if only.is_some() && !expand {
+        let omissions = r.dropped.iter().map(|(what, count)| format!("{what} ({count})")).collect::<Vec<_>>().join(", ");
+        if smf.tracks.is_empty() {
+            let detail = if omissions.is_empty() { String::new() } else { format!(": {omissions}") };
+            return Err(Error::BadParam(format!("No exportable notes in the piano roll{detail}")));
+        }
+        if !omissions.is_empty() {
+            r.warn(format!("MIDI score omitted {omissions}"));
+        }
+        separate_score_notes(&mut smf)?;
     }
     let notes: usize = smf.tracks.iter().map(|t| t.notes.len()).sum();
     let bytes = midi::try_write(&smf).map_err(|e| Error::Io(format!("{path}: MIDI encoding failed: {e}")))?;

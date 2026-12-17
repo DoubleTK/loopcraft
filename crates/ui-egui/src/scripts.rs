@@ -31,7 +31,7 @@ const OFFERED: usize = 6;
 
 /// The window's body, in the room `area` of its well.
 pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
-    let memory = egui::Id::new("scripts.typed");
+    let memory = egui::Id::unique("scripts.typed");
     let mut typed: Typed = ui.data(|d| d.get_temp(memory)).unwrap_or_default();
     let frame = ui.ctx().cumulative_frame_nr();
     let opened = typed.drawn + 1 < frame;
@@ -59,7 +59,7 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 
 /// The prompt; whether Enter was pressed in it.
 fn prompt(app: &mut LoopcraftApp, ui: &mut Ui, well: Rect, typed: &mut Typed, opened: bool) -> bool {
-    let id = egui::Id::new("scripts.prompt");
+    let id = egui::Id::unique("scripts.prompt");
     // The prompt's own keys, taken before the field sees them: Enter runs (and the caret stays),
     // Tab completes, Up and Down go through what was typed.
     let mut entered = false;
@@ -346,7 +346,7 @@ mod tests {
     }
 
     fn kept(h: &Harness) -> Typed {
-        h.ctx.data(|d| d.get_temp::<Typed>(egui::Id::new("scripts.typed"))).unwrap_or_default()
+        h.ctx.data(|d| d.get_temp::<Typed>(egui::Id::unique("scripts.typed"))).unwrap_or_default()
     }
 
     #[test]

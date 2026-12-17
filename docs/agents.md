@@ -32,6 +32,18 @@ A first session usually goes: `commands` → a few `execute` calls → `inspect`
 
 ## Command line
 
+`loopcraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
+(command-line conventions), and `loopcraft-cli --help` and `<subcommand> --help` are the reference for every flag; this page
+shows what they are for. Exit status: 0 success, 1 a command failed, 2 a usage error (an unknown or repeated flag, a bad
+value, flags that conflict or that the mode doesn't use, all checked before any file is touched), and 128 plus the signal
+number when a signal ends the process. Errors are `error: <message>` on stderr. `--version`/`-V` work on every subcommand.
+`--json` is on `commands`, the one text listing a program would read. The CLI reads no environment variables. A `run --save`
+or `convert` that would replace the file it read needs `--in-place`; `render` never replaces its project.
+
+The Linux packages (deb, rpm and tar.gz) and the FreeBSD package install `loopcraft-cli`'s man pages and its bash,
+zsh and fish completions. The macOS and Windows downloads do not carry them (RFC-0018 leaves those platforms out of scope).
+The ast-grep scan of RFC-0018 section 3 is not switched on yet.
+
 ```bash
 loopcraft-cli run -c 'channel.step {"channel": 0, "step": 0}' -c 'transport.tempo {"bpm": 140}' --save beat
 ```
@@ -61,13 +73,31 @@ loopcraft-cli render beat.loopproj -o beat.mp3 --kbps 320
 loopcraft-cli render beat.loopproj --stems stems/ --rate 48000
 ```
 
-`render` takes the options of the export commands (`file.export`, `file.exportFlac`,
-`file.exportMp3`, `file.exportStems`), which share one set of parameters: `format` (wav, flac, mp3,
-midi), `mode` (song, pattern, or loop for the loop region), `sample_rate`, `bits`, `bitrate` (of an
-MP3 file, in kbit/s: 128, 160, 192, 256, 320; at 32000, 44100 or 48000 Hz), `dither`, `tail_mode` (cut, leave,
-wrap) and `tail` seconds, `normalize` (peak in dBFS), `split` (single, tracks, channels; `path` is
-then a folder) and `master_fx`. In the app, File ▸ Export opens a dialog over the same options
+`render` picks its format by the extension of `-o`: `.flac` a FLAC file, `.mp3` an MP3 file, and
+anything else (`.ogg` and `.mid` too) a WAV file; stems are WAV files. An Ogg Vorbis or MIDI file
+comes from its export command (`file.exportOgg`, `file.exportMidi`), from a script or an agent.
+The export commands (`file.export`, `file.exportFlac`, `file.exportMp3`, `file.exportOgg`,
+`file.exportStems`) share one set of parameters (`render`'s flags set some of them): `format` (wav, flac, mp3,
+ogg, midi), `mode` (song, pattern, or loop for the loop region), `sample_rate`, `bits`, `bitrate` (of an
+MP3 file, in kbit/s: 128, 160, 192, 256, 320; at 32000, 44100 or 48000 Hz; of an Ogg Vorbis file, about 64 to 500, desktop only), `dither`, `tail_mode` (cut, leave,
+wrap) and `tail` seconds, `normalize` (peak in dBFS), `split` (single, tracks, channels, or lanes for a file per playlist track;
+`path` is a folder for split exports), `master_fx` and `insert_fx` (false
+leaves out the master's or every other insert's effects). Mixer tracks contain each audible insert's own output, including
+returns fed by sends. Set `include_master` to false to omit the full mix. A MIDI file takes `expand` (true writes
+what is heard) and `one_track` (true writes one track for all channels). In the app, File ▸ Export opens a dialog over the same options
 (`view.export` in `inspect`; its controls are `export.*`).
+
+### Templates
+
+`file.saveAsTemplate {"name"}` keeps the project as a template of the user's. `file.templates`
+lists the built-in names, then the user's templates by file name.
+
+`file.newFromTemplate {"template"}` looks for the name in this order: `basic` and `empty` are
+always the built-in ones; then a template of the user's by that name (cleaned as saving cleans it);
+then a starter by its id or title. So a template of the user's saved as `Mixing` opens in place of
+the Mixing starter. With `"own": true` it opens only the user's template whose file is named
+exactly that, as `file.templates` lists it, even one called `basic` or `empty`: that is what the
+File menu runs for one of them.
 
 ### MIDI files
 
@@ -84,7 +114,7 @@ are the parameters of the two commands:
 | Command | Parameters |
 |---|---|
 | `file.importMidi` | `path`; `mode`: `appendChannels` (when omitted), `newProject` (replaces the project, in song mode) or `intoPattern` (notes for `channel?` in `pattern?`, of one `part?` of the file or all); `split`: `byTrack`, `byChannel` or `single` (by track unless the file is format 0); `patterns`: `one`, `perBars(N)` (or `perBars` with `bars`) or `byMarkers`; `tempo` (false keeps the project's tempo); `quantize` (a grid in ticks); `soundfont` (an `.sf2`: every channel plays its preset of the file's program); `tick` and `track` (where its clips start). Answers `channels`, `patterns`, `clips`, `notes`, `sustained`, `bpm`, `tempo_changes`, `signature`, `markers`, `dropped` (what the project has no place for, by kind, with counts) and `warnings` |
-| `file.exportMidi` | `path`; `what` (`song` or `pattern`; `mode` says the same); `split`: `byChannel` (a track each, when omitted) or `single`; `expand` (true writes what is heard: arpeggios, echoes, layers, swing). Answers `tracks`, `notes`, `tempo_changes`, `dropped`, `warnings` |
+| `file.exportMidi` | `path`; `what` (`song`, `pattern`, or `channel`: the piano roll's score, one channel of the selected pattern; `mode` says the same); `channel` (for `channel`: the selected one when omitted); `split`: `byChannel` (a track each, when omitted) or `single`; `expand` (true writes what is heard: arpeggios, echoes, layers, swing). Answers `tracks`, `notes`, `tempo_changes`, `dropped`, `warnings` |
 | `file.midiInfo` | `path`. Answers `summary` (one line), `format`, `tracks` (name, notes, channels), `notes`, `seconds`, `bpm`, `tempo_changes`, `signature`, `markers`, `warnings`. Changes nothing |
 | `view.midiImport` | The import dialog: `path` and any option of `file.importMidi` opens it on them (`view.midi_import` in `inspect`; its controls are `midiImport.*`, with `midiImport.go` and `midiImport.cancel`); `open: false` closes it; `choose: true` imports at once a file that holds a single part |
 
@@ -134,9 +164,10 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 
 | Command | Parameters |
 |---|---|
-| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields and `len` |
+| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields and `len` |
 | `playlist.crossfade` | `clips` (those of them that overlap or meet) or `clip` (with its neighbours), `curve?` (`equalPower`), `len?` (ticks two clips that only meet are made to overlap by; 24). Answers `crossfades`: `[{from, to, len}]`. An error when nothing can be crossed |
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
+| `playlist.quantizeClips` | `clips`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's). Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
 | `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
@@ -200,8 +231,9 @@ them: `jobs.<id>` and `jobs.<id>.cancel` while one runs, then `jobs.done.<id>`,
 `jobs.done.<id>.dismiss`. The question asked when a project is closed under a render has
 `confirm.wait`, `confirm.canceljob` and `confirm.keepworking`.
 
-`loopcraft-cli` with no arguments prints every subcommand: `commands`, `describe`, `script`,
-`score`, `info`, `run`, `render`, `convert`, `mcp`, `control`.
+`loopcraft-cli --help` lists every subcommand: `commands`, `describe`, `script`, `score`,
+`info`, `run`, `render`, `convert`, `mcp`, `control`.
+With no arguments it prints that help on stderr and exits 2.
 
 ### Time signature and tempo along the song
 
@@ -322,6 +354,14 @@ without `--bridge`) has no window and is not affected.
   mixer the arrows go from cell to cell; on the grid of the piano roll or the playlist they move
   a cursor (it is the UI's own, not part of `engine.inspect`), `Enter` writes a note or places a
   clip there and `Delete` removes it. Record is `Shift+R`, Step edit `Ctrl+E`.
+- What the playlist grid's keys do to clips are commands of their own (`playlist.cursorPlace`,
+  `playlist.cursorDelete`, `playlist.cursorEarlier`/`Later`/`Up`/`Down`,
+  `playlist.cursorEndLater`/`EndEarlier`, `playlist.cursorStartEarlier`/`StartLater`): each takes
+  the cursor (`tick`, `track`), with tracks numbered from zero. Omit `clips` to edit the clips
+  under the cursor, or supply a nonempty list of clip indexes. A null selection is rejected.
+  Moves and trims take a grid `step` in ticks and return the new cursor position. `engine.commands` gives their `scope`,
+  `playlist.grid`: their shortcuts work only there, and `options.shortcut` takes a combination
+  only from a command of the same scope.
 - The performance monitor's read-outs are controls of their own: `performance.load`,
   `performance.peak`, `performance.voices`, `performance.output`, `performance.contended` and
   `performance.allocations`. `ui.widgets` gives their places and their values, the hint bar says
@@ -340,7 +380,10 @@ without `--bridge`) has no window and is not affected.
   unsaved changes (its buttons are `confirm.save`, `confirm.dontsave`, `confirm.cancel`).
 - `engine.inspect` shows the view too: under `view`, which windows are open and which float
   (`floating`), the snap setting (`snap`), and the piano roll's tool, highlighted scale, root and
-  ghost switch (`piano`).
+  ghost switch (`piano`). `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
+  it follows the toolbar's; their boxes are `piano.snap` and `playlist.snap` (items `<id>.0`, Main,
+  to `<id>.5`, none). Execute the command with the same id and a `snap` parameter of `auto`
+  (Line), `step`, `beat`, `bar`, `none` or `null` (Main).
 - `engine.inspect` → `monitor` has what the top bar's load well shows: `load` and `peak` (the
   audio thread's share of its time, 1 = all of it), `memory_mb` (the app's resident memory where
   the platform lets the standard library read it, Linux and Android; `null` elsewhere),
@@ -391,7 +434,8 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
   `channel.bend {channel?, amount}` moves the pitch wheel (-1 to 1 of the channel's `bend_range`);
   `channel.pressure {channel?, key?, amount}` presses a held key, or every one (for a plugin instrument).
 - `record.import {path, tick?, track?, muted?, group?, insert?}` places a file as a take, as a host
-  does once a take is written. The engine's `Session::commit_take` takes the compensation in frames
+  does once a take is written. Left out, `insert` is the one the track is linked to
+  (`playlist.track {track, insert}`, `null` unlinks); `null` keeps the channel's own. The engine's `Session::commit_take` takes the compensation in frames
   and reports it as `compensation` in its result.
 
 ### Track heights, favourites and tags
@@ -400,6 +444,9 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
 |---|---|
 | `playlist.trackHeight` | `height` (points, 16 to 280, or `small`, `normal`, `large`), `track?` (every track when left out). Answers `height`. Pass `drag` to make a run of them one undo step, as the Alt+wheel does |
 | `playlist.track` | `height` takes the same as above |
+| `playlist.groupTracks` | `from`, `to` (the first and last track of a run), `name?`, `group?` (the id of a group next to the run, which it joins). A track of another group leaves it. Answers `group`, the id. A group is in `track_groups` (`id`, `name`, `color`, `folded`, `muted`), and its tracks carry its id as `group` |
+| `playlist.ungroupTracks` | `group` (id). The tracks stay where they are |
+| `playlist.trackGroup` | `group` (id), `name?`, `color?`, `folded?` (its tracks out of sight in the playlist; their clips still play), `muted?` (its tracks silent, whatever each is set to). A command that takes `clips` acts on a folded group's clips as on any: pass `"inSight": true` to act as the playlist does, where a member of a clip group on a folded track is left out unless named, and `playlist.moveClips` and `playlist.pasteClips` refuse to land a clip on a folded track |
 | `browser.favorite` | `path` (a file) or `item` (a browser row's id, for an instrument, an effect or a preset), `on?` (toggles when left out). Answers the favourites of that kind. An automation clip's row (`browser.automation<i>`) is refused: use `automation.favorite` |
 | `automation.favorite` | `automation` (the clip's index), `on?` (`true` or `false`; toggles when left out). Stars the automation clip for the browser's Favourites, or takes its star off. Answers `automation` and `on` |
 | `browser.favorites` | The favourite files, then the favourite items, then the open project's starred automation clips as their rows' ids (`browser.automation<i>`) |
@@ -416,7 +463,8 @@ project's clip in the same place is not starred), and starring it is an edit tha
 `ui_widgets` lists what is on screen. The patterns: `transport.play`, `transport.tempo`, `transport.position` (a read-out: a screen reader is told `Position: bar:step:tick`),
 `view.mixer`, `snap`, `pattern.picker` (its rows are `pattern.picker.<n>`), `rack.<channel>.step<n>`, `rack.<channel>.volume`,
 `rack.<channel>.name`, `playlist.grid`, `playlist.clip<n>`, `playlist.track<n>.mute`, `playlist.track<n>.arm`, `playlist.track<n>.more` (the
-track's menu key; it and the arm light only on a track 40 points tall or more), `playlist.scroll.x` (the overview over the ruler:
+track's menu key; it and the arm light only on a track 40 points tall or more), `playlist.group<id>.fold`, `.mute` and `.name` (a
+group's header row; its menu `playlist.group<id>.menu.<item>`), `playlist.scroll.x` (the overview over the ruler:
 drag its window to scroll, its edges to zoom), `playlist.marker<n>` (a tab of the marker lane: click, drag, double-click), `piano.grid`,
 `piano.note<n>`, `piano.keys`, `piano.ruler`, `piano.tool.<tool>`, `piano.channel`, `piano.stamp`,
 `piano.tools` (its entries are `piano.menu.<item>`, a tool's dialog `piano.menu.dialog.<tool>` with
@@ -438,6 +486,7 @@ Menus and lists are controls while they are open:
 | The rows of a drop-down | `<control>.<n>`, from 0: `piano.channel.2`, `pattern.picker.1` |
 | The main menu bar | `menu.file`, `menu.edit`, `menu.add`, `menu.patterns`, `menu.view`, `menu.options`, `menu.tools`, `menu.help` |
 | A command in the main menu | `menu.<command id>`: `menu.file.save` |
+| A template under File ▸ New from template | A starter is `menu.file.newFromTemplate.<id>` (`menu.file.newFromTemplate.mixing`); one of the user's own is `menu.file.template.<n>`, from 0 in the order they follow the built-in names in `file.templates`, after a click on `menu.file.sub.newFromTemplate` |
 | A submenu of the main menu | `menu.<name>.sub.<submenu>`: `menu.file.sub.export` |
 | An instrument in the Add menu, a link in the Help menu | `menu.add.<kind>`, `menu.help.<link>` |
 | The menu of a clip on the playlist's grid, and of an automation point | `playlist.menu.<item>`, `playlist.point.<item>` |

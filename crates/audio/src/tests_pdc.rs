@@ -93,6 +93,19 @@ fn what_is_played_together_sounds_together_whatever_looks_ahead_on_its_way() {
 }
 
 #[test]
+fn an_insert_stem_compensates_only_the_latency_on_its_own_path() {
+    let (mut p, bank) = clicks();
+    p.mixer[1].to_master = false;
+    p.mixer[1].sends.push(Send { to: 3, level: 1.0, sidechain: false });
+    let stem = |p: &Project| Offline::span_output(Arc::new(p.clone()), bank.clone(), RATE, PlayMode::Pattern(0), None, 0.0, 3).run().0;
+    let reference = stem(&p);
+    p.mixer[1].effects.push(ahead(5.0));
+    p.mixer[3].effects.push(ahead(2.0));
+    p.mixer[0].effects.push(ahead(5.0));
+    assert!(reference.peak() > 0.1 && apart(&stem(&p), &reference) < 1e-6);
+}
+
+#[test]
 fn a_sidechain_key_stays_with_what_it_ducks() {
     // A kick heard nowhere keys a compressor on a pad's track, as in the sidechain test.
     let mut p = Project { tempo: 120.0, ..Project::default() };

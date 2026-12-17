@@ -108,6 +108,18 @@ impl Snap {
         }
     }
 
+    /// The ticks between its lines, where `auto` is the editor's own grid and `beat` and `bar` the
+    /// signature's in force.
+    pub fn cell(self, auto: u32, beat: u32, bar: u32) -> u32 {
+        match self {
+            Snap::Auto => auto,
+            Snap::Step => loopcraft_project::STEP,
+            Snap::Beat => beat,
+            Snap::Bar => bar.max(1),
+            Snap::None => 1,
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Snap::Auto => Snap::Step,

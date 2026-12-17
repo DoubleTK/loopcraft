@@ -273,6 +273,13 @@ impl Env {
         }
     }
 
+    /// Makes the release `by` times as long; a `by` that is not a positive number leaves it.
+    pub fn stretch_release(&mut self, by: f32) {
+        if by.is_finite() && by > 0.0 {
+            self.release_k = self.release_k.powf(by.recip());
+        }
+    }
+
     /// Skips the attack: the envelope is at full level from its first frame.
     pub fn open(&mut self) {
         if self.stage == Stage::Attack {

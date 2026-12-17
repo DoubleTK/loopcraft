@@ -117,7 +117,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     if !app.session.view.welcome {
         return;
     }
-    let id = egui::Id::new("welcome");
+    let id = egui::Id::unique("welcome");
     let columns = columns();
     let lens = [columns[0].len(), columns[1].len(), columns[2].len()];
     let mut at: (usize, usize) = ctx.data(|d| d.get_temp(id)).unwrap_or_default();

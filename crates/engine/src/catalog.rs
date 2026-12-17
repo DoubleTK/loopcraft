@@ -39,7 +39,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Add/Automation for last tweaked parameter", "automation.addForLastTweaked"),
     ("Add/Pattern", "pattern.add"),
     ("Patterns/Find first empty", "pattern.firstEmpty"),
-    ("Patterns/Find next empty", "pattern.add"),
+    ("Patterns/Find next empty", "pattern.nextEmpty"),
+    ("Patterns/Find next empty (no naming)", "pattern.nextEmptyNoName"),
     ("Patterns/Select in playlist", "pattern.selectInPlaylist"),
     ("Patterns/Rename and color", "pattern.set"),
     ("Patterns/Random color", "pattern.randomColor"),
@@ -229,7 +230,7 @@ mod tests {
     use super::*;
 
     /// The floor only ever rises: raise it whenever commands land.
-    const FLOOR: usize = 115;
+    const FLOOR: usize = 117;
 
     #[test]
     fn parity_never_drops() {

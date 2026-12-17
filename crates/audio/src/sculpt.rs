@@ -80,6 +80,13 @@ impl Stages {
         }
     }
 
+    /// Makes the release `by` times as long; a `by` that is not a positive number leaves it.
+    pub fn stretch_release(&mut self, by: f32) {
+        if by.is_finite() && by > 0.0 {
+            self.release = if self.linear { self.release * by } else { self.release.powf(by.recip()) };
+        }
+    }
+
     pub fn release(&mut self) {
         if !matches!(self.stage, Stage::Release | Stage::Done) {
             self.stage = Stage::Release;
@@ -327,6 +334,13 @@ impl Sculpt {
     /// for a note that starts `wait` frames into it: a synced LFO takes its rate from the tempo,
     /// and one that runs with the song takes its place in the cycle from the song, once, as the
     /// note starts. So the same note of a song has the same sweep in every render.
+    /// Makes the release of the amplitude envelope `by` times as long ([`Stages::stretch_release`]).
+    pub fn stretch_release(&mut self, by: f32) {
+        if let Some(amp) = &mut self.amp {
+            amp.stretch_release(by);
+        }
+    }
+
     /// shortcut: the place is worked out with the tempo as it is when the note starts; walk the
     /// tempo curve if a free LFO in Hz is heard to differ between passes under tempo automation.
     pub fn clock(&mut self, pos: f64, tps: f64, tempo: f32, wait: usize) {

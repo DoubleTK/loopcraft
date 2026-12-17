@@ -23,6 +23,7 @@ pub mod bounce;
 pub mod catalog;
 mod chansettings;
 mod chanstate;
+mod clipcursor;
 pub mod clips;
 mod commands;
 pub mod composer;
@@ -49,6 +50,7 @@ mod slicer;
 pub mod songs;
 pub mod steps;
 mod stretch;
+pub mod surface;
 pub mod templates;
 pub mod tempolane;
 pub mod userpresets;
@@ -56,7 +58,7 @@ pub mod views;
 pub mod workspace;
 
 pub use chanstate::CHANNEL_STATE_EXTENSION;
-pub use commands::Command;
+pub use commands::{Command, PLAYLIST_GRID};
 pub use routing::{MAX_INSERTS, MIXER_STATE_EXTENSION, MixerLayout};
 
 /// Every command, assembled once from the modules that define them. To add a group of commands,
@@ -103,6 +105,8 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         jobs::COMMANDS,
         midiio::COMMANDS,
         perform::COMMANDS,
+        clipcursor::COMMANDS,
+        surface::COMMANDS,
     ]
     .concat()
 });
@@ -205,6 +209,8 @@ pub struct View {
     /// The list of controller links, and the on-screen keyboard and pads.
     pub remote_control: bool,
     pub touch_controller: bool,
+    /// Tools ▸ Control creator: the control surface, where its controls are added, named and linked.
+    pub control_creator: bool,
     /// The pickers and the smaller tool windows.
     pub tools: views::Tools,
     /// The file settings, the plugin manager or the background options: closed, or the one that is open.
@@ -251,6 +257,7 @@ impl Default for View {
             midi_import: None,
             remote_control: false,
             touch_controller: false,
+            control_creator: false,
             tools: views::Tools::default(),
             workspace: None,
             composer: composer::State::default(),
@@ -390,7 +397,8 @@ impl Default for Session {
 }
 
 impl Session {
-    pub fn new(project: Project) -> Self {
+    pub fn new(mut project: Project) -> Self {
+        autoedit::restore_placement_modes(&mut project);
         let mut project = Arc::new(project);
         prune(&mut project);
         let bank = Arc::new(SampleBank::new());
@@ -470,10 +478,12 @@ impl Session {
         if self.rack_held.stale(&self.project, |then, now| ids(then) == ids(now)) {
             let now = ids(&self.project);
             self.view.rack.selected.retain(|id| now.contains(id));
+            self.live.retain_channels(&now);
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
-        let lead_in = self.lead_in();
+        let (lead_in, recording) = (self.lead_in(), self.live.armed);
+        let start = if self.record.remember_start { self.live.start } else { 0.0 };
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
@@ -488,7 +498,13 @@ impl Session {
                 let staged = staged.take_if(|staged| r.current(staged))?;
                 r.metronome = metronome;
                 r.set_monitor(monitor);
-                r.lead_in = lead_in;
+                if recording != r.recording {
+                    r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
+                }
+                if recording != r.recording || mode != r.mode {
+                    r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
+                }
+                (r.lead_in, r.recording, r.start) = (lead_in, recording, start);
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);
@@ -629,6 +645,7 @@ impl Session {
         to.push((std::mem::replace(&mut self.project, p), label));
         self.dirty = true;
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         true
     }
 
@@ -637,9 +654,12 @@ impl Session {
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
+        autoedit::restore_placement_modes(&mut project);
         self.perform = perform::State::default();
+        self.live.start = 0.0;
         self.with_renderer(|r| {
             r.perform(false, 0.0);
+            r.start = 0.0;
             r.stop();
         });
         self.cancel_placing_jobs();
@@ -654,7 +674,9 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        self.live.retain_channels(&[]);
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         autoedit::forget(self);
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
@@ -734,7 +756,7 @@ impl Session {
             },
             "engine.commands" => Ok(COMMANDS
                 .iter()
-                .map(|c| json!({"id": c.id, "label": c.label, "menu": c.menu, "shortcut": prefs::shortcut_of(c.id), "params": c.params}))
+                .map(|c| json!({"id": c.id, "label": c.label, "menu": c.menu, "shortcut": prefs::shortcut_of(c.id), "scope": c.scope, "params": c.params}))
                 .collect()),
             "engine.inspect" => Ok(self.inspect()),
             _ => return None,

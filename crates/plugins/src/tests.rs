@@ -1,6 +1,7 @@
 //! The host against stand-in CLAP plugins compiled into the tests: an instrument that holds each
 //! note's velocity as a level and keeps a gain as its state, an effect that halves its input, and
-//! an effect that crashes the first time it is played.
+//! an effect that crashes the first time it is played. Each has an editor that only floats and,
+//! as strict plugins do, is made once until it is destroyed.
 
 use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
@@ -11,8 +12,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_EVENT_NOTE_ON, CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
-    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, clap_event_note, clap_event_transport,
+    CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
+    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING, clap_event_note,
+    clap_event_param_value, clap_event_transport,
+};
+use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_gui_resize_hints, clap_host_gui, clap_plugin_gui, clap_window};
+use clap_sys::ext::params::{
+    CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED, CLAP_PARAM_RESCAN_ALL, clap_host_params,
+    clap_param_info, clap_plugin_params,
 };
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
@@ -23,7 +30,7 @@ use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use clap_sys::process::{CLAP_PROCESS_CONTINUE, clap_process, clap_process_status};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::CLAP_VERSION;
-use loopcraft_audio::hosted::{Note, Plugin as Played, Touch, Transport};
+use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Touch, Transport};
 
 use crate::clap;
 
@@ -49,8 +56,13 @@ const fn descriptor(id: &'static CStr, name: &'static CStr, features: &'static [
     }
 }
 
-static DESCRIPTORS: Sync<[clap_plugin_descriptor; 3]> =
-    Sync([descriptor(c"test.synth", c"Synth", INSTRUMENT), descriptor(c"test.half", c"Half", EFFECT), descriptor(c"test.crash", c"Crash", EFFECT)]);
+static DESCRIPTORS: Sync<[clap_plugin_descriptor; 5]> = Sync([
+    descriptor(c"test.synth", c"Synth", INSTRUMENT),
+    descriptor(c"test.half", c"Half", EFFECT),
+    descriptor(c"test.crash", c"Crash", EFFECT),
+    descriptor(c"test.params-crash", c"Params crash", EFFECT),
+    descriptor(c"test.extension-crash", c"Extension crash", EFFECT),
+]);
 
 /// A stand-in's own memory: which it is, the keys it holds and its gain, and its host.
 struct Stand {
@@ -59,9 +71,23 @@ struct Stand {
     which: usize,
     held: Vec<(i16, f32)>,
     gain: f32,
+    /// Its editor was made and not destroyed yet.
+    editor: bool,
+    /// It let go of its editor's resources itself, as `closed(true)` tells the host.
+    released: bool,
+    /// The times its editor was hidden after it let go of it.
+    hidden_released: u32,
+    /// It refuses to show its editor.
+    refuses_show: bool,
 }
 
 static DESTROYED: AtomicU32 = AtomicU32::new(0);
+/// The serial of the host each stand-in that crashes as it starts was given, noted as it
+/// crashed: the params-crash one (3) in `get_info`, the extension-crash one (4) asked for
+/// its parameters' extension.
+static CRASHED_HOSTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// The times a stand-in was destroyed while its editor still existed.
+static DESTROYED_WITH_EDITOR: AtomicU32 = AtomicU32::new(0);
 /// The times a stand-in was told to stop processing on a thread its host says is not the audio thread.
 static STOPPED_OFF_THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -86,13 +112,25 @@ unsafe extern "C" fn activate(_: *const clap_plugin, _: f64, _: u32, _: u32) -> 
 }
 unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
     DESTROYED.fetch_add(1, Ordering::SeqCst);
+    if unsafe { stand(plugin) }.editor {
+        DESTROYED_WITH_EDITOR.fetch_add(1, Ordering::SeqCst);
+    }
     drop(unsafe { Box::from_raw((*plugin).plugin_data.cast::<Stand>()) });
 }
 
 thread_local! {
     /// The transport the last block played on this thread was handed, `None` for none.
     static TOLD: Cell<Option<clap_event_transport>> = const { Cell::new(None) };
+    /// The parameter changes the last block played on this thread was handed: frame, id, cookie, value.
+    static CHANGED: std::cell::RefCell<Vec<(u32, u32, usize, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// The synth's parameters: its gain (0..2), a stepped mode (0..4), a level it only reports and
+/// one it hides.
+const GAIN: u32 = 7;
+const MODE: u32 = 3;
+const LEVEL: u32 = 5;
+const HIDDEN: u32 = 9;
 
 unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process) -> clap_process_status {
     unsafe {
@@ -118,11 +156,21 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
         let events = &*p.in_events;
         let count = events.size.map_or(0, |size| size(events));
         let mut next = 0;
+        CHANGED.with_borrow_mut(Vec::clear);
         for i in 0..frames {
             while next < count {
                 let e = events.get.map_or(ptr::null(), |get| get(events, next));
                 if e.is_null() || (*e).time as usize > i {
                     break;
+                }
+                if (*e).type_ == CLAP_EVENT_PARAM_VALUE {
+                    let change = &*e.cast::<clap_event_param_value>();
+                    CHANGED.with_borrow_mut(|changed| changed.push(((*e).time, change.param_id, change.cookie as usize, change.value)));
+                    if change.param_id == GAIN {
+                        s.gain = change.value as f32;
+                    }
+                    next += 1;
+                    continue;
                 }
                 let note = &*e.cast::<clap_event_note>();
                 s.held.retain(|(key, _)| *key != note.key);
@@ -157,12 +205,130 @@ unsafe extern "C" fn restore(plugin: *const clap_plugin, stream: *const clap_ist
 
 static STATE: clap_plugin_state = clap_plugin_state { save: Some(save), load: Some(restore) };
 
-unsafe extern "C" fn extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
-    if unsafe { CStr::from_ptr(id) } == CLAP_EXT_STATE { (&raw const STATE).cast() } else { ptr::null() }
+thread_local! {
+    /// The plugin whose editor was last shown on this thread, and its host.
+    static SHOWN: Cell<(*const clap_plugin, *const clap_host)> = const { Cell::new((ptr::null(), ptr::null())) };
+}
+
+unsafe extern "C" fn floats_only(_: *const clap_plugin, _: *const c_char, floating: bool) -> bool {
+    floating
+}
+unsafe extern "C" fn no_preferred_api(_: *const clap_plugin, _: *mut *const c_char, _: *mut bool) -> bool {
+    false
+}
+/// Refuses a second editor while the first is not destroyed.
+unsafe extern "C" fn create_editor(plugin: *const clap_plugin, _: *const c_char, floating: bool) -> bool {
+    let s = unsafe { stand(plugin) };
+    if s.editor || !floating {
+        return false;
+    }
+    s.editor = true;
+    true
+}
+unsafe extern "C" fn destroy_editor(plugin: *const clap_plugin) {
+    let s = unsafe { stand(plugin) };
+    s.editor = false;
+    s.released = false;
+}
+unsafe extern "C" fn hide_editor(plugin: *const clap_plugin) -> bool {
+    let s = unsafe { stand(plugin) };
+    if s.released {
+        s.hidden_released += 1;
+    }
+    true
+}
+unsafe extern "C" fn no_scale(_: *const clap_plugin, _: f64) -> bool {
+    false
+}
+unsafe extern "C" fn no_size(_: *const clap_plugin, _: *mut u32, _: *mut u32) -> bool {
+    false
+}
+unsafe extern "C" fn no_resize(_: *const clap_plugin) -> bool {
+    false
+}
+
+unsafe extern "C" fn no_hints(_: *const clap_plugin, _: *mut clap_gui_resize_hints) -> bool {
+    false
+}
+unsafe extern "C" fn no_set_size(_: *const clap_plugin, _: u32, _: u32) -> bool {
+    false
+}
+unsafe extern "C" fn no_window(_: *const clap_plugin, _: *const clap_window) -> bool {
+    false
+}
+unsafe extern "C" fn no_title(_: *const clap_plugin, _: *const c_char) {}
+unsafe extern "C" fn show_editor(plugin: *const clap_plugin) -> bool {
+    let s = unsafe { stand(plugin) };
+    SHOWN.set((plugin, s.host));
+    s.editor && !s.refuses_show
+}
+
+static GUI: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(floats_only),
+    get_preferred_api: Some(no_preferred_api),
+    create: Some(create_editor),
+    destroy: Some(destroy_editor),
+    set_scale: Some(no_scale),
+    get_size: Some(no_size),
+    can_resize: Some(no_resize),
+    get_resize_hints: Some(no_hints),
+    adjust_size: Some(no_size),
+    set_size: Some(no_set_size),
+    set_parent: Some(no_window),
+    set_transient: Some(no_window),
+    suggest_title: Some(no_title),
+    show: Some(show_editor),
+    hide: Some(hide_editor),
+};
+
+unsafe extern "C" fn param_count(_: *const clap_plugin) -> u32 {
+    4
+}
+/// Each sent back with a cookie of its own id. The params-crash stand-in crashes telling them.
+unsafe extern "C" fn param_info(plugin: *const clap_plugin, index: u32, info: *mut clap_param_info) -> bool {
+    let s = unsafe { stand(plugin) };
+    if s.which == 3 {
+        CRASHED_HOSTS[3].store(clap::host_serial(s.host), Ordering::SeqCst);
+        unsafe { (16 as *mut u8).write_volatile(1) };
+    }
+    let (id, name, flags, max, default) = match index {
+        0 => (GAIN, c"Gain", CLAP_PARAM_IS_AUTOMATABLE, 2.0, 0.5),
+        1 => (MODE, c"Mode", CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_STEPPED, 4.0, 1.0),
+        2 => (HIDDEN, c"Hidden", CLAP_PARAM_IS_HIDDEN, 1.0, 0.0),
+        3 => (LEVEL, c"Level", CLAP_PARAM_IS_READONLY, 1.0, 0.0),
+        _ => return false,
+    };
+    let info = unsafe { &mut *info };
+    (info.id, info.flags, info.cookie, info.min_value, info.max_value, info.default_value) = (id, flags, id as usize as *mut c_void, 0.0, max, default);
+    for (to, from) in info.name.iter_mut().zip(name.to_bytes_with_nul()) {
+        *to = *from as c_char;
+    }
+    true
+}
+
+static PARAMS: clap_plugin_params =
+    clap_plugin_params { count: Some(param_count), get_info: Some(param_info), get_value: None, value_to_text: None, text_to_value: None, flush: None };
+
+unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
+    let id = unsafe { CStr::from_ptr(id) };
+    let s = unsafe { stand(plugin) };
+    if s.which == 4 && id == CLAP_EXT_PARAMS {
+        CRASHED_HOSTS[4].store(clap::host_serial(s.host), Ordering::SeqCst);
+        unsafe { (16 as *mut u8).write_volatile(1) };
+    }
+    if id == CLAP_EXT_PARAMS {
+        (&raw const PARAMS).cast()
+    } else if id == CLAP_EXT_STATE {
+        (&raw const STATE).cast()
+    } else if id == CLAP_EXT_GUI {
+        (&raw const GUI).cast()
+    } else {
+        ptr::null()
+    }
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    3
+    5
 }
 unsafe extern "C" fn get(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
     DESCRIPTORS.0.get(i as usize).map_or(ptr::null(), |d| d as *const _)
@@ -189,6 +355,10 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_hos
         which,
         held: Vec::new(),
         gain: 0.5,
+        editor: false,
+        released: false,
+        hidden_released: 0,
+        refuses_show: false,
     }));
     unsafe {
         (*stand).plugin.plugin_data = stand.cast();
@@ -223,7 +393,7 @@ fn load(id: &str, state: &[u8]) -> Box<dyn Played> {
 fn the_stand_ins_are_listed_with_what_they_are() {
     let lib = library();
     let listed: Vec<(&str, bool)> = lib.plugins.iter().map(|d| (d.id.as_str(), d.instrument)).collect();
-    assert_eq!(listed, vec![("test.synth", true), ("test.half", false), ("test.crash", false)]);
+    assert_eq!(listed, vec![("test.synth", true), ("test.half", false), ("test.crash", false), ("test.params-crash", false), ("test.extension-crash", false)]);
 }
 
 #[test]
@@ -254,7 +424,18 @@ fn a_plugin_is_told_where_the_song_is() {
     let mut half = load("test.half", &[]);
     let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
     // Playing at 90 BPM in 3/4, a quarter note into the fourth bar (its first beat at 9 quarters).
-    let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0, samples: 320_000 };
+    let at = Transport {
+        playing: true,
+        tempo: 90.0,
+        beats: 3,
+        unit: 4,
+        quarters: 10.0,
+        bar_start: 9.0,
+        bar: 3,
+        seconds: 10.0 * 60.0 / 90.0,
+        samples: 320_000,
+        cycle: None,
+    };
     half.process(&[], &at, &mut l, &mut r);
     let Some(told) = TOLD.with(Cell::get) else { panic!("a transport is handed over") };
     assert_eq!((told.header.type_, told.header.size as usize), (CLAP_EVENT_TRANSPORT, size_of::<clap_event_transport>()));
@@ -263,6 +444,15 @@ fn a_plugin_is_told_where_the_song_is() {
     assert_eq!((told.tempo, told.tsig_num, told.tsig_denom, told.bar_number), (90.0, 3, 4, 3));
     assert_eq!((told.song_pos_beats, told.bar_start), (10 * CLAP_BEATTIME_FACTOR, 9 * CLAP_BEATTIME_FACTOR));
     assert_eq!(told.song_pos_seconds, (10.0 * 60.0 / 90.0 * CLAP_SECTIME_FACTOR as f64).round() as i64);
+    assert_eq!((told.loop_start_beats, told.loop_end_beats, told.loop_start_seconds, told.loop_end_seconds), (0, 0, 0, 0), "no loop");
+
+    // Going round a loop over the third and fourth bars: told, in quarter notes and in seconds.
+    let cycle = Cycle { start: 6.0, end: 12.0, start_seconds: 4.0, end_seconds: 8.0 };
+    half.process(&[], &Transport { cycle: Some(cycle), ..at }, &mut l, &mut r);
+    let Some(told) = TOLD.with(Cell::get) else { panic!("a transport is handed over") };
+    assert_eq!(told.flags, all | CLAP_TRANSPORT_IS_PLAYING | CLAP_TRANSPORT_IS_LOOP_ACTIVE);
+    assert_eq!((told.loop_start_beats, told.loop_end_beats), (6 * CLAP_BEATTIME_FACTOR, 12 * CLAP_BEATTIME_FACTOR));
+    assert_eq!((told.loop_start_seconds, told.loop_end_seconds), (4 * CLAP_SECTIME_FACTOR, 8 * CLAP_SECTIME_FACTOR));
 
     // Stopped, and with what makes no sense in it: told as standing still, never as a nonsense time.
     let broken = Transport { tempo: f64::NAN, quarters: f64::INFINITY, seconds: f64::NAN, beats: 0, unit: 0, ..Transport::default() };
@@ -302,7 +492,7 @@ fn a_copy_let_go_off_the_audio_thread_is_not_told_to_stop_processing_there() {
     let synth = std::thread::spawn(|| {
         let mut synth = load("test.synth", &[]);
         let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
-        synth.process(&[], &mut l, &mut r);
+        synth.process(&[], &Transport::default(), &mut l, &mut r);
         synth
     })
     .join()
@@ -325,4 +515,152 @@ fn the_render_plays_an_installed_instrument_through_the_host() {
     p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: STEP, vel: 1.0, ..Placed::default() }]);
     let out = render_offline(Arc::new(p), Arc::new(SampleBank::new()), 8000, PlayMode::Pattern(0), 0.0);
     assert!((out.channels[0][10] - 0.5).abs() < 1e-6, "{}", out.channels[0][10]);
+}
+
+/// Closes the editor last shown on this thread from its side, as the user closing its window
+/// does; `destroyed` when the plugin let go of the editor itself.
+fn close_from_its_side(destroyed: bool) {
+    let (plugin, host) = SHOWN.get();
+    unsafe { stand(plugin) }.released = destroyed;
+    let gui = unsafe { (*host).get_extension.map(|get| get(host, CLAP_EXT_GUI.as_ptr())) }.unwrap_or(ptr::null()).cast::<clap_host_gui>();
+    unsafe { (*gui).closed.unwrap()(host, destroyed) };
+}
+
+#[test]
+fn a_floating_editor_is_made_once_until_it_is_closed() {
+    let _lib = library();
+    let half = load("test.half", &[]);
+    let instance = clap::instance(half.handle()).unwrap();
+    instance.open_editor("Half").unwrap();
+    assert!(instance.editor_open(), "a floating editor counts as shown");
+    // A second click brings it forward: the stand-in would refuse to make a second one.
+    instance.open_editor("Half").unwrap();
+    assert!(instance.editor_open());
+    // The plugin let go of its editor as the user closed its window: the host acknowledges that
+    // with `destroy`, and does not hide what is gone.
+    close_from_its_side(true);
+    instance.idle();
+    assert!(!instance.editor_open());
+    let s = unsafe { stand(SHOWN.get().0) };
+    assert!(!s.editor, "the host destroyed the editor it was told was closed");
+    assert_eq!(s.hidden_released, 0, "an editor the plugin destroyed was hidden");
+    // Shown again, then closed with the editor kept: it is hidden and destroyed.
+    instance.open_editor("Half").unwrap();
+    assert!(instance.editor_open());
+    close_from_its_side(false);
+    instance.idle();
+    assert!(!instance.editor_open() && !unsafe { stand(SHOWN.get().0) }.editor);
+    // A shown editor that will not come forward again says so.
+    instance.open_editor("Half").unwrap();
+    unsafe { stand(SHOWN.get().0) }.refuses_show = true;
+    assert!(instance.open_editor("Half").is_err(), "a show the plugin refused was reported as done");
+    unsafe { stand(SHOWN.get().0) }.refuses_show = false;
+    instance.close_editor();
+    assert!(!instance.editor_open());
+    assert!(!unsafe { stand(SHOWN.get().0) }.editor);
+}
+
+#[test]
+fn a_copy_that_goes_with_its_floating_editor_shown_takes_the_editor_down_first() {
+    let _lib = library();
+    let before = DESTROYED_WITH_EDITOR.load(Ordering::SeqCst);
+    let half = load("test.half", &[]);
+    clap::instance(half.handle()).unwrap().open_editor("Half").unwrap();
+    drop(half);
+    assert_eq!(DESTROYED_WITH_EDITOR.load(Ordering::SeqCst), before, "the plugin was destroyed with its editor still made");
+}
+
+#[test]
+fn a_plugin_lists_its_parameters_and_hides_what_it_hides() {
+    let _lib = library();
+    let synth = load("test.synth", &[]);
+    let param = |id, name: &str, max: f64, default: f64, steps| Param {
+        id,
+        name: name.into(),
+        min: 0.0,
+        max,
+        default,
+        normal_default: default / max,
+        steps,
+        automatable: true,
+    };
+    let level = Param { automatable: false, ..param(LEVEL, "Level", 1.0, 0.0, 0) };
+    assert_eq!(synth.params(), vec![param(MODE, "Mode", 4.0, 1.0, 4), level, param(GAIN, "Gain", 2.0, 0.5, 0)]);
+}
+
+#[test]
+#[cfg(guarded)]
+fn a_plugin_that_crashes_telling_its_parameters_does_not_load() {
+    let _lib = library();
+    let made = clap::load(Path::new("stand.clap"), "test.params-crash", &[], 48000.0, 512);
+    assert!(made.is_err(), "a copy that crashed as it was set up was handed to the render");
+    host_is_left_for(3);
+}
+
+#[test]
+#[cfg(guarded)]
+fn a_plugin_that_crashes_handing_out_its_parameters_extension_does_not_load() {
+    let _lib = library();
+    let made = clap::load(Path::new("stand.clap"), "test.extension-crash", &[], 48000.0, 512);
+    assert!(made.is_err(), "a copy that crashed as it started was handed to the render");
+    host_is_left_for(4);
+}
+
+/// The crashed stand-in `which` is not destroyed, so a thread of its own may still call its host:
+/// the host it was given was never let go of.
+#[cfg(guarded)]
+fn host_is_left_for(which: usize) {
+    let serial = CRASHED_HOSTS[which].load(Ordering::SeqCst);
+    assert_ne!(serial, 0, "the stand-in did not crash where it should");
+    assert!(!clap::RELEASED_HOSTS.lock().unwrap().contains(&serial), "the host of a plugin that crashed was let go of");
+}
+
+#[test]
+fn a_parameter_change_reaches_the_plugin_at_its_frame_and_only_in_its_block() {
+    let _lib = library();
+    let mut synth = load("test.synth", &[]);
+    let note = [Note { at: 0, key: 60, vel: 1.0, touch: Touch::Key }];
+    // The gain to its top at frame 10, the mode to 0.6 of its four steps, one past the block's end,
+    // and the hidden, read-only and unknown parameters, which are not sent.
+    synth.automate(&[
+        Change { id: MODE, at: 0, value: 0.6 },
+        Change { id: GAIN, at: 10, value: 1.0 },
+        Change { id: HIDDEN, at: 12, value: 1.0 },
+        Change { id: LEVEL, at: 13, value: 1.0 },
+        Change { id: 99, at: 14, value: 1.0 },
+        Change { id: MODE, at: 500, value: 0.0 },
+    ]);
+    let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
+    synth.process(&note, &Transport::default(), &mut l, &mut r);
+    assert_eq!((l[9], l[10]), (0.5, 2.0), "the gain changed at its frame, the note before it played at the old one");
+    let changed = CHANGED.with_borrow(Clone::clone);
+    let cookie = |id: u32| id as usize;
+    assert_eq!(changed, vec![(0, MODE, cookie(MODE), 2.0), (10, GAIN, cookie(GAIN), 2.0), (31, MODE, cookie(MODE), 0.0)]);
+    // The next block is handed none of them again.
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    assert!(CHANGED.with_borrow(Vec::is_empty));
+    assert!(l.iter().all(|x| *x == 2.0), "the gain stays where the change left it");
+    // Nor is a block after an empty one handed the empty one's.
+    synth.automate(&[Change { id: GAIN, at: 0, value: 0.0 }]);
+    synth.process(&[], &Transport::default(), &mut [], &mut []);
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    assert!(CHANGED.with_borrow(Vec::is_empty), "an empty block's changes reached the next one");
+}
+
+#[test]
+fn a_plugin_that_rescans_all_its_parameters_is_sent_no_cookie() {
+    let _lib = library();
+    let mut synth = load("test.synth", &[]);
+    // Its host, as its editor is shown.
+    let instance = clap::instance(synth.handle()).unwrap();
+    instance.open_editor("Synth").unwrap();
+    let (_, host) = SHOWN.get();
+    instance.close_editor();
+    let params = unsafe { (*host).get_extension.map(|get| get(host, CLAP_EXT_PARAMS.as_ptr())) }.unwrap_or(ptr::null()).cast::<clap_host_params>();
+    // Its cookies are no longer valid once it rescans all its parameters (CLAP).
+    unsafe { (*params).rescan.unwrap()(host, CLAP_PARAM_RESCAN_ALL) };
+    synth.automate(&[Change { id: GAIN, at: 0, value: 1.0 }]);
+    let (mut l, mut r) = (vec![0.0; 8], vec![0.0; 8]);
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    assert_eq!(CHANGED.with_borrow(Clone::clone), vec![(0, GAIN, 0, 2.0)]);
 }

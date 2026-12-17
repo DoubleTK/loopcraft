@@ -8,7 +8,7 @@
 use loopcraft_project::{MAX_TICK, Note, PPQ, STEP};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, need, note_indexes, notes_mut, num, tick};
+use crate::commands::{Command, cmd, flag, need, note_indexes, notes_mut, num, tick};
 use crate::{Result, Session};
 
 /// What every one of them is addressed with.
@@ -22,13 +22,13 @@ macro_rules! at {
 }
 
 pub const COMMANDS: &[Command] = &[
-    cmd("pianoRoll.addNote", "Add note at cursor", "", "Insert", "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1)", add),
+    cmd("pianoRoll.addNote", "Add note at cursor", "", "Insert", "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), slide?, porta?", add),
     cmd(
         "pianoRoll.selectNote",
         "Select note at cursor",
         "",
         "Enter",
-        "channel?, pattern?, start (ticks), key, len? (ticks, of the note written where there is none)",
+        "channel?, pattern?, start (ticks), key, len?, slide?, porta? (of the note written where there is none: ticks, a slide or portamento note)",
         select,
     ),
     cmd("pianoRoll.moveLeft", "Move notes left", "", "Alt+Left", at!(", grid? (ticks, default a step)"), |s, p| nudge(s, p, -1, 0)),
@@ -111,18 +111,19 @@ fn grid(p: &Value) -> u32 {
     num(p, "grid").map_or(STEP, |g| g.clamp(1.0, MAX_GRID) as u32)
 }
 
-/// A note at the cursor. One that already starts there on that key is not written twice: it is
-/// answered with instead (`added` false).
+/// A note at the cursor, a slide or portamento note as the draw mode says. One that already
+/// starts there on that key is not written twice: it is answered with instead (`added` false).
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let at = point(p)?;
     let len = tick(p, "len").unwrap_or(2 * STEP).max(1);
     let vel = num(p, "vel").map_or(Note::default().vel, |v| v.clamp(0.0, 1.0) as f32);
+    let (slide, porta) = (flag(p, "slide").unwrap_or(false), flag(p, "porta").unwrap_or(false));
     let notes = notes_mut(s, p)?;
     // (Of several that start there, the one [`top`] gives: the last, drawn over the others.)
     if let Some(i) = notes.iter().rposition(|n| (n.start, n.key) == at) {
         return Ok(json!({"indexes": [i], "added": false}));
     }
-    notes.push(Note { start: at.0, key: at.1, len, vel, ..Note::default() });
+    notes.push(Note { start: at.0, key: at.1, len, vel, slide, porta, ..Note::default() });
     Ok(json!({"indexes": [notes.len() - 1], "added": true}))
 }
 
@@ -320,6 +321,24 @@ mod tests {
         });
         assert!(!rebound.iter().any(|(keys, ..)| keys == "Backspace" || keys == "Ctrl+Ctrl+J"));
         assert_eq!((reserved("Tab").is_some(), reserved("Shift+Tab").is_some(), reserved("Ctrl+Tab")), (true, true, None));
+    }
+
+    #[test]
+    fn insert_and_enter_write_the_kind_of_note_the_draw_mode_says_and_enter_still_selects() {
+        let mut s = Session::default();
+        let flags = |s: &Session| {
+            let id = s.project.channels[s.channel].id;
+            s.project.patterns[s.pattern].notes.get(&id).into_iter().flatten().map(|n| (n.slide, n.porta)).collect::<Vec<_>>()
+        };
+        run(&mut s, "pianoRoll.addNote", json!({"start": 0, "key": 60, "porta": true}));
+        run(&mut s, "pianoRoll.selectNote", json!({"start": 96, "key": 60, "slide": true}));
+        run(&mut s, "pianoRoll.addNote", json!({"start": 192, "key": 60}));
+        assert_eq!(flags(&s), [(false, true), (true, false), (false, false)]);
+        // On a note, Enter selects it and changes nothing; Insert answers with it.
+        let out = run(&mut s, "pianoRoll.selectNote", json!({"start": 100, "key": 60, "porta": true}));
+        assert_eq!((out["indexes"].clone(), out["added"].clone()), (json!([1]), json!(false)));
+        run(&mut s, "pianoRoll.addNote", json!({"start": 0, "key": 60, "slide": true}));
+        assert_eq!(flags(&s), [(false, true), (true, false), (false, false)]);
     }
 
     #[test]

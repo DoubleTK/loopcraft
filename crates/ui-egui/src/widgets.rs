@@ -19,7 +19,7 @@ pub const MIN_HIT: f32 = 20.0;
 /// button named by the hint's leading words; [`access`] says more.
 pub fn hit(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, sense: Sense, hint: &str) -> Response {
     app.register_in(ui, id, rect);
-    let resp = ui.interact(rect, egui::Id::new(id), sense);
+    let resp = ui.interact(rect, egui::Id::unique(id), sense);
     app.focus.control(ui, &resp);
     access(app, ui, resp.id, |node| focus::describe(node, id, hint, sense));
     if hint.is_empty() {
@@ -83,7 +83,7 @@ where
     V: Clone + Send + Sync + 'static,
 {
     type Kept<K, V> = std::collections::HashMap<K, (V, u64)>;
-    let (id, frame) = (egui::Id::new(name), ctx.cumulative_frame_nr());
+    let (id, frame) = (egui::Id::unique(name), ctx.cumulative_frame_nr());
     let kept = ctx.data_mut(|d| {
         let all = d.get_temp_mut_or_default::<Kept<K, V>>(id);
         all.retain(|_, (_, asked)| *asked + 1 >= frame);
@@ -178,7 +178,13 @@ pub fn menu_entry(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, l
     let button = ui.add_enabled_ui(enabled, |ui| menu_row(ui, row, Sense::click())).inner;
     app.register_in(ui, &format!("{menu}.{item}"), button.rect);
     access(app, ui, button.id, |node| node.set_role(Role::MenuItem));
-    app.focus.entry(&button, label, focus::Menu::Item);
+    // In a scroll area it is read where the area starts, wherever it has been scrolled to.
+    let scrolled = ui.stack().iter().any(|above| above.kind() == Some(egui::UiKind::ScrollArea));
+    app.focus.entry_at(&button, label, focus::Menu::Item, if scrolled { ui.clip_rect().min } else { button.rect.min });
+    // The keyboard can move to an entry a scroll area has out of sight: it is brought into sight.
+    if button.gained_focus() {
+        button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
     if button.clicked() {
         ui.close();
     }
@@ -278,8 +284,8 @@ pub fn menu_row(ui: &mut Ui, row: MenuRow<'_>, sense: Sense) -> Response {
     let enabled = ui.is_enabled();
     let text = label.text().to_string();
     resp.widget_info(|| match row.mark {
-        Mark::Tick(on) | Mark::Radio(on) => egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, &text),
-        Mark::None => egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &text),
+        Mark::Tick(on) | Mark::Radio(on) => egui::WidgetInfo::selected(egui::Role::Button, enabled, on, &text),
+        Mark::None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, &text),
     });
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -320,6 +326,37 @@ pub fn menu_row(ui: &mut Ui, row: MenuRow<'_>, sense: Sense) -> Response {
 pub fn menu_header(ui: &mut Ui, text: &str) {
     let (rect, _) = ui.allocate_at_least(vec2(MENU_LABEL_X + 60.0, 18.0), Sense::hover());
     ui.painter().text(rect.left_center() + vec2(MENU_LABEL_X, 1.0), Align2::LEFT_CENTER, text, font(12.0), t::TEXT_DIM());
+}
+
+/// The installed instruments on offer (favourites first, hidden ones left out), under a header,
+/// as entries `<menu>.installed.<n>` of a menu, `n` the plugin's place in the full list. Lay it out
+/// in [`menu_scroll`] with the entries above it, so that a long list can be reached. Returns the `plugin` that
+/// `plugin.addInstalled` takes for the one clicked: its format, path and id, which still name it
+/// if a scan replaces the list in between.
+pub fn installed_instruments(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str) -> Option<serde_json::Value> {
+    let offered: Vec<_> = loopcraft_engine::hosting::offered().into_iter().filter(|(_, f)| f.instrument).collect();
+    if offered.is_empty() {
+        return None;
+    }
+    ui.separator();
+    menu_header(ui, "Installed");
+    let mut picked = None;
+    for (n, f) in offered {
+        if menu_item(app, ui, menu, &format!("installed.{n}"), &f.name, true) {
+            picked = Some(serde_json::json!({"format": f.format, "path": f.path, "id": f.id}));
+        }
+    }
+    picked
+}
+
+/// The rest of an open menu, `body`, in a scroll area no taller than the room the window leaves
+/// it, so that every entry of a long menu can be reached at any window size and interface scale.
+/// (A menu is kept inside the window; what is taller than the window is cut off.)
+pub fn menu_scroll<R>(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+    // The window's height, less what the menu shows above this and its frame and margins.
+    let above = ui.cursor().top() - ui.min_rect().top();
+    let room = (ui.ctx().content_rect().height() - above - 24.0).max(MENU_ROW_H * 3.0);
+    egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(room).show(ui, body).inner
 }
 
 /// A menu label as the item part of its automation id: `Rotate left` → `rotateLeft`.
@@ -655,11 +692,307 @@ pub fn brush(p: &egui::Painter, rect: Rect, color: Color32) {
 pub fn tool_cursor(ui: &Ui, pos: Pos2, tool: Tool) {
     const HALF: f32 = 12.0;
     ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tool-cursor")));
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tool-cursor")));
     let rect = Rect::from_center_size(pos - tool_tip(tool) * HALF, egui::Vec2::splat(HALF * 2.0));
     // A shadow under it, so it reads on clips of any colour.
     icon(&p, tool_icon(tool), rect.translate(vec2(1.0, 1.0)), t::TEXT_DARK());
     icon(&p, tool_icon(tool), rect, t::TEXT());
+}
+
+/// A sweeping drag (the delete tool's, a right-button drag), held by the editor it was pressed in
+/// from the press until its button is let go, whatever control has the press meanwhile (one the
+/// sweep deletes, say). Every pointer sample is kept from the press on; once the pointer has gone
+/// further than a click may (or been held longer), the press is a drag and the path counts, from
+/// the press. Escape calls it off: it sweeps no more, but holds the press until it is let go. One
+/// sweep at a time: a press while one is held waits for it to be let go in the same frame, or is
+/// let be. A frame its editor is not shown in, or the window losing focus, lets it go. (A frame
+/// carries no more than one release: `LoopcraftApp::pace_input`.)
+#[derive(Clone, Default)]
+pub struct Sweep {
+    held: Option<Held>,
+    /// Pressed this frame after `held`, in order.
+    next: Vec<Held>,
+    /// The buttons whose press the window losing focus cut off, until they are let go or pressed
+    /// again: their release is no click. With the frame's event to look from.
+    cut: Vec<(egui::PointerButton, usize)>,
+    /// The frame it was last pressed or taken in.
+    seen: u64,
+}
+
+/// A press that may start a sweep: [`Sweep::presses_on`].
+#[derive(Clone, Copy)]
+pub struct Press {
+    pub button: egui::PointerButton,
+    pub at: Pos2,
+    /// The modifier keys held as it went down (the frame's may have changed after it).
+    pub modifiers: egui::Modifiers,
+    /// How many presses of the button came before it in the frame.
+    nth: usize,
+}
+
+#[derive(Clone)]
+struct Held {
+    button: egui::PointerButton,
+    /// The undo key of the whole gesture.
+    key: String,
+    origin: Pos2,
+    since: f64,
+    /// Where the pointer has got to, and the path to it not yet handed out.
+    at: Pos2,
+    path: Vec<(Pos2, Pos2)>,
+    /// It is a drag, not a click.
+    drag: bool,
+    /// This frame's events up to the press came before it.
+    before_press: bool,
+    /// Presses of the button in the frame before its own.
+    before: usize,
+    /// Escape called it off.
+    off: bool,
+    /// The pointer left the window since `at`: the path goes on from where it comes back.
+    lost: bool,
+}
+
+/// What a sweep crossed in a frame: [`Sweep::take`].
+pub struct Swept {
+    /// The button held for it.
+    pub button: egui::PointerButton,
+    /// The stretches of the pointer's path, in order.
+    pub path: Vec<(Pos2, Pos2)>,
+    /// The undo key of the whole gesture.
+    pub key: String,
+    /// The button was let go this frame after a drag or Escape.
+    pub done: bool,
+    /// Then, which of the frame's events let it go: that release is no click.
+    release: Option<usize>,
+}
+
+impl Sweep {
+    /// Where `buttons` went down this frame on the control of `resp`, in order: inside it, with
+    /// nothing of another layer over it, where each press itself was (wherever the pointer went
+    /// after it).
+    pub fn presses_on(ui: &Ui, resp: &Response, buttons: &[egui::PointerButton]) -> Vec<Press> {
+        let mut seen = Vec::new();
+        let presses: Vec<Press> = ui.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::PointerButton { pos, button, pressed: true, modifiers } if buttons.contains(button) => {
+                        let nth = seen.iter().filter(|seen| *seen == button).count();
+                        seen.push(*button);
+                        Some(Press { button: *button, at: *pos, modifiers: *modifiers, nth })
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        presses.into_iter().filter(|p| resp.interact_rect.contains(p.at) && ui.ctx().layer_id_at(p.at) == Some(resp.layer_id)).collect()
+    }
+
+    /// Takes hold of this frame's `press`; everything it sweeps is undone as one under `key`.
+    pub fn press(&mut self, ui: &Ui, press: Press, key: String) {
+        self.shown(ui);
+        let since = ui.input(|i| i.pointer.press_start_time().unwrap_or(i.time));
+        let Press { button, at: origin, nth, .. } = press;
+        let held = Held { button, key, origin, since, at: origin, path: Vec::new(), drag: false, before_press: true, before: nth, off: false, lost: false };
+        if self.held.is_some() || !self.next.is_empty() {
+            self.next.push(held);
+        } else {
+            self.held = Some(held);
+        }
+    }
+
+    /// Whether the editor's view is to hold still this frame (its playhead turning no page): while
+    /// a press is held, and in a frame that presses or lets go a button. The pointer's events went
+    /// by the view on screen, and are hit-tested against it.
+    pub fn pins_view(&self, ui: &Ui) -> bool {
+        self.held.is_some() || ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })))
+    }
+
+    /// Where the pointer is, while the press held is a drag Escape has not called off and the
+    /// pointer is in the window.
+    pub fn at(&self) -> Option<Pos2> {
+        self.held.as_ref().filter(|held| held.drag && !held.off && !held.lost).map(|held| held.at)
+    }
+
+    /// For each sweep this frame (the one held from before through its release, then each pressed
+    /// after it in turn), the stretches of the pointer's path not yet handed out, in order through
+    /// every sample up to where the button was let go, once the press is a drag (from the press
+    /// on) and until Escape; and where the frame's click of each button on `resp` was let go, if
+    /// it is one (a sweep's release is none, nor that of a press focus loss cut off): `(swept,
+    /// primary, secondary)`. Call once a frame, before the clicks of the controls the sweeps began
+    /// on are acted on.
+    pub fn take(&mut self, ui: &Ui, resp: &Response) -> (Vec<Swept>, Option<Pos2>, Option<Pos2>) {
+        self.shown(ui);
+        let mut swept = Vec::new();
+        if let Some(held) = self.held.take() {
+            swept.extend(follow(ui, held, &mut self.held, &mut self.cut));
+        }
+        // A press while a sweep is held starts one only once that one is let go.
+        for next in std::mem::take(&mut self.next) {
+            if self.held.is_none() {
+                swept.extend(follow(ui, next, &mut self.held, &mut self.cut));
+            }
+        }
+        let mut releases: Vec<usize> = swept.iter().filter_map(|s| s.release).collect();
+        // The next of a cut-off button's events: its release is the cut-off press's, a press a
+        // fresh one.
+        ui.input(|i| {
+            self.cut.retain(|&(button, from)| {
+                let next = i.raw.events.iter().enumerate().skip(from).find(|(_, e)| matches!(e, egui::Event::PointerButton { button: b, .. } if *b == button));
+                if let Some((k, egui::Event::PointerButton { pressed: false, .. })) = next {
+                    releases.push(k);
+                }
+                next.is_none()
+            });
+        });
+        self.cut.iter_mut().for_each(|(_, from)| *from = 0);
+        let click = |button, clicked: bool| released_at(ui, resp, button, &releases).filter(|_| clicked);
+        (swept, click(egui::PointerButton::Primary, resp.clicked()), click(egui::PointerButton::Secondary, resp.secondary_clicked()))
+    }
+
+    /// Lets go of what it holds when the frame before this one did not show its editor (a release
+    /// then was never seen).
+    fn shown(&mut self, ui: &Ui) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        if self.seen + 1 < frame {
+            self.held = None;
+            self.next.clear();
+        }
+        self.seen = frame;
+    }
+}
+
+/// Where the click of `button` on `resp` this frame was let go, even when the pointer moved on, or
+/// pressed and dragged elsewhere, after it in the same frame: the last release of `button` that
+/// ends a press on `resp` the pointer did not move further than a click may from (as egui tells a
+/// click from a drag); the first release, of a press in an earlier frame, when no later one is.
+/// The events at `swept` (where sweeps were let go) are no clicks: None when one of them
+/// is and no click is. Else where the pointer is on `resp`.
+fn released_at(ui: &Ui, resp: &Response, button: egui::PointerButton, swept: &[usize]) -> Option<Pos2> {
+    let (events, reach) = (ui.input(|i| i.raw.events.clone()), ui.ctx().options(|o| o.input_options.max_click_dist));
+    let on = |at: Pos2| resp.interact_rect.contains(at) && ui.ctx().layer_id_at(at) == Some(resp.layer_id);
+    // A press of `button` on `resp` that is still a click, where it was (not known for one held
+    // from an earlier frame, which egui has judged by then).
+    let (mut press, mut clicked, mut sweep) = (Some(None::<Pos2>), None, false);
+    for (k, event) in events.iter().enumerate() {
+        match event {
+            egui::Event::PointerButton { pos, button: which, pressed: true, .. } if *which == button => press = on(*pos).then_some(Some(*pos)),
+            egui::Event::PointerMoved(to) if press.flatten().is_some_and(|from| from.distance(*to) > reach) => press = None,
+            egui::Event::PointerButton { button: which, pressed: false, .. } if *which == button && swept.contains(&k) => {
+                press = None;
+                sweep = true;
+            }
+            egui::Event::PointerButton { pos, button: which, pressed: false, .. } if *which == button && press.take().is_some() => clicked = Some(*pos),
+            _ => {}
+        }
+    }
+    clicked.or_else(|| resp.interact_pointer_pos().filter(|_| !sweep))
+}
+
+/// Follows `held` through this frame's events, as they came whatever the frame's controls
+/// consumed: back into `keep` while its button is down, and what it swept. Into `cut` when the
+/// window losing focus cut it off.
+fn follow(ui: &Ui, mut held: Held, keep: &mut Option<Held>, cut: &mut Vec<(egui::PointerButton, usize)>) -> Option<Swept> {
+    let (reach, wait) = ui.ctx().options(|o| (o.input_options.max_click_dist, o.input_options.max_click_duration));
+    let step = |held: &mut Held, to: Pos2| {
+        // Not across where the pointer was out of sight, nor once called off.
+        if !std::mem::take(&mut held.lost) && !held.off {
+            held.path.push((held.at, to));
+        }
+        held.at = to;
+        held.drag |= to.distance(held.origin) > reach;
+    };
+    let ours = held.button;
+    let released = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button, pressed: false, .. } if *button == ours);
+    // Let go, and by which of the frame's events.
+    let (let_go, release) = ui.input(|i| {
+        for (k, event) in i.raw.events.iter().enumerate() {
+            match event {
+                egui::Event::PointerButton { button, pressed: true, .. } if held.before_press && *button == held.button => {
+                    // Its own press, past those of the sweeps before it in the frame.
+                    match held.before.checked_sub(1) {
+                        Some(left) => held.before = left,
+                        None => held.before_press = false,
+                    }
+                }
+                _ if held.before_press => {}
+                egui::Event::PointerMoved(to) => step(&mut held, *to),
+                egui::Event::PointerGone => held.lost = true,
+                egui::Event::PointerButton { pos, pressed: false, .. } if released(event) => {
+                    step(&mut held, *pos);
+                    return (true, Some(k));
+                }
+                // The release goes to another window with the focus: over, and it is no click.
+                egui::Event::WindowFocused(false) => {
+                    cut.push((held.button, k + 1));
+                    return (true, None);
+                }
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+                    // What it had not yet swept, before it was a drag, it never will.
+                    if !held.drag {
+                        held.path.clear();
+                    }
+                    held.off = true;
+                }
+                _ => {}
+            }
+        }
+        held.drag |= i.time - held.since > wait;
+        // Let go where no event said so (the pointer left the window, say).
+        (!i.pointer.button_down(held.button), None)
+    });
+    let done = let_go && (held.drag || held.off);
+    let release = release.filter(|_| done);
+    let path = if held.drag { std::mem::take(&mut held.path) } else { Vec::new() };
+    let swept = (done || !path.is_empty()).then(|| Swept { button: held.button, path, key: held.key.clone(), done, release });
+    if !let_go {
+        *keep = Some(held);
+    }
+    swept
+}
+
+/// Which of `rects` (in the order they are drawn, a later one over an earlier) the pointer's
+/// `path` passes over where they show: the topmost one at a point of the path, with no other
+/// layer over `layer` there. Looked at a point apart at most, and at each one's edges. In order.
+/// A stretch the pointer did not move along (the release where it last was) crosses nothing.
+pub fn swept_over(ctx: &egui::Context, layer: egui::LayerId, path: &[(Pos2, Pos2)], rects: &[Rect]) -> Vec<usize> {
+    let mut hit = vec![false; rects.len()];
+    for &(a, b) in path.iter().filter(|(a, b)| a != b) {
+        let spans: Vec<(f32, f32)> = rects.iter().filter_map(|r| span((a, b), *r)).collect();
+        let Some((enter, leave)) = spans.iter().copied().reduce(|(e, l), (e2, l2)| (e.min(e2), l.max(l2))) else { continue };
+        let steps = ((b - a).length() * (leave - enter)).ceil().clamp(1.0, 4096.0) as usize;
+        let along = (0..=steps).map(|k| egui::lerp(enter..=leave, k as f32 / steps as f32));
+        for t in along.chain(spans.iter().flat_map(|&(e, l)| [e, (e + l) / 2.0, l])) {
+            let at = a + (b - a) * t;
+            if ctx.layer_id_at(at) == Some(layer)
+                && let Some(i) = rects.iter().rposition(|r| r.contains(at))
+            {
+                hit[i] = true;
+            }
+        }
+    }
+    hit.iter().enumerate().filter(|(_, hit)| **hit).map(|(i, _)| i).collect()
+}
+
+/// The stretch of the straight path from `a` to `b` (0 at `a`, 1 at `b`) inside `rect`, its edges
+/// included.
+fn span((a, b): (Pos2, Pos2), rect: Rect) -> Option<(f32, f32)> {
+    let d = b - a;
+    let (mut enter, mut leave) = (0.0_f32, 1.0_f32);
+    // Each side cuts the path's parameter range down to where it is on the inner side.
+    for (towards, room) in [(-d.x, a.x - rect.min.x), (d.x, rect.max.x - a.x), (-d.y, a.y - rect.min.y), (d.y, rect.max.y - a.y)] {
+        if towards == 0.0 {
+            if room < 0.0 {
+                return None;
+            }
+        } else if towards < 0.0 {
+            enter = enter.max(room / towards);
+        } else {
+            leave = leave.min(room / towards);
+        }
+    }
+    (enter <= leave).then_some((enter, leave))
 }
 
 /// Paints `icon` to fit `rect`. The transport's play, stop and record are solid; every other
@@ -1140,6 +1473,23 @@ pub fn meter(p: &egui::Painter, rect: Rect, levels: [f32; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_crosses_a_rect_it_passes_through_even_with_both_ends_outside() {
+        let crosses = |path, rect| span(path, rect).is_some();
+        let rect = Rect::from_min_max(pos2(10.0, 10.0), pos2(12.0, 20.0));
+        let path = |a: (f32, f32), b: (f32, f32)| (pos2(a.0, a.1), pos2(b.0, b.1));
+        assert!(crosses(path((0.0, 15.0), (30.0, 15.0)), rect), "straight through");
+        assert!(crosses(path((30.0, 15.0), (0.0, 15.0)), rect), "backwards");
+        assert!(crosses(path((0.0, 0.0), (22.0, 30.0)), rect), "slantwise");
+        assert!(crosses(path((11.0, 15.0), (11.0, 15.0)), rect), "standing still inside");
+        assert!(!crosses(path((0.0, 0.0), (30.0, 5.0)), rect), "above it");
+        assert!(!crosses(path((0.0, 15.0), (9.0, 15.0)), rect), "stopping short");
+        assert!(!crosses(path((0.0, 12.0), (16.0, 28.0)), rect), "past its corner");
+        assert!(!crosses(path((5.0, 15.0), (5.0, 15.0)), rect), "standing still outside");
+        assert!(!crosses(path((0.0, 15.0), (30.0, 15.0)), Rect::NOTHING), "nothing shown");
+        assert!(!crosses(path((0.0, 15.0), (30.0, 15.0)), rect.intersect(Rect::from_min_max(pos2(20.0, 0.0), pos2(40.0, 40.0)))), "hidden");
+    }
 
     #[test]
     fn what_is_cached_is_made_once_and_let_go_a_frame_after_it_was_last_asked_for() {

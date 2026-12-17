@@ -174,7 +174,7 @@ pub(super) fn feed(
     *at += frames;
     let [l, r, kl, kr] = bufs;
     let key = [std::mem::take(kl), std::mem::take(kr)];
-    chain.process_at(slots, l, r, &key, impulses, &crate::Hosts::default(), &[], sr as f32, 120.0, song);
+    chain.process_at(slots, l, r, &key, impulses, &crate::Hosts::default(), &crate::hosted::Sent::NONE, &[], sr as f32, 120.0, song);
     let [kl2, kr2] = key;
     (*kl, *kr) = (kl2, kr2);
 }

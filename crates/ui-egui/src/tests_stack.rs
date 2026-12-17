@@ -56,7 +56,7 @@ fn a_frame_with_every_window_open_fits_a_small_stack() {
         let view = &mut app.session.view;
         let tools = &mut view.tools;
         (tools.generators, tools.effects, tools.performance, tools.toolbars, tools.log) = (true, true, true, true, true);
-        (view.remote_control, view.touch_controller, view.about) = (true, true, true);
+        (view.remote_control, view.touch_controller, view.about, view.control_creator) = (true, true, true, true);
         let mut most = 0;
         for tab in prefs::Tab::ALL {
             rig.h.state_mut().session.view.settings = Some(tab);

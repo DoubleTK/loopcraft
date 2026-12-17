@@ -1,5 +1,5 @@
 use super::*;
-use loopcraft_project::{ClipSource, STEP};
+use loopcraft_project::{ClipSource, Note, STEP};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -223,6 +223,29 @@ fn save_open_export_round_trip() {
 }
 
 #[test]
+fn a_portamento_note_keeps_its_flag_through_save_and_open() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-engine-porta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "note.add", json!({"start": 0, "key": 57, "len": 48}));
+    run(&mut s, "note.add", json!({"start": 48, "key": 69, "len": 48, "porta": true}));
+    let path = run(&mut s, "file.save", json!({"path": dir.join("porta").to_str().unwrap()}))["path"].as_str().unwrap().to_string();
+    // Only the flagged note writes the flag: the file of a project without one is what it was.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("\"porta\": true").count(), 1, "{text}");
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let written = file["patterns"][0]["notes"].as_object().into_iter().flat_map(|m| m.values()).flat_map(|n| n.as_array().into_iter().flatten());
+    assert_eq!(written.map(|n| n.get("porta").is_some()).collect::<Vec<_>>(), [false, true], "{text}");
+    let saved = s.project.clone();
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.open", json!({"path": path}));
+    assert_eq!(*s.project, *saved);
+    let notes = &s.project.patterns[0].notes[&s.project.channels[0].id];
+    assert_eq!(notes.iter().map(|n| n.porta).collect::<Vec<_>>(), [false, true]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn demo_song_renders_music() {
     let mut s = Session::default();
     run(&mut s, "file.openDemo", json!({}));
@@ -401,6 +424,28 @@ fn a_patterns_notes_for_the_channel_paste_into_another_at_a_tick_in_one_step() {
         assert!(s.execute("note.pastePattern", &bad).is_err(), "{bad}");
     }
     assert!(Arc::ptr_eq(&s.project, &before) || *s.project == *before);
+}
+
+#[test]
+fn stacked_notes_name_the_extras_of_exact_stacks() {
+    let mut s = Session::default();
+    for (len, key) in [(96, 60), (96, 60), (48, 60), (96, 64), (96, 60)] {
+        run(&mut s, "note.add", json!({"start": 96, "len": len, "key": key}));
+    }
+    let undo = s.history().0.len();
+    assert_eq!(run(&mut s, "note.stacked", json!({}))["indexes"], json!([1, 4]));
+    assert_eq!(s.history().0.len(), undo, "finding them changes nothing");
+    run(&mut s, "note.removeMany", json!({"indexes": [1, 4]}));
+    assert_eq!(notes_in(&s, 0), [(96, 60, 96), (96, 60, 48), (96, 64, 96)]);
+    // A channel with no notes has no stacks; a pattern that is not there is an error.
+    assert_eq!(run(&mut s, "note.stacked", json!({"channel": 1}))["indexes"], json!([]));
+    assert!(s.execute("note.stacked", &json!({"pattern": 9})).is_err());
+
+    // As many notes as a MIDI import may bring, nearly all distinct, with three extras stacked.
+    let notes = s.edit().patterns[0].notes.entry(1).or_default();
+    notes.clear();
+    notes.extend((0..500_000).chain([7, 7, 400_000]).map(|start| Note { start, len: 24, key: 60, ..Note::default() }));
+    assert_eq!(run(&mut s, "note.stacked", json!({}))["indexes"], json!([500_000, 500_001, 500_002]));
 }
 
 fn notes_in(s: &Session, pattern: usize) -> Vec<(u32, u8, u32)> {

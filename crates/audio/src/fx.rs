@@ -346,7 +346,7 @@ impl FxChain {
     /// [`FxChain::process_at`] with the song standing still.
     #[cfg(test)]
     pub fn process(&mut self, effects: &[EffectSlot], l: &mut [f32], r: &mut [f32], key: &[Vec<f32>; 2], impulses: &Impulses, sr: f32, tempo: f32) -> bool {
-        self.process_at(effects, l, r, key, impulses, &Hosts::default(), &[], sr, tempo, Song::default())
+        self.process_at(effects, l, r, key, impulses, &Hosts::default(), &crate::hosted::Sent::NONE, &[], sr, tempo, Song::default())
     }
 
     /// How many of `effects` smart disable has asleep: left out of the render until sound reaches them.
@@ -395,6 +395,7 @@ impl FxChain {
         key: &[Vec<f32>; 2],
         impulses: &Impulses,
         hosts: &Hosts,
+        sent: &crate::hosted::Sent,
         transports: &[(usize, crate::hosted::Transport)],
         sr: f32,
         tempo: f32,
@@ -442,6 +443,12 @@ impl FxChain {
                     // One that is not loaded, or that its editor holds this block, passes the sound through.
                     let shared = slot.plugin.hosted.as_deref().and_then(|h| hosts.get(h.uid));
                     let Some(Ok(mut plugin)) = shared.map(|shared| shared.try_lock()) else { continue };
+                    // What automation sends it, for the block it processes now.
+                    // (Only for the plugin they were meant for, as for an instrument.)
+                    let sent = slot.plugin.hosted.as_deref().filter(|h| hosts.plays(h)).map_or(&[][..], |h| sent.of(h.uid));
+                    if !sent.is_empty() {
+                        plugin.automate(sent);
+                    }
                     if mix < 1.0 {
                         for (keep, side) in dry.iter_mut().zip([&*l, &*r]) {
                             keep.clear();

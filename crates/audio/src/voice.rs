@@ -19,6 +19,12 @@ use crate::{SampleBank, cutoff_hz, key_ratio};
 
 /// The furthest a glide bends a voice from its own key, in semitones.
 const MAX_BEND: f32 = 48.0;
+/// The furthest a portamento note starts from its own key ([`Voice::glide_in`]): from one end
+/// of the keyboard to the other, with the fine pitch of both notes. Its pitch stays on the keyboard.
+const MAX_GLIDE_IN: f32 = 130.0;
+/// The most steps a plucked string takes in a frame: what [`MAX_BEND`] at twice the master pitch
+/// asks of it. Further above its key (a portamento note's start) its read place jumps the rest.
+const PLUCK_STEPS: f32 = 64.0;
 /// How long the step at a loop seam takes to fade out, in seconds.
 const SEAM_SECS: f32 = 0.005;
 /// The most regions of a SoundFont preset one note sounds (a stereo pair, twice over).
@@ -543,23 +549,42 @@ pub(crate) struct Voice {
     pub pan: f32,
     /// Frames to wait before the note starts.
     pub delay: usize,
+    /// The block frame its `gate` and `choke` count from: `delay` until it plays, then the frame
+    /// it has played the block up to ([`Voice::played_to`]).
+    counted: usize,
+    /// It started in a block before this one ([`Voice::started_before`]).
+    carried: bool,
     /// Frames until note-off; infinite for held notes.
     pub gate: f64,
-    /// The channel and key a player holds down for it; `None` for a note of the song.
-    pub played: Option<(usize, u8)>,
+    /// The originating channel ID and key a player holds down for it; `None` for a note of the song.
+    pub played: Option<(u32, u8)>,
     /// The performance lane (playlist track) whose launched clip started it, counted from 1; 0
     /// for every other note ([`crate::perform`]).
     pub lane: usize,
     /// The order its note was started in, which the Envelope Controllers know it by (the
     /// renderer's gate of it); 0 for a voice no controller hears (an audio clip's).
     pub cue: u64,
+    /// A note's voice whose first frame is still to come: there the renderer notes its pitch for
+    /// the portamento notes after it, and a portamento note glides in from the note before it
+    /// ([`Voice::glide_in`]).
+    pub onset: bool,
+    /// A portamento note's glide in: the frames it takes ([`loopcraft_project::Note::porta`]).
+    pub porta_in: Option<f64>,
+    /// Started at a frame of the block that has been played already (a legato note whose voice
+    /// ended before it): the renderer plays it from its own frame all the same.
+    pub late: bool,
     /// Frames until another note cuts it off (mono, a cut group, the polyphony limit).
     choke: f64,
     env: Option<Env>,
     /// Fast fade-out (transport stop): current gain and its per-sample decrement.
     fade: Option<(f32, f32)>,
+    /// How far above its key the voice sounds unbent, in semitones, beyond what its key says: a
+    /// plucked string has no length for a pitch under its lowest one. 0 for every other.
+    tuned: f32,
     /// Pitch bend: semitones from the note's own key and the ratio that makes.
     bend: f32,
+    /// The bend of the last frame it played ([`Voice::heard_pitch`]); none before its first.
+    rendered: Option<f32>,
     ratio: f32,
     /// The glide under way: frames until it starts, where it ends and semitones per frame (0 = none).
     glide: (usize, f32, f32),
@@ -632,7 +657,7 @@ impl Voice {
             drive,
         };
         let (mut hat, mut sculpt, mut delay) = (None, None, delay);
-        let (mut group, mut pan, mut recorded) = (0, pan, false);
+        let (mut group, mut pan, mut recorded, mut tuned) = (0, pan, false, 0.0);
         let (src, env) = match p.kind {
             PluginKind::TripleOsc => {
                 let oscs = std::array::from_fn(|i| (Osc::with_phase(i as f32 * 0.31), Wave::Saw, 0.0, 0.0));
@@ -754,6 +779,8 @@ impl Voice {
                 let len = ((period - lag).round() as usize).clamp(2, MAX_LINE);
                 // A pitch out of all range leaves no period to divide by: the string then runs as cut.
                 let rate = Some((len as f32 + lag) / period).filter(|r| r.is_finite()).map_or(1.0, |r| r.clamp(0.5, 2.0));
+                // What it sounds at: `rate` steps a frame round a loop of `len + lag` steps.
+                tuned = Some(12.0 * (sr * rate / (len as f32 + lag) / note_hz(semis)).log2()).filter(|t| t.is_finite()).unwrap_or(0.0);
                 let mut noise = Noise(u32::from(key) * 7919 + 1);
                 let mut line = spare.lines.pop().unwrap_or_else(|| {
                     spare.made += 1;
@@ -794,14 +821,21 @@ impl Voice {
             vel: vel.clamp(0.0, 1.5),
             pan,
             delay,
+            counted: delay,
+            carried: false,
             gate,
             played: None,
             lane: 0,
             cue: 0,
+            onset: false,
+            porta_in: None,
+            late: false,
             choke: f64::INFINITY,
             env,
             fade: None,
+            tuned,
             bend: 0.0,
+            rendered: None,
             ratio: 1.0,
             glide: (0, 0.0, 0.0),
             hat,
@@ -975,29 +1009,48 @@ impl Voice {
 
     /// Whether the note has started and is still held at block frame `at`.
     pub fn held_at(&self, at: usize) -> bool {
-        self.fade.is_none() && self.delay <= at && self.delay as f64 + self.gate.min(self.choke) > at as f64
+        self.fade.is_none() && self.delay <= at && self.counted as f64 + self.gate.min(self.choke) > at as f64
     }
 
     /// The block frame where another note cuts it off (a choke or a fade out), or infinity.
     pub fn cut_at(&self) -> f64 {
         let faded = self.fade.map_or(f64::INFINITY, |(gain, dec)| if dec > 0.0 { f64::from((gain - 1.0).max(0.0) / dec) } else { 0.0 });
-        self.delay as f64 + self.choke.min(faded).max(0.0)
+        self.counted as f64 + self.choke.min(faded).max(0.0)
     }
 
     /// Cuts the note off at block frame `at`, with the fade of a fast release; a note that starts
     /// later is left alone.
     pub fn choke(&mut self, at: usize) {
         if at >= self.delay {
-            self.choke = self.choke.min((at - self.delay) as f64);
+            self.choke = self.choke.min(at.saturating_sub(self.counted) as f64);
         }
     }
 
-    /// Mono legato: instead of a new note starting at block frame `at`, this one glides to it
-    /// (`semis` from its own key) over `frames` and is held for the new note's `gate`. The new
-    /// note's filter waits in the renderer for its frame ([`Voice::hand_over`]).
-    pub fn legato(&mut self, at: usize, semis: f32, frames: f64, gate: f64, played: Option<(usize, u8)>) {
-        self.glide(at, semis, frames);
-        self.gate = at.saturating_sub(self.delay) as f64 + gate;
+    /// Whether it started in a block before this one, though its `delay` is 0 as a voice's
+    /// starting at this block's first frame is.
+    pub fn started_before(&self) -> bool {
+        self.carried
+    }
+
+    /// The voice has played the block up to block frame `at` (from its first frame, or from
+    /// where it had got to): what it is held for and cut off at counts from there.
+    pub fn played_to(&mut self, at: usize) {
+        self.counted = self.counted.max(at);
+    }
+
+    /// A new block starts, `frames` after the last: the voice's frames count from its first, or
+    /// from the new block's first.
+    pub fn next_block(&mut self, frames: usize) {
+        self.carried |= self.delay < frames;
+        self.delay -= self.delay.min(frames);
+        self.counted = self.delay;
+    }
+
+    /// Mono legato: instead of a new note starting at block frame `at`, this one is held for the
+    /// new note's `gate`. The glide to the new note's pitch and its filter wait in the renderer
+    /// for its frame ([`Voice::glide`], [`Voice::hand_over`]).
+    pub fn legato(&mut self, at: usize, gate: f64, played: Option<(u32, u8)>) {
+        self.gate = at.saturating_sub(self.counted) as f64 + gate;
         self.played = played;
     }
 
@@ -1042,6 +1095,53 @@ impl Voice {
         self.follow(ch);
     }
 
+    /// Makes the release of the note's amplitude envelope (the instrument's, or the Sampler's own)
+    /// `2^(2 × release)` times as long: `release` is -1..1, a quarter to four times
+    /// ([`loopcraft_project::Note::release`]). A voice without a release stage takes no notice.
+    pub fn stretch_release(&mut self, release: f32) {
+        let release = if release.is_finite() { release.clamp(-1.0, 1.0) } else { 0.0 };
+        let by = 2f32.powf(2.0 * release);
+        if let Some(env) = &mut self.env {
+            env.stretch_release(by);
+        }
+        if let Some(sculpt) = &mut self.sculpt {
+            sculpt.stretch_release(by);
+        }
+    }
+
+    /// The pitch it plays, in semitones (its key and the bend it has, as it sounds).
+    pub fn pitch(&self) -> f32 {
+        f32::from(self.key) + self.tuned + self.bend
+    }
+
+    /// A plucked string's place in its line (steps, with the step under way), the line's length
+    /// and the steps once round its loop: how far it goes in a frame is the pitch it plays.
+    #[cfg(test)]
+    pub fn string(&self) -> Option<(f32, f32, f32)> {
+        match &self.src {
+            Source::Pluck { line, idx, damp, phase, .. } => {
+                Some((*idx as f32 + *phase, line.len() as f32, line.len() as f32 + damp * 0.5 / (1.0 - damp * 0.5) - 0.5))
+            }
+            _ => None,
+        }
+    }
+
+    /// The pitch (semitones, as it sounds) a glide to `semis` from its key arrives at ([`Voice::glide`]).
+    pub fn reached(&self, semis: f32) -> f32 {
+        f32::from(self.key) + self.tuned + semis.clamp(-MAX_BEND, MAX_BEND)
+    }
+
+    /// At its first frame, the voice of a portamento note ([`Voice::porta_in`]) starts at `from`
+    /// (semitones, as it sounds; none when not finite), as far as the whole keyboard lies from its
+    /// key ([`MAX_GLIDE_IN`]), and glides to the pitch it was given.
+    pub fn glide_in(&mut self, from: f32) {
+        let Some(frames) = self.porta_in.take().filter(|_| from.is_finite()) else { return };
+        let to = self.bend;
+        self.bend = (from - f32::from(self.key) - self.tuned).clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN);
+        self.ratio = key_ratio(self.bend);
+        self.glide(self.delay, to, frames);
+    }
+
     /// Sets the pitch `semis` semitones from the note's own key.
     pub fn tune(&mut self, semis: f32) {
         self.bend = semis.clamp(-MAX_BEND, MAX_BEND);
@@ -1064,6 +1164,22 @@ impl Voice {
     /// The next frame, every note `master` times as fast as its own pitch (the master pitch as
     /// a speed; an audio clip's voice ignores it). At 1 every frame is what it was without one.
     pub fn next_at(&mut self, master: f32) -> Option<(f32, f32)> {
+        let out = self.frame_at(master);
+        // (A frame that ends the voice is no frame heard, whatever pitch it moved to.)
+        if out.is_some() {
+            self.rendered = Some(self.bend);
+        }
+        out
+    }
+
+    /// The pitch (semitones, as it sounds) of the last frame it played; before its first, the
+    /// pitch it starts at.
+    pub fn heard_pitch(&self) -> f32 {
+        f32::from(self.key) + self.tuned + self.rendered.unwrap_or(self.bend)
+    }
+
+    /// [`Voice::next_at`], but for what it last played.
+    fn frame_at(&mut self, master: f32) -> Option<(f32, f32)> {
         let (wait, to, step) = &mut self.glide;
         if *wait > 0 {
             *wait -= 1;
@@ -1073,7 +1189,9 @@ impl Voice {
             if arrived {
                 *step = 0.0;
             }
-            self.tune(bend);
+            // (Between where it was, which [`Voice::glide_in`] may have put past [`MAX_BEND`], and where it goes.)
+            self.bend = bend;
+            self.ratio = key_ratio(bend);
         }
         if self.choke <= 0.0 {
             self.release(true);
@@ -1267,10 +1385,16 @@ impl Source {
                 filter.0.process(x, filter.1, filter.2).0
             }
             Source::Pluck { line, idx, feedback, damp, rate, last, phase, out } => {
-                // The string takes `bend` steps a frame (at most 2^(MAX_BEND/12) times the master pitch); the output is
-                // read between its last two.
+                // The string takes `bend` steps a frame; the output is read between its last two.
+                // Past [`PLUCK_STEPS`] a frame (a portamento note starting far above its key:
+                // [`Voice::glide_in`]) the read place jumps the rest, so a frame's work is bounded.
                 let n = line.len();
                 *phase += bend * *rate;
+                if n > 0 && *phase > PLUCK_STEPS {
+                    let skip = (*phase - PLUCK_STEPS).floor();
+                    *idx = (*idx + skip as usize % n) % n;
+                    *phase -= skip;
+                }
                 while *phase >= 1.0 {
                     *phase -= 1.0;
                     // (`idx` is inside the line, so the place after it is the next or the first.)

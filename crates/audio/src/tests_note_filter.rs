@@ -522,7 +522,7 @@ fn a_waiting_echo_keeps_the_time_it_was_given_when_the_echo_time_changes() {
 
 #[test]
 fn a_full_waiting_list_lets_only_the_latest_go() {
-    let event = Event { channel: 0, at: 0.0, key: 60, vel: 1.0, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: 1.0 };
+    let event = Event { channel: 0, at: 0.0, key: 60, vel: 1.0, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: 1.0, porta: false };
     let w = |frame: u64| Waiting { frame, order: frame, channel: 1, event, tps: 1.0, played: None, seed: 0, lane: 0 };
     let (mut heap, mut cut) = (std::collections::BinaryHeap::with_capacity(8), None);
     for frame in (1..=8).map(|i| i * 10) {
@@ -565,7 +565,7 @@ fn which_channels_notes_may_wait_goes_down_the_layers_as_far_as_notes_do() {
 
 #[test]
 fn a_full_handoff_queue_lets_the_latest_go_for_an_earlier_one() {
-    let h = |at: u64| Handoff { voice: 1, at, shift: (0.0, 0.0) };
+    let h = |at: u64| Handoff { voice: 1, channel: 0, slide: 0, at, shift: Some((0.0, 0.0)), glide: None, note: None };
     let mut queue = Vec::with_capacity(2);
     for at in [30, 10] {
         queue_handoff(&mut queue, 2, h(at));

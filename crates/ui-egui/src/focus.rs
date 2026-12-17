@@ -27,15 +27,16 @@
 //!   letter goes to the next entry that begins with it, Right opens a submenu (or the next menu
 //!   of the bar), Left closes one (or opens the menu before), Escape closes one level;
 //! - **grids** ([`Cell`]): the steps of a rack row, a row's own controls, the drum pads, the
-//!   playlist's pattern list and its track headers (all of them together: Up and Down from track
-//!   to track, Left and Right along a header) are each one Tab stop that remembers where the
+//!   playlist's pattern list and its track headers (all of them together, with the header rows of
+//!   the track groups: Up and Down from row to row, Left and Right along one) are each one Tab stop that remembers where the
 //!   keyboard was in it. The arrows walk the cells (Ctrl+Left and Ctrl+Right a beat of steps, Home
 //!   and End to the ends of the row); the mixer's strips are walked the same way, each control
 //!   staying a Tab stop (a strip as one stop would trap the keyboard on its fader, which Up and
 //!   Down turn). A knob or a fader in a grid is turned by Up and Down only: Left and Right go on to
 //!   the cell beside it, Tab and Shift+Tab step off it;
 //! - **canvases** ([`Focus::canvas`]): the grids of the piano roll and the playlist have a cursor
-//!   of their own, moved and used by the keys listed there.
+//!   of their own, moved and used by the keys listed there, and by the shortcuts of the commands
+//!   whose shortcuts work there only ([`bindings`]).
 //!
 //! **The rule for keys.** A control that has the focus keeps only the bare keys it answers to
 //! itself: Space and Enter press it, Tab and the arrows move from it or adjust it, Home, End and
@@ -44,9 +45,7 @@
 //! A text field that is typed in keeps everything but the shortcuts with Ctrl. Escape (or a click
 //! anywhere else) lets go of the focus and gives Space and the rest back. Two things with the
 //! keyboard take more, and say so: an open menu takes the bare letters (they jump to its
-//! entries), and a canvas takes the keys of its cursor ([`CANVAS_KEYS`], with any modifier; for
-//! the piano roll the arrows and the combinations of its grid commands, [`Focus::canvas_with`])
-//! but leaves Space to the transport, since it has nothing to press.
+//! entries), and a canvas takes its cursor arrows and editing shortcuts. Space plays the transport.
 //!
 //! What a screen reader hears is written into egui's AccessKit tree by `hit` ([`describe`]) and
 //! refined by the helpers and call sites that know more ([`crate::widgets::access`]). All of it
@@ -161,16 +160,15 @@ pub enum Menu {
 struct Entry {
     id: Id,
     layer: LayerId,
-    /// Its top left corner: the entries of a menu are walked as they are read, not as they were registered.
+    /// Its top left corner: the entries of a menu are walked as they are read, not as they were
+    /// registered. One in a scroll area stands at the area's corner instead, so that scrolling
+    /// does not move it among the others; the stable sort keeps those in the order they were laid out.
     at: egui::Pos2,
     kind: Menu,
     letter: Option<char>,
     enabled: bool,
 }
 
-/// The keys a canvas with the keyboard takes, with whatever modifiers are held.
-pub const CANVAS_KEYS: [Key; 11] =
-    [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Insert, Key::Delete, Key::Backspace, Key::Plus, Key::Equals, Key::Minus];
 /// The keys that move a cursor: a canvas with commands of its own takes them, whatever is held, as well.
 const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
 
@@ -178,6 +176,51 @@ const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::Ar
 /// each as the combination has them (Ctrl is Cmd on macOS).
 pub fn same_held(pattern: Modifiers, held: Modifiers) -> bool {
     (pattern.command, pattern.shift, pattern.alt) == (held.command, held.shift, held.alt)
+}
+
+/// The shortcuts of the commands whose shortcuts work only in `scope`
+/// ([`loopcraft_engine::Command::scope`]), as the user has bound them; none for no scope.
+pub fn bindings(scope: &str) -> Vec<(egui::KeyboardShortcut, &'static str)> {
+    let own = loopcraft_engine::COMMANDS.iter().filter(|c| !scope.is_empty() && c.scope == scope);
+    own.filter_map(|c| {
+        let keys = loopcraft_engine::prefs::shortcut_of(c.id);
+        let shortcut = crate::control::parse_shortcut(&keys).filter(|_| loopcraft_engine::gridkeys::reserved(&keys).is_none())?;
+        Some((shortcut, c.id))
+    })
+    .collect()
+}
+
+/// Whether the key `key`, pressed with `modifiers`, is the combination `shortcut`. Ctrl and Alt are
+/// as it says. So is Shift, but for + and −, which take Shift to type on some keyboards: there it
+/// does not count; and the key that has + on it (=) is +. (The same keys clash when a shortcut is
+/// bound: `prefs::scoped_keys`.)
+pub fn matches(shortcut: &egui::KeyboardShortcut, modifiers: Modifiers, key: Key) -> bool {
+    let plain = |key: Key| if key == Key::Equals { Key::Plus } else { key };
+    let (want, key) = (plain(shortcut.logical_key), plain(key));
+    let shift = shortcut.modifiers.shift == modifiers.shift || matches!(key, Key::Plus | Key::Minus);
+    want == key && shortcut.modifiers.command == modifiers.command && shortcut.modifiers.alt == modifiers.alt && shift
+}
+
+/// The command of `bound` ([`bindings`]) that the key `key`, pressed with `modifiers`, runs, and
+/// whether it runs it by a bar. Ctrl adds a bar to horizontal moves and trims.
+/// The canvas takes the keys this finds, and the canvas runs what this finds, so the two agree.
+pub fn resolve(bound: &[(egui::KeyboardShortcut, &'static str)], modifiers: Modifiers, key: Key) -> Option<(&'static str, bool)> {
+    let find = |modifiers: Modifiers| bound.iter().find(|(shortcut, _)| matches(shortcut, modifiers, key)).map(|(_, id)| *id);
+    let by_bar = || {
+        find(Modifiers { command: false, ctrl: false, mac_cmd: false, ..modifiers }).filter(|id| {
+            modifiers.command
+                && matches!(
+                    *id,
+                    "playlist.cursorEarlier"
+                        | "playlist.cursorLater"
+                        | "playlist.cursorStartEarlier"
+                        | "playlist.cursorStartLater"
+                        | "playlist.cursorEndEarlier"
+                        | "playlist.cursorEndLater"
+                )
+        })
+    };
+    find(modifiers).map(|id| (id, false)).or_else(|| by_bar().map(|id| (id, true)))
 }
 
 /// The Tab stops whose last cell is remembered.
@@ -255,19 +298,19 @@ pub struct Focus {
     entries_last: Vec<Entry>,
     /// Frames a menu that opens is still waited for: its first entry takes the focus.
     enter_menu: u8,
-    /// The canvas that has the keyboard, the one that says it has while the frame is laid out,
-    /// and the keys taken for it.
+    /// The canvas that has the keyboard, the one that says it has while the frame is laid out
+    /// (with the scope of its commands), and the keys taken for it.
     canvas: Option<Id>,
-    canvas_next: Option<Id>,
+    canvas_next: Option<(Id, &'static str)>,
     keys: Vec<(Modifiers, Key)>,
     /// The combinations of the commands of the canvas that has the keyboard ([`Focus::canvas_with`]);
-    /// `None` for one that takes [`CANVAS_KEYS`] whatever is held with them.
+    /// `None` for one that takes [`ARROWS`] whatever is held with them.
     canvas_takes: Option<Vec<egui::KeyboardShortcut>>,
     canvas_takes_next: Option<Vec<egui::KeyboardShortcut>>,
 }
 
 fn popup() -> Id {
-    Id::new("focus.popup")
+    Id::unique("focus.popup")
 }
 
 /// What the events of a frame ask of a slider: the keys of the one that has the keyboard, or a
@@ -361,18 +404,21 @@ impl Focus {
         self.tabbed = std::mem::replace(&mut self.tab, tab.is_some());
         std::mem::swap(&mut self.entries, &mut self.entries_last);
         self.entries.clear();
-        self.canvas = self.canvas_next.take().filter(|id| Some(*id) == at);
+        let canvas = self.canvas_next.take().filter(|(id, _)| Some(*id) == at);
+        self.canvas = canvas.map(|(id, _)| id);
         self.canvas_takes = self.canvas_takes_next.take();
         self.keys.clear();
         if let Some(entry) = self.entries_last.iter().copied().find(|entry| Some(entry.id) == in_menu) {
             self.menu_keys(ctx, entry);
-        } else if self.canvas.is_some() {
-            // The keys of its cursor are the canvas's whatever is held with them, and so are the
-            // combinations of its commands: no shortcut gets them.
+        } else if let Some((_, scope)) = canvas {
+            let own = if scope == loopcraft_engine::PLAYLIST_GRID { crate::playlist::bindings() } else { Vec::new() };
             let (keys, takes) = (&mut self.keys, &self.canvas_takes);
-            let taken = |key: &Key, modifiers: &Modifiers| match takes {
-                None => CANVAS_KEYS.contains(key),
-                Some(takes) => ARROWS.contains(key) || takes.iter().any(|s| s.logical_key == *key && same_held(s.modifiers, *modifiers)),
+            let taken = |key: &Key, modifiers: &Modifiers| {
+                ARROWS.contains(key)
+                    || match takes {
+                        Some(takes) => takes.iter().any(|s| s.logical_key == *key && same_held(s.modifiers, *modifiers)),
+                        None => resolve(&own, *modifiers, *key).is_some(),
+                    }
             };
             ctx.input_mut(|i| {
                 i.events.retain(|event| match event {
@@ -546,11 +592,12 @@ impl Focus {
         self.on.is_some_and(|(_, cell)| cell.grid == grid && is((cell.col, cell.row))) || self.go.as_ref().is_some_and(|go| go.grid == grid && is(go.to))
     }
 
-    /// The column and row of `grid` an arrow sends the keyboard to this frame: a grid that scrolls
-    /// itself brings that cell into sight before laying it out.
-    pub fn heading(&self, grid: Id) -> Option<(usize, usize)> {
+    /// The column and row of `grid` an arrow sends the keyboard to this frame, and which way it
+    /// goes down the rows (−1, 0 or 1): a grid that scrolls itself brings that cell into sight
+    /// before laying it out.
+    pub fn heading(&self, grid: Id) -> Option<(usize, usize, i32)> {
         let go = self.go.as_ref().filter(|go| go.grid == grid)?;
-        Some((usize::try_from(go.to.0).ok()?, usize::try_from(go.to.1).ok()?))
+        Some((usize::try_from(go.to.0).ok()?, usize::try_from(go.to.1).ok()?, (go.to.1 - go.from.1).signum()))
     }
 
     /// What the keys ask of a grid with the keyboard on `cell`: Tab leaves its Tab stop as one, an
@@ -590,8 +637,13 @@ impl Focus {
 
     /// An entry of the menu bar or of an open menu was laid out as `resp`, lettered `label`.
     pub fn entry(&mut self, resp: &Response, label: &str, kind: Menu) {
+        self.entry_at(resp, label, kind, resp.rect.min);
+    }
+
+    /// [`Self::entry`] for an entry read at `at` rather than where it is drawn (see [`Entry::at`]).
+    pub fn entry_at(&mut self, resp: &Response, label: &str, kind: Menu, at: egui::Pos2) {
         let letter = label.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_ascii_uppercase());
-        self.entries.push(Entry { id: resp.id, layer: resp.layer_id, at: resp.rect.min, kind, letter, enabled: resp.enabled() });
+        self.entries.push(Entry { id: resp.id, layer: resp.layer_id, at, kind, letter, enabled: resp.enabled() });
     }
 
     /// Opens the menu of the bar's title `title` with the keyboard on its first entry, closing
@@ -675,9 +727,13 @@ impl Focus {
             }
             // (An arrow with nowhere to go stays in the menu: it is not egui's to go wandering with.)
             (_, Key::ArrowRight) => step(&bars, open, 1).into_iter().for_each(|next| self.open_bar(ctx, next)),
+            // The submenu closes, and the keyboard is back on its entry. (Not by pressing the entry:
+            // egui takes a press of the entry the keyboard is on for going into the submenu.)
             (_, Key::ArrowLeft | Key::Escape) if parent.is_some() => {
                 focus(parent);
-                parent.into_iter().for_each(press);
+                if let Some(parent) = parent {
+                    egui::containers::menu::MenuState::from_id(ctx, parent.layer.id, |state| state.open_item = None);
+                }
             }
             (_, Key::ArrowLeft) => step(&bars, open, -1).into_iter().for_each(|before| self.open_bar(ctx, before)),
             // A letter goes to the next entry that begins with it, and is no shortcut and no note
@@ -719,12 +775,13 @@ impl Focus {
     }
 
     /// The grid of an editor is laid out as `resp`: while it has the keyboard, the keys of its
-    /// cursor ([`CANVAS_KEYS`]) are its own, held modifiers and all, and are handed over here.
-    pub fn canvas(&mut self, ui: &Ui, resp: &Response) -> Vec<(Modifiers, Key)> {
+    /// cursor ([`ARROWS`]) are its own, held modifiers and all, and so are the shortcuts of
+    /// the commands of `scope` ([`bindings`]; none for ""). They are handed over here.
+    pub fn canvas(&mut self, ui: &Ui, resp: &Response, scope: &'static str) -> Vec<(Modifiers, Key)> {
         if self.at != Some(resp.id) {
             return Vec::new();
         }
-        self.canvas_next = Some(resp.id);
+        self.canvas_next = Some((resp.id, scope));
         let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
         std::mem::take(&mut self.keys)
@@ -737,7 +794,7 @@ impl Focus {
         if self.at == Some(resp.id) {
             self.canvas_takes_next = Some(takes);
         }
-        self.canvas(ui, resp)
+        self.canvas(ui, resp, "")
     }
 
     /// Whether a canvas has the keyboard: Space is not its own, and plays.
@@ -1118,6 +1175,17 @@ mod tests {
         rig.run("view.pianoRoll", json!({"open": true}));
         rig.h.get_by_label("Piano roll, 1 notes of Kick in Pattern 1, 0 selected");
         rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 step");
+        // The kinds of note drawn are keys that say whether they are on; a portamento note says it is one.
+        assert_eq!(toggled(&rig, Role::Button, "Portamento"), Some(Toggled::False));
+        click(&mut rig, Role::Button, "Portamento");
+        assert!(rig.app().session.view.piano.porta && toggled(&rig, Role::Button, "Portamento") == Some(Toggled::True));
+        rig.run("note.porta", json!({"indexes": [0]}));
+        rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 step, portamento");
+        // The keys that open a menu are no switches.
+        for menu in ["View", "Note tools"] {
+            let told: Vec<_> = rig.h.query_all_by_role_and_label(Role::Button, menu).map(|node| node.accesskit_node().toggled()).collect();
+            assert!(!told.is_empty() && told.iter().all(Option::is_none), "{menu}: {told:?}");
+        }
         rig.run("playlist.addClip", json!({"track": 1, "start": 0}));
         rig.h.state_mut().dock.top_tab = crate::Panel::Playlist;
         rig.frames(3);
@@ -1233,6 +1301,111 @@ mod tests {
     }
 
     #[test]
+    fn the_keyboard_brings_an_installed_instrument_out_of_sight_into_it() {
+        crate::pickers::tests::installed();
+        let mut rig = rig();
+        let none = Modifiers::NONE;
+        press(&mut rig, none, Key::F10);
+        while at(&rig) != "menu.add" {
+            press(&mut rig, none, Key::ArrowRight);
+        }
+        press(&mut rig, none, Key::ArrowDown);
+        // End goes to the last installed instrument, far down a list that scrolls: it is brought
+        // into sight, and Enter adds it.
+        press(&mut rig, none, Key::End);
+        assert_eq!(at(&rig), "menu.add.installed.59");
+        let app = rig.app();
+        let shown = app.last_widgets.iter().rposition(|(id, _)| id == "menu.add.installed.59").is_some_and(|n| !app.last_clipped.contains(&n));
+        assert!(shown, "the entry the keyboard is on is in sight");
+        // Scrolled, the list keeps its place: Home is the menu's first entry, Up from the first
+        // installed instrument the last built-in one, Down from the last built-in one back to it.
+        press(&mut rig, none, Key::Home);
+        let first = at(&rig);
+        assert!(!first.starts_with("menu.add.installed"), "{first}");
+        press(&mut rig, none, Key::End);
+        for _ in 0..59 {
+            press(&mut rig, none, Key::ArrowUp);
+        }
+        assert_eq!(at(&rig), "menu.add.installed.0");
+        press(&mut rig, none, Key::ArrowUp);
+        let built_in = at(&rig);
+        assert!(!built_in.starts_with("menu.add.installed") && built_in != first, "{built_in}");
+        press(&mut rig, none, Key::ArrowDown);
+        assert_eq!(at(&rig), "menu.add.installed.0");
+        press(&mut rig, none, Key::End);
+        let channels = rig.app().session.project.channels.len();
+        press(&mut rig, none, Key::Enter);
+        let project = &rig.app().session.project;
+        assert_eq!((project.channels.len(), project.channels.last().map(|c| c.plugin.name())), (channels + 1, Some("Pad 59")));
+    }
+
+    /// A 1024 × 600 window at 200 %: the built-in instruments alone are taller than the window,
+    /// and both Add menus still reach the last installed instrument, by pointer and by keys.
+    #[test]
+    fn a_window_too_short_for_the_add_menus_still_reaches_every_instrument() {
+        use serde_json::json;
+        crate::pickers::tests::installed();
+        let mut session = Session::default();
+        session.view.browser = false;
+        crate::rig::tiled(&mut session);
+        let mut rig = Rig::sized(session, 1.0 / 60.0, egui::vec2(512.0, 300.0), 2.0, |app| app);
+        let none = Modifiers::NONE;
+        let shown = |rig: &Rig, id: &str| {
+            let app = rig.app();
+            app.last_widgets.iter().rposition(|(w, _)| w == id).is_some_and(|n| !app.last_clipped.contains(&n)) && rig.rect(id).bottom() <= 300.0
+        };
+        // By the pointer on the scroll bar, in each menu: a click on its track below the thumb
+        // moves the list and leaves the menu open, and a click on an instrument it brought into
+        // sight adds that one.
+        for (menu, prefix) in [("rack.add", "rack.add.menu."), ("menu.add", "menu.add.")] {
+            rig.click(menu);
+            let in_sight = |rig: &Rig| -> Vec<(String, egui::Rect)> {
+                let app = rig.app();
+                let rows = app.last_widgets.iter().enumerate().filter(|(n, (w, _))| w.starts_with(prefix) && !app.last_clipped.contains(n));
+                rows.map(|(_, (w, r))| (w.clone(), *r)).filter(|(_, r)| r.bottom() <= 300.0).collect()
+            };
+            let before = in_sight(&rig);
+            let last = before.iter().map(|(_, r)| *r).max_by(|a, b| a.bottom().total_cmp(&b.bottom())).unwrap();
+            let track = egui::pos2(last.right() - 3.0, last.bottom() - 4.0);
+            rig.send("ui.move", json!({"x": track.x, "y": track.y}));
+            rig.click_at(track, json!({}));
+            rig.frames(20);
+            let after = in_sight(&rig);
+            assert!(rig.has(&format!("{prefix}installed.0")), "{menu} stays open after a click on its scroll bar");
+            let revealed = after.iter().find(|(w, _)| w.contains("installed.") && !before.iter().any(|(b, _)| b == w));
+            let (entry, rect) = revealed.cloned().unwrap_or_else(|| panic!("{menu}: the list moved ({before:?} → {after:?})"));
+            let channels = rig.app().session.project.channels.len();
+            rig.click_at(egui::pos2(rect.left() + 30.0, rect.center().y), json!({}));
+            let project = &rig.app().session.project;
+            let n: usize = entry.rsplit('.').next().and_then(|n| n.parse().ok()).unwrap();
+            let name = if n == 0 { "Keys".to_string() } else { format!("Pad {n}") };
+            assert_eq!((project.channels.len(), project.channels.last().map(|c| c.plugin.name().to_string())), (channels + 1, Some(name)), "{menu}");
+            rig.key("Escape");
+        }
+        // By pointer, in each menu: the last one is scrolled to (by the control channel) and added.
+        for (menu, entry) in [("rack.add", "rack.add.menu.installed.59"), ("menu.add", "menu.add.installed.59")] {
+            let channels = rig.app().session.project.channels.len();
+            rig.click(menu);
+            assert!(rig.has(entry), "{entry}");
+            rig.click(entry);
+            let project = &rig.app().session.project;
+            assert_eq!((project.channels.len(), project.channels.last().map(|c| c.plugin.name())), (channels + 1, Some("Pad 59")), "{menu}");
+            rig.key("Escape");
+        }
+        // By keys: End brings the last into sight, Home the first back.
+        press(&mut rig, none, Key::F10);
+        while at(&rig) != "menu.add" {
+            press(&mut rig, none, Key::ArrowRight);
+        }
+        press(&mut rig, none, Key::ArrowDown);
+        let first = at(&rig);
+        press(&mut rig, none, Key::End);
+        assert!(at(&rig) == "menu.add.installed.59" && shown(&rig, "menu.add.installed.59"), "{}", at(&rig));
+        press(&mut rig, none, Key::Home);
+        assert!(at(&rig) == first && shown(&rig, &first), "{}", at(&rig));
+    }
+
+    #[test]
     fn the_menu_bar_is_opened_walked_and_left_by_keys() {
         let mut rig = rig();
         let none = Modifiers::NONE;
@@ -1275,7 +1448,13 @@ mod tests {
         press(&mut rig, none, Key::ArrowDown);
         assert!(at(&rig).starts_with("menu.file.export") && at(&rig) != "menu.file.export", "{}", at(&rig));
         press(&mut rig, none, Key::ArrowLeft);
-        assert!(at(&rig) == "menu.file.sub.export" && !rig.has("menu.file.exportMp3") && rig.has("menu.file.new"));
+        assert!(
+            at(&rig) == "menu.file.sub.export" && !rig.has("menu.file.exportMp3") && rig.has("menu.file.new"),
+            "{} {} {}",
+            at(&rig),
+            rig.has("menu.file.exportMp3"),
+            rig.has("menu.file.new")
+        );
         press(&mut rig, none, Key::Enter);
         assert_eq!(at(&rig), "menu.file.export", "Enter opens a submenu as Right does");
         press(&mut rig, none, Key::Escape);
@@ -1330,7 +1509,7 @@ mod tests {
         press(&mut rig, Modifiers::NONE, Key::F10);
         assert!(at(&rig) == "menu.file" && rig.app().focus.ringed == rig.h.ctx.memory(|m| m.focused()));
         focus(&mut rig, Role::Button, "Stop");
-        assert_eq!(rig.app().focus.ringed, Some(Id::new("transport.stop")));
+        assert_eq!(rig.app().focus.ringed, Some(Id::unique("transport.stop")));
     }
 
     #[test]
@@ -1535,6 +1714,35 @@ mod tests {
     }
 
     #[test]
+    fn insert_and_enter_write_the_kind_of_note_the_draw_mode_says() {
+        let mut rig = rig();
+        let none = Modifiers::NONE;
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        let kinds = |rig: &Rig| {
+            let project = &rig.app().session.project;
+            project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.slide, n.porta)).collect::<Vec<_>>()
+        };
+        // (What the channel had is left as it is.)
+        let kit = kinds(&rig);
+        rig.h.state_mut().session.view.piano.porta = true;
+        press(&mut rig, none, Key::Insert);
+        (rig.h.state_mut().session.view.piano.porta, rig.h.state_mut().session.view.piano.slide) = (false, true);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::Enter);
+        let written: Vec<_> = kinds(&rig).into_iter().filter(|k| !kit.contains(k)).collect();
+        assert_eq!(written, [(0, false, true), (2 * TICKS, true, false)]);
+        // On a note, Enter selects it and writes nothing.
+        press(&mut rig, none, Key::ArrowLeft);
+        press(&mut rig, none, Key::ArrowLeft);
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(kinds(&rig).len(), kit.len() + 2);
+        assert_eq!(rig.app().piano.selected.len(), 1);
+    }
+
+    #[test]
     fn overlapping_notes_are_edited_one_at_a_time_and_a_resize_at_its_limit_says_so() {
         let mut rig = rig();
         let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
@@ -1662,6 +1870,98 @@ mod tests {
     }
 
     #[test]
+    fn the_playlists_cursor_and_pointer_never_edit_a_folded_groups_tracks() {
+        let mut rig = rig();
+        let clips = |rig: &Rig| rig.app().session.project.clips.iter().map(|c| (c.track, c.start)).collect::<Vec<_>>();
+        rig.run("playlist.addClip", json!({"track": 1, "start": 0}));
+        rig.run("playlist.groupTracks", json!({"from": 1, "to": 2}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.frames(3);
+        press(&mut rig, Modifiers::NONE, Key::ArrowDown);
+        assert_eq!(rig.app().playlist.cursor.1, 1);
+        // Folded under the cursor: Delete takes nothing out of sight, and Enter places on the
+        // track shown below, where the cursor goes.
+        rig.run("playlist.trackGroup", json!({"group": 1, "folded": true}));
+        press(&mut rig, Modifiers::NONE, Key::Delete);
+        assert_eq!(clips(&rig), [(1, 0)]);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        assert_eq!((clips(&rig), rig.app().playlist.cursor.1), (vec![(1, 0), (3, 0)], 3));
+        // Shift and the arrows select only what is in sight.
+        press(&mut rig, Modifiers::SHIFT, Key::ArrowUp);
+        assert!(!rig.app().playlist.selected.contains(&0), "{:?}", rig.app().playlist.selected);
+
+        // With every track folded away, a click on the grid places nothing.
+        let last = rig.app().session.project.tracks.len() - 1;
+        rig.run("playlist.ungroupTracks", json!({"group": 1}));
+        rig.run("playlist.groupTracks", json!({"from": 0, "to": last}));
+        rig.run("playlist.trackGroup", json!({"group": 1, "folded": true}));
+        rig.frames(2);
+        let grid = rig.rect("playlist.grid");
+        rig.click_at(grid.center(), json!({}));
+        assert_eq!(clips(&rig), [(1, 0), (3, 0)]);
+    }
+
+    #[test]
+    fn nothing_the_keys_or_the_pointer_move_paste_or_paint_lands_on_a_folded_groups_tracks() {
+        let mut rig = rig();
+        let clips = |rig: &Rig| rig.app().session.project.clips.iter().map(|c| (c.track, c.start)).collect::<Vec<_>>();
+        // A clip on the first track and one on the fourth, the second and third folded away between them.
+        rig.run("playlist.addClip", json!({"track": 0, "start": 0}));
+        rig.run("playlist.addClip", json!({"track": 3, "start": 0}));
+        rig.run("playlist.groupTracks", json!({"from": 1, "to": 2}));
+        rig.run("playlist.trackGroup", json!({"group": 1, "folded": true}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.frames(3);
+        // Alt+Down from the fourth track is a step to a track in sight, but would take the first
+        // track's clip onto a folded one: nothing moves.
+        (rig.h.state_mut().playlist.cursor, rig.h.state_mut().playlist.selected) = ((0, 3), vec![0, 1]);
+        press(&mut rig, Modifiers::ALT, Key::ArrowDown);
+        assert_eq!(clips(&rig), [(0, 0), (3, 0)]);
+
+        // Dragged onto the folded group's row (above the fourth track), a clip keeps its track and
+        // moves only in time.
+        rig.h.state_mut().playlist.selected.clear();
+        let (row, clip) = (rig.rect("playlist.group1.fold").center().y, rig.rect("playlist.clip1"));
+        rig.drag(clip.center(), egui::pos2(clip.center().x + clip.width(), row));
+        let moved = clips(&rig)[1];
+        assert!(moved.0 == 3 && moved.1 > 0, "{moved:?}");
+
+        // Pasted with the pointer over that row, the clip lands on its own track.
+        rig.run("playlist.copyClips", json!({"clips": [1]}));
+        rig.h.state_mut().playlist.selected.clear();
+        rig.send("ui.move", json!({"x": clip.center().x, "y": row}));
+        press(&mut rig, Modifiers::COMMAND, Key::V);
+        assert_eq!(clips(&rig).get(2).map(|c| c.0), Some(3), "{:?}", clips(&rig));
+
+        // A paint stroke from the fourth track up onto the row lays nothing there.
+        let laid = clips(&rig).len();
+        rig.click("playlist.tool.paint");
+        let at = egui::pos2(clip.left() + 2.5 * clip.width(), clip.center().y);
+        rig.drag(at, egui::pos2(at.x + 2.0 * clip.width(), row));
+        rig.click("playlist.tool.draw");
+        let painted = clips(&rig);
+        assert!(painted.len() > laid && painted.iter().filter(|c| c.0 != 3).count() == 1, "{painted:?}");
+
+        // An insertion paste (Ctrl+Shift+V and the ruler's Paste both run it) of a clip copied
+        // from a track that is now folded away is refused: nothing moves, nothing is laid.
+        rig.run("playlist.trackGroup", json!({"group": 1, "folded": false}));
+        let copied = rig.run("playlist.addClip", json!({"track": 1, "start": 0}))["clip"].clone();
+        rig.run("playlist.copyClips", json!({"clips": [copied]}));
+        rig.run("playlist.trackGroup", json!({"group": 1, "folded": true}));
+        rig.h.state_mut().playlist.selected.clear();
+        let before = clips(&rig);
+        // (The playlist's keys are for the pointer over it.)
+        let over = rig.rect("playlist.grid").center();
+        rig.send("ui.move", json!({"x": over.x, "y": over.y}));
+        press(&mut rig, Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+        assert_eq!(clips(&rig), before);
+        // Unfolded, the same keys paste.
+        rig.run("playlist.trackGroup", json!({"group": 1, "folded": false}));
+        press(&mut rig, Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+        assert_eq!(clips(&rig).len(), before.len() + 1);
+    }
+
+    #[test]
     fn clips_are_placed_selected_moved_and_removed_with_the_playlists_cursor() {
         let mut rig = rig();
         let (none, shift, alt, ctrl) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT, Modifiers::COMMAND);
@@ -1702,6 +2002,101 @@ mod tests {
         press(&mut rig, none, Key::Space);
         assert!(rig.app().transport.playing, "Space is the transport's on a grid");
         press(&mut rig, none, Key::Space);
+
+        // Insert follows the default binding only.
+        rig.run("options.shortcut", json!({"command": "playlist.cursorPlace", "shortcut": "S"}));
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(clips(&rig), [(2, 576, 384)]);
+        press(&mut rig, none, Key::S);
+        rig.run("options.shortcut", json!({"command": "playlist.cursorDelete", "shortcut": "Z"}));
+        press(&mut rig, none, Key::Z);
+        assert_eq!(clips(&rig), [(2, 576, 384)]);
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!(clips(&rig).len(), 2);
+        rig.run("options.shortcut", json!({"command": "playlist.cursorLater", "shortcut": "S"}));
+        let start = rig.app().playlist.cursor.0;
+        press(&mut rig, ctrl, Key::S);
+        assert_eq!(rig.app().playlist.cursor.0, start + 384);
+        rig.run("options.resetShortcuts", json!({}));
+        press(&mut rig, none, Key::Insert);
+        assert_eq!(clips(&rig).len(), 2, "on a clip, Insert selects it");
+    }
+
+    #[test]
+    fn the_focused_playlist_only_deletes_with_its_bound_key_even_under_the_pointer() {
+        let mut rig = rig();
+        rig.run("options.shortcut", json!({"command": "playlist.cursorDelete", "shortcut": "D"}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.h.event(Event::PointerMoved(rig.rect("playlist.grid").center()));
+        rig.frames(3);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        assert!(rig.app().playlist.hovered);
+        assert_eq!(rig.app().playlist.selected, [0]);
+        let before = rig.app().session.project.clone();
+        for key in [Key::Delete, Key::Backspace] {
+            press(&mut rig, Modifiers::NONE, key);
+            assert_eq!(rig.app().session.project, before);
+        }
+        press(&mut rig, Modifiers::NONE, Key::D);
+        assert!(rig.app().session.project.clips.is_empty());
+        rig.run("options.resetShortcuts", json!({}));
+    }
+
+    #[test]
+    fn a_saved_tab_binding_cannot_edit_clips_on_leaving_the_playlist() {
+        let mut rig = rig();
+        rig.run("options.set", json!({"shortcuts": {"playlist.cursorDelete": "Tab"}}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.frames(3);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        assert_eq!(rig.app().session.project.clips.len(), 1);
+        assert!(crate::playlist::bindings().iter().all(|(_, id)| *id != "playlist.cursorDelete"));
+        press(&mut rig, Modifiers::NONE, Key::Tab);
+        assert_ne!(at(&rig), "playlist.grid");
+        assert_eq!(rig.app().session.project.clips.len(), 1);
+        rig.run("options.resetShortcuts", json!({}));
+    }
+
+    #[test]
+    fn playlist_edits_follow_the_signature_at_the_cursor() {
+        let mut rig = rig();
+        rig.run("marker.signature", json!({"bar": 2, "name": "7/8"}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.frames(3);
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        press(&mut rig, ctrl, Key::ArrowRight);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        let len = rig.app().session.project.clips[0].len;
+        press(&mut rig, Modifiers::ALT, Key::ArrowRight);
+        assert_eq!(rig.app().session.project.clips[0].start, 384 + 48);
+        press(&mut rig, ctrl | Modifiers::ALT, Key::ArrowRight);
+        assert_eq!(rig.app().session.project.clips[0].start, 384 + 48 + 336);
+        press(&mut rig, Modifiers::NONE, Key::Minus);
+        assert_eq!(rig.app().session.project.clips[0].len, len - 48);
+    }
+
+    #[test]
+    fn a_grid_shortcut_is_the_key_as_typed_and_ctrl_added_is_a_bar() {
+        let shortcut = |text: &str| crate::control::parse_shortcut(text).unwrap();
+        let bound = [
+            (shortcut("Minus"), "shorter"),
+            (shortcut("Alt+Plus"), "playlist.cursorStartEarlier"),
+            (shortcut("Equals"), "longer"),
+            (shortcut("S"), "playlist.cursorLater"),
+        ];
+        let (none, shift, alt, ctrl) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT, Modifiers::COMMAND | Modifiers::CTRL);
+        // = is +, and Shift does not count with + and −, whichever way it was bound.
+        assert_eq!(resolve(&bound, none, Key::Plus), Some(("longer", false)));
+        assert_eq!(resolve(&bound, shift, Key::Plus), Some(("longer", false)));
+        assert_eq!(resolve(&bound, shift, Key::Minus), Some(("shorter", false)));
+        assert_eq!(resolve(&bound, alt | shift, Key::Equals), Some(("playlist.cursorStartEarlier", false)));
+        assert!(matches(&shortcut("Shift+Plus"), none, Key::Equals));
+        // Ctrl added to a horizontal move or trim makes it a bar; other modifiers must be as bound.
+        assert_eq!(resolve(&bound, ctrl, Key::S), Some(("playlist.cursorLater", true)));
+        assert_eq!(resolve(&bound, ctrl | alt, Key::Plus), Some(("playlist.cursorStartEarlier", true)));
+        assert_eq!((resolve(&bound, alt, Key::S), resolve(&bound, shift, Key::S), resolve(&bound, none, Key::Q)), (None, None, None));
     }
 
     #[test]
@@ -1755,6 +2150,74 @@ mod tests {
             rig.frames(3);
             assert!(rig.app().hint_shown.starts_with(hint), "{clip}: {}", rig.app().hint_shown);
         }
+    }
+
+    #[test]
+    fn the_track_headers_arrows_step_over_folded_groups_into_sight() {
+        let mut rig = rig();
+        let none = Modifiers::NONE;
+        // Three tracks in sight, then three folded away, four times over: one of the folds comes
+        // at the foot of the view, where the next track shown is out of sight.
+        for (n, from) in (3..24).step_by(6).enumerate() {
+            rig.run("playlist.groupTracks", json!({"from": from, "to": from + 2}));
+            rig.run("playlist.trackGroup", json!({"group": n + 1, "folded": true}));
+        }
+        focus(&mut rig, Role::Button, "Pattern 1");
+        press(&mut rig, none, Key::Tab);
+        let tracks = rig.app().session.project.tracks.len();
+        // Each group's header row is a row of the grid too, with its fold arrow under the names.
+        let mut shown = Vec::new();
+        for t in 0..tracks {
+            if t < 24 && t % 6 == 3 {
+                shown.push(format!("playlist.group{}.fold", t / 6 + 1));
+            }
+            if t >= 24 || t % 6 < 3 {
+                shown.push(format!("playlist.track{t}.name"));
+            }
+        }
+        let in_sight = |rig: &Rig, id: &str| rig.rect("playlist.grid").y_range().contains(rig.rect(id).center().y);
+        for (step, row) in shown.iter().enumerate() {
+            if step > 0 {
+                press(&mut rig, none, Key::ArrowDown);
+            }
+            assert!(at(&rig) == *row && in_sight(&rig, row), "down to {row}: at {}", at(&rig));
+        }
+        for row in shown.iter().rev().skip(1) {
+            press(&mut rig, none, Key::ArrowUp);
+            assert!(at(&rig) == *row && in_sight(&rig, row), "up to {row}: at {}", at(&rig));
+        }
+    }
+
+    #[test]
+    fn tab_leaves_the_track_headers_past_a_groups_header_row_and_shift_tab_comes_back() {
+        let mut rig = rig();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        // A group between tracks in sight: its header row is in the headers' one Tab stop.
+        rig.run("playlist.groupTracks", json!({"from": 1, "to": 2}));
+        focus(&mut rig, Role::Button, "Pattern 1");
+        press(&mut rig, none, Key::Tab);
+        assert_eq!(at(&rig), "playlist.track0.name");
+        press(&mut rig, none, Key::Tab);
+        assert_eq!(at(&rig), "playlist.grid");
+        press(&mut rig, shift, Key::Tab);
+        assert_eq!(at(&rig), "playlist.track0.name");
+        press(&mut rig, shift, Key::Tab);
+        assert_eq!(at(&rig), "playlist.pattern0");
+        // The group's row is reached with the arrows; Tab from it goes on to the grid and back.
+        press(&mut rig, none, Key::Tab);
+        press(&mut rig, none, Key::ArrowDown);
+        assert_eq!(at(&rig), "playlist.group1.fold");
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::ArrowRight);
+        assert_eq!(at(&rig), "playlist.group1.mute");
+        press(&mut rig, none, Key::Space);
+        assert!(rig.app().session.project.track_groups[0].muted);
+        press(&mut rig, none, Key::Tab);
+        assert_eq!(at(&rig), "playlist.grid");
+        press(&mut rig, shift, Key::Tab);
+        assert_eq!(at(&rig), "playlist.group1.mute");
+        press(&mut rig, none, Key::ArrowDown);
+        assert!(at(&rig).starts_with("playlist.track1."), "{}", at(&rig));
     }
 
     #[test]

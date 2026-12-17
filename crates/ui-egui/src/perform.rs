@@ -40,7 +40,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect,
     let grid = widgets::cached(ctx, "perform.grid", app.session.revision, || Arc::new(Grid::of(&project)));
     let size = vec2(HEAD + grid.columns.len().max(4) as f32 * (PAD.x + GAP), BAR + SCENE + 2.0 * GAP + grid.tracks.len().max(1) as f32 * (PAD.y + GAP));
     let mut asked = Vec::new();
-    let open = widgets::window(app, ctx, egui::Id::new("perform"), "Performance", workspace.min + vec2(90.0, 70.0), workspace, frame, |app, ui| {
+    let open = widgets::window(app, ctx, egui::Id::unique("perform"), "Performance", workspace.min + vec2(90.0, 70.0), workspace, frame, |app, ui| {
         let area = pickers::well(ui, size + egui::Vec2::splat(WELL));
         asked = body(app, ui, area, &project, &grid);
     });
@@ -135,7 +135,7 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
         }
     }
 
-    let pads = egui::Id::new("perform.pads");
+    let pads = egui::Id::unique("perform.pads");
     let keyed = ui.input(|i| i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
     let blink = (now * 3.0).fract() < 0.5;
     // The pad held down this frame, by the pointer or the keyboard.
@@ -179,7 +179,7 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
             }
             let playing = lane.playing.filter(|play| play.clip == clip);
             let waiting = lane.queued.filter(|queued| queued.clip == Some(clip) || queued.clip.is_none() && playing.is_some());
-            let muted = project.tracks.get(track).is_some_and(|t| t.muted);
+            let muted = !project.track_audible(track);
             let fill = if muted { widgets::mix(t::rgb_of(rgb), t::INSET(), 0.6) } else { t::rgb_of(rgb) };
             widgets::button_face(&p, face, &resp, fill, false);
             let ink = widgets::ink(fill);
@@ -223,7 +223,7 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
         }
     }
     // The pad held down is a held key: launched once as it goes down, let go as it comes up.
-    let held = egui::Id::new("perform.held");
+    let held = egui::Id::unique("perform.held");
     let was = ui.data(|d| d.get_temp::<usize>(held));
     if was != struck {
         if let Some(clip) = was {
@@ -320,8 +320,8 @@ mod tests {
     fn the_pads_are_one_tab_stop_walked_by_the_arrows_and_launched_by_enter() {
         let mut rig = rig();
         let ids = ["perform.0.slot0", "perform.0.slot1", "perform.2.slot0"];
-        let on = |rig: &Rig| ids.into_iter().find(|id| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::new(*id)));
-        rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("perform.0.slot0")));
+        let on = |rig: &Rig| ids.into_iter().find(|id| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(*id)));
+        rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("perform.0.slot0")));
         rig.frames(3);
         for (key, pad) in [("ArrowRight", "perform.0.slot1"), ("ArrowDown", "perform.2.slot0"), ("ArrowUp", "perform.0.slot0")] {
             rig.key(key);

@@ -8,7 +8,7 @@ use std::path::Path;
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
 use loopcraft_audiofile::{MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, mark_wav, zip};
 use loopcraft_dsp::{AudioBuffer, db_to_gain};
-use loopcraft_project::{Plugin, Project};
+use loopcraft_project::{ClipSource, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,8 +18,10 @@ use crate::{Error, Result, Session};
 
 /// The parameters of every export command: `path` and the fields of [`RenderOptions`].
 pub(crate) const EXPORT_PARAMS: &str = "path (a folder when split), format? (wav|flac|mp3|ogg|midi), mode? (song|pattern|loop), sample_rate? (MP3 32000|44100|48000), \
-     bits? (16|24|32; FLAC 16|24), bitrate? (MP3 kbit/s: 128|160|192|256|320 and the format's others; Ogg Vorbis 64–500, about), dither? (at 16 bits), tail_mode? (cut|leave|wrap), tail? (seconds), normalize? (peak in dBFS, -60–0), split? (single|tracks|channels), \
-     master_fx? (false bypasses the master effects), background? (true answers at once with {job}: see job.list)";
+     bits? (16|24|32; FLAC 16|24), bitrate? (MP3 kbit/s: 128|160|192|256|320 and the format's others; Ogg Vorbis 64–500, about), dither? (at 16 bits), tail_mode? (cut|leave|wrap), tail? (seconds), normalize? (peak in dBFS, -60–0), split? (single|tracks|channels|lanes), \
+     include_master? (include the full mix with mixer tracks, default true), master_fx? (false bypasses the master effects), \
+     insert_fx? (false bypasses the effects of every insert but the master), \
+     expand? (MIDI: true writes what is heard), one_track? (MIDI: true writes one track for all channels), background? (true answers at once with {job}: see job.list)";
 
 pub const COMMANDS: &[Command] = &[
     cmd("file.exportFlac", "FLAC file…", "File/Export/FLAC file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Flac, Split::Single)),
@@ -80,10 +82,14 @@ pub enum Tail {
 pub enum Split {
     #[default]
     Single,
-    /// One file per mixer insert: the channels routed to it, through its effects and on to the master.
+    /// One file per mixer insert: its own output, after its effects and fader, with what reaches
+    /// it over sends and without the master's effects. The master's file is the whole mix.
     Tracks,
     /// One file per channel.
     Channels,
+    /// One file per playlist track: only its clips, from the start of the range, so the files line
+    /// up. Of the song only.
+    Lanes,
 }
 
 /// How an export renders. One struct for every export command, the export dialog and the CLI; as
@@ -108,6 +114,15 @@ pub struct RenderOptions {
     pub split: Split,
     /// Off renders without the master insert's effects.
     pub master_fx: bool,
+    /// Off renders without the effects of every insert but the master.
+    pub insert_fx: bool,
+    /// Include the full mix when exporting mixer tracks.
+    pub include_master: bool,
+    /// A MIDI file holds what is heard (arpeggios, echoes, layers, swing played out) instead of
+    /// what is written; audio formats ignore it.
+    pub expand: bool,
+    /// A MIDI file holds one track for all channels (a format 0 file); audio formats ignore it.
+    pub one_track: bool,
 }
 
 impl Default for RenderOptions {
@@ -124,6 +139,10 @@ impl Default for RenderOptions {
             normalize: None,
             split: Split::Single,
             master_fx: true,
+            insert_fx: true,
+            include_master: true,
+            expand: false,
+            one_track: false,
         }
     }
 }
@@ -150,12 +169,17 @@ impl RenderOptions {
         self.bits = num(p, "bits").map_or(self.bits, |b| b as u8);
         self.bitrate = num(p, "bitrate").map_or(self.bitrate, |b| b as u32);
         self.dither = flag(p, "dither").unwrap_or(self.dither);
+        self.include_master = choice(p, "include_master", self.include_master)?;
         self.master_fx = flag(p, "master_fx").unwrap_or(self.master_fx);
+        self.insert_fx = flag(p, "insert_fx").unwrap_or(self.insert_fx);
+        self.expand = flag(p, "expand").unwrap_or(self.expand);
+        self.one_track = flag(p, "one_track").unwrap_or(self.one_track);
         if let Some(v) = p.get("normalize").filter(|v| !v.is_null()) {
             let peak = v.as_f64().filter(|db| (-60.0..=0.0).contains(db));
             self.normalize = Some(peak.ok_or_else(|| Error::BadParam(format!("'normalize' must be -60 to 0 dBFS, not {v}")))? as f32);
         }
         match (self.format, self.bits) {
+            (Format::Midi, _) if self.split == Split::Lanes => Err(Error::BadParam("playlist stems require an audio format".into())),
             (Format::Midi, _) if self.mode == Range::Loop => Err(Error::BadParam("a MIDI file holds the whole song or one pattern".into())),
             (Format::Mp3, _) if !MP3_BITRATES.contains(&self.bitrate) => Err(Error::BadParam(format!("'bitrate' must be one of {MP3_BITRATES:?} kbit/s"))),
             (Format::Mp3, _) if !MP3_RATES.contains(&self.sample_rate) => {
@@ -215,9 +239,11 @@ impl RenderOptions {
             }
         }
         let peak = audio.peak();
-        if let Some(target) = self.normalize.filter(|_| peak > 1e-9) {
-            let gain = db_to_gain(target) / peak;
-            audio.channels.iter_mut().flatten().for_each(|sample| *sample *= gain);
+        let gain = self.normalize.filter(|_| peak > 1e-9).map_or(1.0, |target| db_to_gain(target) / peak);
+        if gain != 1.0 || peak > 1.0 {
+            for sample in audio.channels.iter_mut().flatten() {
+                *sample = (*sample * gain).clamp(-1.0, 1.0);
+            }
         }
         audio
     }
@@ -253,28 +279,31 @@ pub(crate) fn check_length(s: &Session, secs: f64, rate: u32) -> Result<()> {
 
 /// Every export of sound or notes; `format` and `split` are what the command exports when its
 /// parameters do not say. Split, `path` is a folder that gets one file per mixer insert or channel
-/// that sounds: the whole mix with the others silent, so effects and levels are as heard.
+/// that sounds ([`Split`]), so effects and levels are as heard.
 pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -> Result<Value> {
     let path = path_of(p)?;
     let o = RenderOptions { format, split, ..RenderOptions::default() }.with(p)?;
     if o.format == Format::Midi {
         let mode = if o.mode == Range::Auto { Value::Null } else { json!(o.mode) };
         // (A file's `split` is of mixer tracks and channels; a MIDI file's own is `file.exportMidi`'s.)
-        return crate::midiio::export_midi(s, &json!({"path": path, "mode": mode, "expand": p.get("expand")}));
+        let split = if o.one_track { "single" } else { "byChannel" };
+        return crate::midiio::export_midi(s, &json!({"path": path, "mode": mode, "expand": o.expand, "split": split}));
     }
     let (mode, span) = o.span(s)?;
+    if o.split == Split::Lanes && !matches!(mode, PlayMode::Song) {
+        return Err(Error::BadParam("playlist tracks are split from the song: set 'mode' to song or loop".into()));
+    }
     let seconds = o.seconds(s)?;
     check_length(s, seconds, o.sample_rate)?;
     let label = format!("Export {}", Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path));
     let made = jobs::run(s, p, label, None, |s| {
         let mut project = (*s.project).clone();
-        if !o.master_fx
-            && let Some(master) = project.mixer.first_mut()
-        {
-            master.effects.clear();
+        if !o.insert_fx {
+            // Only the render's copy: the master's own effects are `master_fx`'s to leave out.
+            project.mixer.iter_mut().skip(1).for_each(|insert| insert.effects.clear());
         }
         let (parts, folder) = if o.split == Split::Single {
-            (vec![Part { file: path.to_string(), solo: None }], None)
+            (vec![Part { file: path.to_string(), ..Part::default() }], None)
         } else {
             (stems(&project, &o, path), Some(path.to_string()))
         };
@@ -284,34 +313,66 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
     Ok(made.value)
 }
 
-/// The files of a split export: one per channel, or per mixer insert, that sounds.
+/// The files of a split export: one per channel, mixer insert or playlist track that sounds.
 fn stems(project: &Project, o: &RenderOptions, path: &str) -> Vec<Part> {
-    // (number in the file name, name, the channels it holds)
-    let parts: Vec<(usize, String, Vec<usize>)> = if o.split == Split::Channels {
-        project.channels.iter().enumerate().map(|(i, c)| (i + 1, c.name.clone(), vec![i])).collect()
-    } else {
-        let routed = |insert: usize| project.channels.iter().enumerate().filter(|(_, c)| c.insert == insert).map(|(i, _)| i).collect();
-        let name = |i: usize, insert: &loopcraft_project::Insert| match (insert.name.is_empty(), i) {
-            (false, _) => insert.name.clone(),
-            (true, 0) => "Master".into(),
-            (true, _) => format!("Insert {i}"),
-        };
-        project.mixer.iter().enumerate().map(|(i, insert)| (i, name(i, insert), routed(i))).collect()
-    };
     let extension = match o.format {
         Format::Flac => "flac",
         Format::Mp3 => "mp3",
         Format::Ogg => "ogg",
         _ => "wav",
     };
-    let part = |(number, name, channels): (usize, String, Vec<usize>)| {
-        // Mute and solo as set: what is silent in the mix gets no file.
-        let sounding: Vec<usize> = channels.into_iter().filter(|i| project.channel_audible(*i)).collect();
-        // File names come from channel and insert names: keep only what every file system accepts.
+    let file = |number: usize, name: &str| {
+        // File names come from channel, insert and track names: keep only what every file system accepts.
         let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
-        (!sounding.is_empty()).then(|| Part { file: format!("{path}/{number:02} {}.{extension}", name.trim()), solo: Some(sounding) })
+        format!("{path}/{number:02} {}.{extension}", name.trim())
     };
-    parts.into_iter().filter_map(part).collect()
+    if o.split == Split::Lanes {
+        // An unmuted track with a clip that plays sound (not only automation) gets a file.
+        let sounds = |lane: usize| project.clips.iter().any(|c| c.track == lane && !c.muted && !matches!(c.source, ClipSource::Automation { .. }));
+        return project
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| project.track_audible(*i) && sounds(*i))
+            .map(|(i, track)| {
+                let name = if track.name.is_empty() { format!("Track {}", i + 1) } else { track.name.clone() };
+                Part { file: file(i + 1, &name), lane: Some(i), ..Part::default() }
+            })
+            .collect();
+    }
+    let channels = project.channels.iter().enumerate().filter(|(i, _)| project.channel_audible(*i));
+    if o.split == Split::Channels {
+        return channels.map(|(i, c)| Part { file: file(i + 1, &c.name), solo: Some(vec![i]), ..Part::default() }).collect();
+    }
+    // Follow every audio send: even one stored at zero may open during the render.
+    // The job discards files that stay silent throughout the exported range.
+    let mut sounding = vec![false; project.mixer.len()];
+    let mut pending: Vec<_> = channels.map(|(_, c)| c.insert).collect();
+    let has_channels = !pending.is_empty();
+    while let Some(i) = pending.pop() {
+        if i == 0 || !project.insert_audible(i) || sounding[i] {
+            continue;
+        }
+        sounding[i] = true;
+        pending.extend(project.mixer[i].sends.iter().filter(|s| !s.sidechain).map(|s| s.to));
+    }
+    if let Some(master) = sounding.first_mut() {
+        *master = o.include_master && has_channels && project.insert_audible(0);
+    }
+    project
+        .mixer
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| sounding[*i])
+        .map(|(i, insert)| {
+            let name = match (insert.name.is_empty(), i) {
+                (false, _) => insert.name.clone(),
+                (true, 0) => "Master".into(),
+                (true, _) => format!("Insert {i}"),
+            };
+            Part { file: file(i, &name), insert: Some(i), ..Part::default() }
+        })
+        .collect()
 }
 
 /// The path of every file a plugin plays: a sampler's sample, a SoundFont, each pad of a kit, a
@@ -426,7 +487,7 @@ mod tests {
     use loopcraft_project::{Plugin, PluginKind};
 
     use super::*;
-    use loopcraft_project::Channel;
+    use loopcraft_project::{Channel, Clip, Pattern};
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -853,10 +914,17 @@ mod tests {
             ("file.export", "also-tracks", json!({"split": "tracks"})),
         ] {
             let out = stems(&mut s, id, name, more);
-            let (files, total) = sum(&out);
+            // Channel files add up to the mix; of mixer tracks, the master's file is the mix.
+            let (files, total) = if name == "channels" {
+                sum(&out)
+            } else {
+                let master = out["files"][0].as_str().unwrap();
+                assert!(master.ends_with("00 Master.wav"), "{out}");
+                (out["files"].as_array().unwrap().len(), read(master).channels[0].clone())
+            };
             let worst = total.iter().zip(&mix.channels[0]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(worst < 1e-3, "{name}: the files differ from the mix by {worst}");
-            assert!(if name == "channels" { files == sounding } else { files < sounding && files >= 2 }, "{name}: {out}");
+            assert!(if name == "channels" { files == sounding } else { files <= sounding && files >= 2 }, "{name}: {out}");
         }
         let tracks: Vec<String> = std::fs::read_dir(at("tracks")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(tracks.iter().any(|f| f.starts_with("01 ")) && tracks.iter().all(|f| f.ends_with(".wav")), "{tracks:?}");
@@ -866,6 +934,71 @@ mod tests {
         let files = out["files"].as_array().unwrap();
         assert!(files.len() == sounding - 1 && files.iter().all(|f| f.as_str().unwrap().ends_with(".flac")), "{out}");
         assert!(!s.project.channels[1].muted && s.project.channels[0].muted, "the project itself is untouched");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn playlist_track_stems_line_up_and_part_lanes_that_share_a_channel() {
+        let (mut s, dir) = demo();
+        // One channel's notes in two one-bar patterns: on track 1 at bar 1, on track 2 at bar 3.
+        let mut project = (*s.project).clone();
+        for insert in &mut project.mixer {
+            insert.effects.clear();
+        }
+        project.mixer[0].volume = 0.25;
+        let (bar, id) = (project.bar_ticks(), project.channels[0].id);
+        let notes = project.patterns[0].notes.get(&id).cloned().unwrap_or_default();
+        assert!(!notes.is_empty(), "the demo's first channel plays in its first pattern");
+        let first = project.patterns.len();
+        for name in ["A", "B"] {
+            project.patterns.push(Pattern { name: name.into(), notes: [(id, notes.clone())].into(), bars: 1, ..Pattern::default() });
+        }
+        let clip = |track: usize, start: u32, index: usize| Clip {
+            track,
+            start,
+            len: bar,
+            offset: 0,
+            source: ClipSource::Pattern { index },
+            muted: false,
+            group: 0,
+            audio: Default::default(),
+        };
+        project.clips = vec![clip(0, 0, first), clip(1, 2 * bar, first + 1)];
+        // Automation alone makes no file.
+        project.automation.push(Default::default());
+        project.clips.push(Clip { source: ClipSource::Automation { index: project.automation.len() - 1 }, ..clip(2, 0, 0) });
+        project.tracks[0].name = "Lane A".into();
+        project.tracks[1].name = String::new();
+        project.tracks[2].name = "Moves".into();
+        s.replace_project(project, None);
+        let options = json!({"mode": "song", "tail_mode": "cut", "sample_rate": 8000, "bits": 32});
+        export(&mut s, "file.export", &dir.join("mix.wav"), std::slice::from_ref(&options));
+        let mix = read(dir.join("mix.wav").to_str().unwrap());
+        let lane_options = [options, json!({"split": "lanes"})];
+        let out = export(&mut s, "file.export", &dir.join("lanes"), &lane_options);
+        let files: Vec<&str> = out["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+        let names: Vec<&str> = files.iter().map(|f| f.rsplit('/').next().unwrap()).collect();
+        assert_eq!(names, ["01 Lane A.wav", "02 Track 2.wav"], "{out}");
+        let (a, b) = (read(files[0]), read(files[1]));
+        assert!(a.frames() == mix.frames() && b.frames() == mix.frames(), "every file runs from the start of the song");
+        let frame = |tick: u32| (song_secs(&s.project, f64::from(tick)) * 8000.0) as usize;
+        let peak = |audio: &AudioBuffer, from: u32, to: u32| audio.channels[0][frame(from)..frame(to)].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak(&a, 0, bar) > 0.01 && peak(&b, 2 * bar, 3 * bar) > 0.01, "each lane plays its notes");
+        assert!(peak(&b, 0, 2 * bar) < 1e-6 && peak(&a, 2 * bar, 3 * bar) < 1e-3, "and only its own");
+        let worst = (0..mix.frames()).map(|i| (a.channels[0][i] + b.channels[0][i] - mix.channels[0][i]).abs()).fold(0.0, f32::max);
+        assert!(worst < 1e-3, "the lanes add up to the mix: {worst}");
+        assert_eq!(s.project.clips.iter().filter(|c| c.muted).count(), 0, "the project itself is untouched");
+        run(&mut s, "mixer.set", json!({"insert": 0, "volume": 1e-6}));
+        let quiet = export(&mut s, "file.export", &dir.join("quiet"), &lane_options);
+        let quiet_files = quiet["files"].as_array().unwrap();
+        assert_eq!(quiet_files.len(), files.len());
+        for file in quiet_files {
+            let peak = read(file.as_str().unwrap()).peak();
+            assert!(peak > 0.0 && peak < 1e-5, "quiet lane peak {peak}");
+        }
+        // A pattern has no playlist tracks.
+        let p = json!({"path": dir.join("pattern").to_str().unwrap(), "mode": "pattern", "split": "lanes"});
+        assert!(s.execute("file.export", &p).is_err() && !dir.join("pattern").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -883,6 +1016,174 @@ mod tests {
         let ((wet_frames, wet), (dry_frames, dry)) = (peak("wet.wav", true), peak("dry.wav", false));
         assert!(wet != dry && wet_frames > dry_frames, "the reverb rings on: {wet_frames} against {dry_frames}");
         assert_eq!(s.project.mixer[0].effects.len(), effects, "the project keeps its effects");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn insert_and_master_effects_are_left_out_independently() {
+        let dir = temp(&format!("insert-fx-{:?}", std::thread::current().id()));
+        let mut s = Session::default();
+        let mut click = vec![0.0f32; 64];
+        click[0] = 0.5;
+        s.add_sample("click", AudioBuffer { sample_rate: 22050, channels: vec![click] });
+        sampler(&mut s, "click", 0);
+        let channel = s.project.channels.len() - 1;
+        run(&mut s, "channel.set", json!({"channel": channel, "insert": 1}));
+        run(&mut s, "mixer.set", json!({"insert": 0, "volume": 1.0}));
+        // An echo half a second after the click on the insert, 6 dB less on the master.
+        run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "delay"}));
+        for (param, value) in [("time", 0.5), ("feedback", 0.0), ("wet", 1.0), ("ping_pong", 0.0)] {
+            run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "param": param, "value": value}));
+        }
+        run(&mut s, "mixer.addEffect", json!({"insert": 0, "kind": "widener"}));
+        for (param, value) in [("width", 1.0), ("gain", -6.0)] {
+            run(&mut s, "mixer.effect", json!({"insert": 0, "slot": 0, "param": param, "value": value}));
+        }
+        run(&mut s, "playlist.addClip", json!({"start": 0, "pattern": 0}));
+        let live = s.project.mixer.clone();
+        let mut export = |name: &str, insert_fx: Option<bool>, master_fx: bool| {
+            let path = dir.join(name).to_str().unwrap().to_string();
+            let mut p = json!({"path": path, "mode": "song", "sample_rate": 8000, "bits": 32, "tail": 1, "master_fx": master_fx});
+            if let Some(on) = insert_fx {
+                p["insert_fx"] = json!(on);
+            }
+            run(&mut s, "file.export", p);
+            read(&path).channels.swap_remove(0)
+        };
+        let loud = |x: &[f32]| x.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let (click, echo) = (|x: &[f32]| loud(&x[..200]), |x: &[f32]| loud(&x[200..]));
+        let both = export("both.wav", None, true);
+        let inserts = export("inserts.wav", Some(true), false);
+        let master = export("master.wav", Some(false), true);
+        let neither = export("neither.wav", Some(false), false);
+        // The insert effects are on unless left out: the echo follows the click.
+        assert_eq!(export("on.wav", Some(true), true), both);
+        assert!(echo(&both) > 0.05 && echo(&inserts) > 0.05, "{} {}", echo(&both), echo(&inserts));
+        // Without them the click stays dry: nothing follows it.
+        for dry in [&master, &neither] {
+            assert!(click(dry) > 0.1 && echo(dry) < 1e-4, "{} {}", click(dry), echo(dry));
+        }
+        // The master's 6 dB come with master processing alone, whatever the inserts do.
+        let ratio = click(&master) / click(&neither);
+        assert!((ratio - 0.5).abs() < 0.02, "{ratio}");
+        let ratio = echo(&both) / echo(&inserts);
+        assert!((ratio - 0.5).abs() < 0.02, "{ratio}");
+        assert_eq!(s.project.mixer, live, "the live mix is untouched");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixer_track_files_are_each_inserts_own_output() {
+        let dir = temp(&format!("own-output-{:?}", std::thread::current().id()));
+        let mut s = Session::default();
+        let mut click = vec![0.0f32; 64];
+        click[0] = 0.5;
+        s.add_sample("click", AudioBuffer { sample_rate: 22050, channels: vec![click] });
+        sampler(&mut s, "click", 0);
+        let channel = s.project.channels.len() - 1;
+        run(&mut s, "channel.set", json!({"channel": channel, "insert": 1}));
+        // The delay return receives the click only through its send.
+        run(&mut s, "mixer.set", json!({"insert": 1, "name": "Click"}));
+        run(&mut s, "mixer.set", json!({"insert": 2, "name": "Echo"}));
+        run(&mut s, "mixer.set", json!({"insert": 0, "volume": 1.0}));
+        run(&mut s, "mixer.send", json!({"insert": 1, "to": 2, "level": 1.0}));
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "delay"}));
+        for (param, value) in [("time", 0.5), ("feedback", 0.0), ("wet", 1.0), ("ping_pong", 0.0)] {
+            run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": param, "value": value}));
+        }
+        run(&mut s, "mixer.addEffect", json!({"insert": 0, "kind": "distortion"}));
+        run(&mut s, "mixer.effect", json!({"insert": 0, "slot": 0, "param": "drive", "value": 1.0}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "pattern": 0}));
+        // The stored send is closed. Only its song automation feeds the delay.
+        run(&mut s, "automation.add", json!({"target": {"type": "send-level", "insert": 1, "to": 2}, "points": [[0, 1.0]], "place": true}));
+        Arc::make_mut(&mut s.project).mixer[1].sends[0].level = 0.0;
+        let export = |s: &mut Session, name: &str, master_fx: bool, include_master: bool, expected: &[&str]| {
+            let p = json!({"path": dir.join(name).to_str().unwrap(), "split": "tracks", "mode": "song", "sample_rate": 8000, "bits": 32, "tail": 1, "master_fx": master_fx, "include_master": include_master});
+            let out = run(s, "file.export", p);
+            let files: Vec<&str> = out["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+            let names: Vec<&str> = files.iter().map(|f| Path::new(f).file_name().unwrap().to_str().unwrap()).collect();
+            assert_eq!(names, expected);
+            files.iter().map(|f| read(f).channels).collect::<Vec<_>>()
+        };
+        let names = ["00 Master.wav", "01 Click.wav", "02 Echo.wav"];
+        let wet = export(&mut s, "wet", true, true, &names);
+        let dry = export(&mut s, "dry", false, true, &names);
+        assert_eq!(export(&mut s, "no-master", true, false, &names[1..]), wet[1..]);
+        assert!(!dir.join("no-master").join(names[0]).exists());
+        let loud = |x: &[f32]| x.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let differ = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let (master, insert, ret) = (&wet[0][0], &wet[1][0], &wet[2][0]);
+        // The insert is the click alone: no echo, no distortion, whatever the master does.
+        assert!(loud(&insert[..200]) > 0.1 && loud(&insert[200..]) < 1e-4, "{}", loud(&insert[200..]));
+        assert!(differ(insert, &dry[1][0]) < 1e-6 && differ(ret, &dry[2][0]) < 1e-6);
+        // The return holds its echo.
+        assert!(loud(&ret[400..]) > 0.05, "{}", loud(&ret[400..]));
+        // The master is the two together, through its distortion when that is asked for.
+        let sum: Vec<f32> = insert.iter().zip(ret).map(|(a, b)| a + b).collect();
+        assert!(differ(&dry[0][0], &sum) < 1e-3, "{}", differ(&dry[0][0], &sum));
+        assert!(differ(master, &sum) > 0.01);
+        assert!(s.project.mixer[2].to_master && s.project.mixer[0].effects.len() == 1, "the project itself is untouched");
+        let mut previous_master = wet[0].clone();
+        for (target, value) in [("insert-volume", 0.45), ("insert-pan", 0.9)] {
+            run(&mut s, "automation.add", json!({"target": {"type": target, "insert": 0}, "points": [[0, value]], "place": true}));
+            let automated = export(&mut s, target, true, true, &names);
+            assert_eq!(automated[1..], wet[1..]);
+            assert_ne!(automated[0], previous_master);
+            previous_master.clone_from(&automated[0]);
+        }
+        run(&mut s, "mixer.set", json!({"insert": 0, "muted": true}));
+        assert_eq!(export(&mut s, "muted-master", true, true, &names[1..]), wet[1..]);
+        run(&mut s, "mixer.set", json!({"insert": 2, "muted": true}));
+        let options = RenderOptions { split: Split::Tracks, ..RenderOptions::default() };
+        assert!(stems(&s.project, &options, "").iter().all(|part| part.insert != Some(2)));
+        assert_eq!(export(&mut s, "muted-return", true, true, &names[1..2]), wet[1..2]);
+        run(&mut s, "mixer.set", json!({"insert": 2, "muted": false}));
+        assert_eq!(export(&mut s, "restored-return", true, true, &names[1..]), wet[1..]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loop_stems_limit_the_click_and_keep_its_delayed_return() {
+        let dir = temp("loop-return");
+        let mut s = Session::default();
+        run(&mut s, "transport.tempo", json!({"bpm": 120}));
+        run(&mut s, "transport.loop", json!({"start": 0, "end": 48}));
+        s.add_sample("click", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 64]] });
+        sampler(&mut s, "click", 0);
+        let channel = s.project.channels.len() - 1;
+        run(&mut s, "channel.set", json!({"channel": channel, "insert": 1, "volume": 1.0}));
+        Arc::make_mut(&mut s.project).mixer[1].volume = 4.0;
+        run(&mut s, "playlist.addClip", json!({"start": 0, "pattern": 0}));
+        run(&mut s, "mixer.send", json!({"insert": 1, "to": 2, "level": 0.25}));
+        run(&mut s, "mixer.set", json!({"insert": 2, "name": "Echo"}));
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "delay"}));
+        for (param, value) in [("time", 1.0), ("feedback", 0.0), ("wet", 1.0), ("ping_pong", 0.0)] {
+            run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": param, "value": value}));
+        }
+
+        let mut options = json!({"path": dir, "split": "tracks", "include_master": true, "mode": "loop", "sample_rate": 8000, "bits": 32, "tail": 1});
+        let out = run(&mut s, "file.export", options.clone());
+        let files = out["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(read(files[1].as_str().unwrap()).peak(), 1.0);
+        let master = read(dir.join("00 Master.wav").to_str().unwrap());
+        assert!(master.channels[0].get(4000..4064).is_some_and(|click| click.iter().any(|s| s.abs() > 0.05)));
+        let echo = read(dir.join("02 Echo.wav").to_str().unwrap());
+        assert!(echo.frames() > 4000 && echo.frames() <= 10000);
+        let left = &echo.channels[0];
+        assert!(left[2000..4000].iter().all(|s| *s == 0.0));
+        // The return receives the original post-fader signal, before the insert WAV is limited.
+        assert!(left[4000..].iter().any(|s| s.abs() > 0.25));
+
+        // A one-beat echo folds onto the click when the loop itself is one beat.
+        run(&mut s, "transport.loop", json!({"start": 0, "end": 96}));
+        run(&mut s, "mixer.send", json!({"insert": 1, "to": 2, "level": 1.0}));
+        options["tail_mode"] = json!("wrap");
+        options["path"] = json!(dir.join("wrap"));
+        run(&mut s, "file.export", options);
+        let wrapped = read(dir.join("wrap/02 Echo.wav").to_str().unwrap());
+        assert_eq!(wrapped.frames(), 4000);
+        assert_eq!(wrapped.peak(), 1.0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -917,6 +1218,8 @@ mod tests {
             p["path"] = json!(path);
             assert!(matches!(s.execute(id, &p), Err(Error::BadParam(_))), "{id} {options}");
         }
+        let midi_lanes = json!({"path": path, "format": "midi", "split": "lanes"});
+        assert!(matches!(s.execute("file.export", &midi_lanes), Err(Error::BadParam(msg)) if msg.contains("playlist stems require an audio format")));
         // No loop region, no loop export.
         run(&mut s, "transport.clearLoop", json!({}));
         for split in ["single", "tracks"] {

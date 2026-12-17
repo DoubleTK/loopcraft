@@ -1126,6 +1126,13 @@ fn an_export_writes_what_is_written_or_what_is_heard() {
     let (out, smf) = read(&mut s, json!({"what": "pattern", "split": "single"}));
     assert_eq!((smf.format, smf.tracks.len(), smf.tracks[0].notes.len(), &out["tracks"]), (0, 1, 7, &json!(4)));
     assert_eq!(read(&mut s, json!({"what": "song"})).0["notes"], 0);
+    // file.export, the export dialog's command, takes both as options of its own: the same file.
+    for (expand, one_track) in [(false, false), (true, false), (false, true), (true, true)] {
+        run(&mut s, "file.export", json!({"path": path, "format": "midi", "mode": "pattern", "expand": expand, "one_track": one_track}));
+        let exported = std::fs::read(&path).unwrap();
+        read(&mut s, json!({"what": "pattern", "expand": expand, "split": if one_track { "single" } else { "byChannel" }}));
+        assert!(std::fs::read(&path).unwrap() == exported, "expand {expand}, one track {one_track}");
+    }
     for bad in [json!({"what": "loop"}), json!({"split": "tracks"}), json!({})] {
         assert!(s.execute("file.exportMidi", &bad).is_err() || bad.get("path").is_some(), "{bad}");
     }
@@ -1154,6 +1161,88 @@ fn an_export_writes_what_is_written_or_what_is_heard() {
     assert!(out["tempo_changes"].as_u64().unwrap() >= 31 && smf.tempos[1].tick == 396, "{out}");
     assert!(smf.tempos.windows(2).take(31).all(|w| (w[1].bpm - w[0].bpm - 1.5).abs() < 1e-3), "{:?}", smf.tempos);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_piano_roll_exports_its_own_score_alone() {
+    let dir = folder("channel");
+    let path = dir.join("melody.mid").to_str().unwrap().to_string();
+    let mut p = Project::default();
+    let synth = |name: &str| Channel { name: name.into(), plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+    let bass = p.add_channel(synth("Bass")).unwrap();
+    // Fifteen melodic MIDI channels later, the melody uses the same MIDI channel as the bass.
+    for _ in 0..14 {
+        p.add_channel(synth("Unused")).unwrap();
+    }
+    let melody = p.add_channel(synth("Melody")).unwrap();
+    let n = |start: u32, len: u32, key: u8, vel: u8| Note { start, len, key, vel: f32::from(vel) / 127.0, ..Note::default() };
+    p.patterns[0].notes.insert(p.channels[bass].id, vec![n(0, 96, 36, 120), n(96, 96, 43, 110)]);
+    // The melody waits a beat and a step before it starts.
+    p.patterns[0].notes.insert(p.channels[melody].id, vec![n(120, 48, 72, 90), n(168, 24, 74, 64), n(288, 96, 76, 127)]);
+    p.patterns.push(Pattern::default());
+    let mut s = Session::new(p);
+    s.channel = melody;
+    let source = s.project.patterns[0].clone();
+
+    let out = run(&mut s, "file.exportMidi", json!({"path": path, "what": "channel"}));
+    assert_eq!((&out["tracks"], &out["notes"]), (&json!(1), &json!(3)));
+    assert_eq!(out["warnings"], json!([]));
+    assert_eq!(s.project.patterns[0], source, "the source pattern is left as it was");
+    // Back into an empty pattern: the melody, rest and all, and nothing of the bass.
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "pattern": 1, "channel": melody}));
+    assert_eq!(notes_of(&s, 1, melody), notes_of(&s, 0, melody));
+    assert_eq!(notes_of(&s, 1, melody)[0], (120, 48, 72, 90));
+    assert!(notes_of(&s, 1, bass).is_empty());
+
+    let both = run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    assert!(both["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("share")));
+
+    // Another channel by its index; one that is not there is an error.
+    assert_eq!(run(&mut s, "file.exportMidi", json!({"path": path, "what": "channel", "channel": bass}))["notes"], 2);
+    assert!(s.execute("file.exportMidi", &json!({"path": path, "what": "channel", "channel": 99})).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_drum_score_returns_to_the_piano_roll_at_its_written_pitches() {
+    let dir = folder("drum-score");
+    let path = dir.join("score.mid");
+    for kind in [PluginKind::DrumSynth, PluginKind::DrumMachine, PluginKind::DrumPads] {
+        let mut s = Session::default();
+        let ch = s.edit().add_channel(Channel { plugin: Plugin::new(kind), ..Channel::default() }).unwrap();
+        s.channel = ch;
+        for (start, key) in [(120, 60), (168, 64)] {
+            run(&mut s, "note.add", json!({"start": start, "key": key, "len": 24}));
+        }
+        s.edit().patterns.push(Pattern::default());
+        run(&mut s, "file.exportMidi", json!({"what": "channel", "path": path}));
+        run(&mut s, "file.importMidi", json!({"mode": "intoPattern", "pattern": 1, "path": path}));
+        assert_eq!(notes_of(&s, 1, ch), notes_of(&s, 0, ch), "{kind:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deeply_nested_score_notes_use_another_track_when_the_midi_channels_run_out() {
+    let dir = folder("nested-score");
+    let path = dir.join("score.mid");
+    for kind in [PluginKind::TripleOsc, PluginKind::DrumSynth] {
+        let mut s = Session::default();
+        let ch = s.edit().add_channel(Channel { plugin: Plugin::new(kind), ..Channel::default() }).unwrap();
+        let id = s.project.channels[ch].id;
+        let score = (0..16).map(|i| Note { key: 36, start: 120 + i, len: 40 - 2 * i, vel: 1.0, ..Note::default() }).collect();
+        s.edit().patterns[0].notes.insert(id, score);
+        s.edit().patterns.push(Pattern::default());
+        s.channel = ch;
+        let out = run(&mut s, "file.exportMidi", json!({"what": "channel", "path": path}));
+        assert_eq!(out["tracks"], 2);
+        assert_eq!(out["warnings"], json!([]));
+        // A single-track request cannot represent this score. The file already saved still imports.
+        assert!(s.execute("file.exportMidi", &json!({"what": "channel", "path": path, "split": "single"})).is_err());
+        run(&mut s, "file.importMidi", json!({"mode": "intoPattern", "pattern": 1, "path": path}));
+        assert_eq!(notes_of(&s, 1, ch), notes_of(&s, 0, ch));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// What a file holds of the song, for every channel: (start, length, key, velocity) in order.
@@ -1231,4 +1320,125 @@ fn the_demo_songs_come_back_from_a_file_note_for_note_with_their_tempo_map() {
         assert!((a - b).abs() < a * 0.002, "{}: {a} s came back as {b} s", demo.id);
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_previewed_file_plays_its_notes_at_its_timing_and_changes_nothing() {
+    let dir = folder("preview");
+    // At 60 BPM a beat is a second: A4 for half a second, then A5 at one second.
+    let two = Smf {
+        ppq: 96,
+        tempos: vec![Tempo { tick: 0, bpm: 60.0 }],
+        tracks: vec![Track { notes: vec![note(0, 48, 69, 100, 0), note(96, 48, 81, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "two.mid", &two);
+
+    let (audio, info) = preview(&path).unwrap();
+    assert_eq!(info["notes"], 2);
+    let rate = f64::from(audio.sample_rate);
+    let span = |from: f64, to: f64| &audio.channels[0][(from * rate) as usize..(to * rate) as usize];
+    let crossings = |x: &[f32]| x.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+    let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    // Each pitch sounds where the file has it, at its frequency (two crossings a cycle over 0.3 s).
+    assert!(crossings(span(0.05, 0.35)).abs_diff(264) <= 3, "{}", crossings(span(0.05, 0.35)));
+    assert!(crossings(span(1.05, 1.35)).abs_diff(528) <= 3, "{}", crossings(span(1.05, 1.35)));
+    assert!(peak(span(0.6, 0.95)) < 1e-6, "silent between the notes");
+    assert!(peak(&audio.channels[0]) <= 0.9);
+
+    let mut s = Session::default();
+    let before = (s.project.channels.len(), s.project.patterns.len());
+    let said = run(&mut s, "browser.preview", json!({"path": path}));
+    assert!(said["summary"].as_str().unwrap().contains("2 notes"), "{said}");
+    assert_eq!((s.project.channels.len(), s.project.patterns.len()), before, "no channel, no pattern");
+    assert!(!s.can_undo(), "no undo step");
+    let output_rate = s.with_renderer(|r| r.sample_rate());
+    let frames = |secs: f32| vec![0.0f32; 2 * (secs * output_rate) as usize];
+    let mut block = frames(0.2);
+    s.with_renderer(|r| r.render(&mut block));
+    assert!(peak(&block) > 0.05, "heard with the transport stopped");
+
+    // Another file replaces it: the first note, which still had a quarter second to go, stops.
+    let late = Smf { ppq: 96, tracks: vec![Track { notes: vec![note(192, 48, 60, 100, 0)], ..Track::default() }], ..Smf::default() };
+    run(&mut s, "browser.preview", json!({"path": saved(&dir, "late.mid", &late)}));
+    let mut block = frames(0.25);
+    s.with_renderer(|r| r.render(&mut block));
+    assert!(peak(&block) < 1e-6, "the old notes stopped");
+    std::fs::write(dir.join("bad.mid"), b"broken").unwrap();
+    assert!(s.execute("browser.preview", &json!({"path": dir.join("bad.mid")})).is_err());
+    assert!(s.with_renderer(|r| r.preview_pos()).is_none(), "a failed replacement leaves the preview stopped");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn preview_keeps_sub_project_tick_notes_and_tempo_changes() {
+    let dir = folder("preview-ppq");
+    for (ppq, change, second) in [(960, 2, 4), (3840, 1, 1)] {
+        let mut smf = Smf {
+            ppq,
+            tempos: vec![Tempo { tick: change, bpm: 60.0 }],
+            tracks: vec![Track { notes: vec![note(0, 120, 69, 100, 0)], ..Track::default() }],
+            ..Smf::default()
+        };
+        let (first, _) = preview(&saved(&dir, "first.mid", &smf)).unwrap();
+        smf.tracks[0].notes.push(note(second, 120, 81, 100, 0));
+        let (both, _) = preview(&saved(&dir, "both.mid", &smf)).unwrap();
+        // 120 BPM up to the change, then 60. The second tone starts with a zero sample.
+        let onset = ((0.5 * f64::from(change) + f64::from(second - change)) / f64::from(ppq) * f64::from(PREVIEW_RATE)) as usize;
+        assert_eq!(&first.channels[0][..=onset], &both.channels[0][..=onset]);
+        assert_ne!(first.channels[0][onset + 1], both.channels[0][onset + 1]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_and_import_agree_on_duration_after_a_trailing_controller() {
+    let dir = folder("preview-duration");
+    let smf = Smf {
+        ppq: 480,
+        tracks: vec![Track { notes: vec![note(0, 480, 60, 100, 0)], changes: vec![set(3840, 0, What::Control(cc::VOLUME), 80)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let params = json!({"path": saved(&dir, "trailing.mid", &smf)});
+    let mut session = Session::default();
+    let heard = run(&mut session, "browser.preview", params.clone());
+    let dialog = run(&mut session, "view.midiImport", params);
+    assert_eq!(heard["seconds"], 0.5);
+    assert_eq!(heard["summary"], dialog["summary"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_plays_high_pitches_without_folded_harmonics() {
+    for key in 125..=127 {
+        let smf = Smf { ppq: 96, ticks: 96, tracks: vec![Track { notes: vec![note(0, 96, key, 100, 0)], ..Track::default() }], ..Smf::default() };
+        let (audio, _) = render_preview(&smf);
+        let rate = f64::from(audio.sample_rate);
+        let hz = 440.0 * 2.0_f64.powf((f64::from(key) - 69.0) / 12.0);
+        assert!(hz < rate / 2.0);
+        let strength = |frequency: f64| {
+            let mut re = 0.0;
+            let mut im = 0.0;
+            for (i, &sample) in audio.channels[0].iter().enumerate() {
+                let (sin, cos) = (std::f64::consts::TAU * frequency * i as f64 / rate).sin_cos();
+                re += f64::from(sample) * cos;
+                im += f64::from(sample) * sin;
+            }
+            re.hypot(im) / audio.frames() as f64
+        };
+        assert!(strength(hz) > 0.02, "missing fundamental at {hz} Hz");
+        assert!(strength(rate - 2.0 * hz) < 0.001, "aliased second harmonic for key {key}");
+    }
+}
+
+#[test]
+fn preview_reports_limits_that_affect_the_audition() {
+    let dir = folder("preview-limits");
+    let mut notes = vec![note(0, 384, 69, 100, 0)];
+    notes.extend((0..PREVIEW_NOTES as u32).map(|i| note(60_000 + i, 1, 81, 100, 0)));
+    let smf = Smf { ppq: 96, tracks: vec![Track { notes, ..Track::default() }], ..Smf::default() };
+    let result = run(&mut Session::default(), "browser.preview", json!({"path": saved(&dir, "limited.mid", &smf)}));
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.starts_with("first 20000 notes, first 300 seconds, 1 s hold limit · Partial preview"), "{summary}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

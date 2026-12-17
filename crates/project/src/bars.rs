@@ -94,6 +94,16 @@ impl Bars {
         self.changes.iter().rev().find(|s| s.tick <= tick).unwrap_or(&self.base)
     }
 
+    /// The snap lines enclosing a tick. Each signature section starts a fresh grid.
+    pub fn grid_lines(&self, tick: Tick, cell: impl FnOnce(&Section) -> Tick) -> (Tick, Tick) {
+        let (prior, later) = self.changes.split_at(self.changes.partition_point(|s| s.tick <= tick));
+        let section = prior.last().unwrap_or(&self.base);
+        let cell = cell(section).max(1);
+        let before = tick - section.into(tick) % cell;
+        let after = before.saturating_add(cell);
+        (before, later.first().map_or(after, |s| after.min(s.tick)))
+    }
+
     /// The tick bar `bar` (from 0) starts at.
     pub fn bar_tick(&self, bar: u32) -> Tick {
         let s = self.changes.iter().rev().find(|s| s.bar <= bar).unwrap_or(&self.base);
@@ -154,9 +164,13 @@ impl Marker {
 impl Project {
     /// The bar map of the song as it stands. Built on each call: keep it for the frame or block.
     pub fn bars(&self) -> Bars {
-        let mut bars =
-            Bars { base: Section::new(0, 0, self.beats_per_bar, if BEAT_UNITS.contains(&self.beat_unit) { self.beat_unit } else { 4 }), changes: Vec::new() };
-        for marker in self.markers.iter().filter(|m| m.kind == MarkerKind::Signature) {
+        self.bars_for(&self.markers)
+    }
+
+    /// The bar map for one arrangement's markers in the project's base signature.
+    pub fn bars_for(&self, markers: &[Marker]) -> Bars {
+        let mut bars = Bars { base: Section::new(0, 0, self.beats_per_bar, self.beat_unit), changes: Vec::new() };
+        for marker in markers.iter().filter(|m| m.kind == MarkerKind::Signature) {
             // A marker off the bar line (a file not yet repaired) counts from the next one.
             let last = bars.last();
             let section = last.then(last.ceil(marker.tick), marker);

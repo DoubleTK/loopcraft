@@ -32,6 +32,10 @@ pub const MAX_EFFECTS: usize = 10;
 pub const MAX_POINTS: usize = 1 << 14;
 /// The most controller links a project holds.
 pub const MAX_LINKS: usize = 256;
+/// The most controls the control surface holds.
+pub const MAX_SURFACE: usize = 128;
+/// The longest name of a control of the control surface, in characters.
+pub const MAX_SURFACE_NAME: usize = 64;
 /// The longest path of a pad's file, in bytes: longer than a file system takes.
 pub const MAX_PATH: usize = 4096;
 /// The range of an audio clip's own gain, in decibels.
@@ -135,6 +139,7 @@ impl Report {
         for (i, insert) in mixer.iter_mut().enumerate() {
             self.float(&mut insert.volume, (0.0, 2.0), 1.0, "a mixer level out of its range was brought into it");
             self.float(&mut insert.pan, (-1.0, 1.0), 0.0, "a pan out of its range was brought into it");
+            self.float(&mut insert.width, (0.0, 2.0), 1.0, "a stereo width out of its range was brought into it");
             self.keep(&mut insert.effects, "an effect slot that held an instrument was dropped", |slot| !slot.plugin.kind.is_generator());
             self.cap(&mut insert.effects, MAX_EFFECTS, "an effect past the most a mixer track holds was dropped");
             for slot in &mut insert.effects {
@@ -234,6 +239,7 @@ impl Report {
                 self.float(&mut note.fine, (-100.0, 100.0), 0.0, "a note's fine pitch out of its range was brought into it");
                 self.float(&mut note.cutoff, (-1.0, 1.0), 0.0, "a note's filter cutoff out of its range was brought into it");
                 self.float(&mut note.resonance, (-1.0, 1.0), 0.0, "a note's filter resonance out of its range was brought into it");
+                self.float(&mut note.release, (-1.0, 1.0), 0.0, "a note's release out of its range was brought into it");
             }
         }
     }
@@ -322,6 +328,17 @@ impl Project {
         let mut kept = links.iter();
         r.keep(&mut self.controllers, "a controller link to nothing the project has was dropped", |_| kept.next() == Some(&true));
         r.cap(&mut self.controllers, MAX_LINKS, "a controller link past the most a project holds was dropped");
+        // A control of the surface stays when what it moved is gone, linked to nothing.
+        let gone: Vec<bool> = self.surface.iter().map(|c| c.target.as_ref().is_some_and(|target| self.automation_scale(target).is_none())).collect();
+        for (control, _) in self.surface.iter_mut().zip(&gone).filter(|(_, gone)| **gone) {
+            control.target = None;
+            r.say("a control of the control surface that moved nothing the project has was unlinked", 1);
+        }
+        r.cap(&mut self.surface, MAX_SURFACE, "a control past the most the control surface holds was dropped");
+        for control in self.surface.iter_mut().filter(|c| c.name.chars().count() > MAX_SURFACE_NAME) {
+            control.name = control.name.chars().take(MAX_SURFACE_NAME).collect();
+            r.say("the name of a control of the control surface was cut to the longest it can be", 1);
+        }
         // A link is a controller's, and to something the project has.
         let linked = |slot: &crate::EffectSlot| slot.plugin.kind.controller().is_some() && slot.link.as_ref().is_some_and(|target| self.can_link(target));
         let dead: Vec<bool> = self.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.is_some() && !linked(slot)).collect();
@@ -346,9 +363,17 @@ impl Project {
     /// arrangement to. `places` are where the automation clips that stay went, by their old place.
     fn playlist(&mut self, r: &mut Report, places: &[Option<usize>], ids: &BTreeSet<u32>) {
         r.cap(&mut self.tracks, MAX_TRACKS, "a playlist track past the most a project holds was dropped");
+        let inserts = self.mixer.len();
         for track in &mut self.tracks {
             r.float(&mut track.height, TRACK_HEIGHT, TRACK_H, "a playlist track's height out of its range was brought into it");
+            if track.insert.take_if(|insert| *insert >= inserts).is_some() {
+                r.say("a playlist track linked to a mixer track that is not there was unlinked", 1);
+            }
         }
+        r.say(
+            "a group of playlist tracks that had none, apart from its others, or the id of another was repaired",
+            crate::settle_groups(&mut self.tracks, &mut self.track_groups),
+        );
         let (tracks, patterns) = (self.tracks.len(), self.patterns.len());
         for clip in &mut self.clips {
             if let ClipSource::Automation { index } = &mut clip.source {
@@ -404,6 +429,18 @@ mod tests {
         assert_eq!((old.version, old.sanitise(), old.version), (0, Vec::new(), VERSION));
         let mut newer = Project { version: VERSION + 1, ..Project::default() };
         assert!(newer.sanitise()[0].contains("newer LoopCraft") && newer.version == VERSION);
+    }
+
+    #[test]
+    fn damaged_stereo_width_is_repaired_before_saving() {
+        let mut file = serde_json::to_value(Project::default()).unwrap();
+        file["mixer"][0]["width"] = serde_json::json!(1e40);
+        let mut project: Project = serde_json::from_str(&file.to_string()).unwrap();
+        assert_eq!(project.sanitise(), ["a stereo width out of its range was brought into it"]);
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut reopened: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reopened.mixer[0].width, 1.0);
+        assert!(reopened.sanitise().is_empty());
     }
 
     #[test]
@@ -466,6 +503,7 @@ mod tests {
             tracks: vec![crate::Track::default(); 2],
             clips: vec![clip(0, 0), clip(1, 9), clip(5, 0)],
             markers: vec![marker(900, MarkerKind::Jump, u32::MAX), marker(10, MarkerKind::Pause, 7)],
+            ..Arrangement::default()
         };
         let mut p = Project { arrangements: vec![Arrangement { name: "A".into(), ..stored.clone() }, stored], arrangement: 7, ..Project::default() };
         let said = p.sanitise();
@@ -505,6 +543,22 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_track_linked_to_a_mixer_track_that_is_not_there_is_unlinked() {
+        let mut p = Project::default();
+        let last = p.mixer.len() - 1;
+        p.tracks[0].insert = Some(last);
+        p.tracks[1].insert = Some(last + 1);
+        let linked = crate::Track { insert: Some(999), ..crate::Track::default() };
+        p.arrangements.push(Arrangement { name: "B".into(), tracks: vec![linked], ..Arrangement::default() });
+        assert_eq!(p.sanitise(), ["a playlist track linked to a mixer track that is not there was unlinked (2 times)"]);
+        let links = |tracks: &[crate::Track]| tracks.iter().map(|track| track.insert).collect::<Vec<_>>();
+        assert_eq!((links(&p.tracks[..2]), links(&p.arrangements[1].tracks)), (vec![Some(last), None], vec![None]));
+        // Only a linked track writes the link.
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["tracks"].as_array().unwrap().iter().filter(|track| track.get("insert").is_some()).count(), 1);
+    }
+
+    #[test]
     fn a_link_stays_with_a_peak_controller_that_has_something_to_drive() {
         let mut p = Project::default();
         let slot = |kind, link| EffectSlot { plugin: Plugin::new(kind), link: Some(link), ..EffectSlot::default() };
@@ -518,5 +572,24 @@ mod tests {
         // The link is part of the file, and a slot without one writes nothing of it.
         let saved = serde_json::to_string(&p).unwrap();
         assert_eq!((saved.matches(r#""link":"#).count(), serde_json::from_str::<Project>(&saved).unwrap() == p), (1, true));
+    }
+
+    #[test]
+    fn a_surface_control_keeps_its_place_when_what_it_moved_is_gone() {
+        let file = r#"{"surface": [{"kind": "slider", "name": "Air", "target": {"type": "insert-volume", "insert": 3}},
+                                   {"kind": "button", "name": "Gone", "target": {"type": "insert-volume", "insert": 999}},
+                                   {"name": "Bare"}]}"#;
+        let mut p: Project = serde_json::from_str(file).unwrap();
+        p.surface[2].name = "x".repeat(MAX_SURFACE_NAME + 5);
+        p.surface.extend(std::iter::repeat_n(crate::SurfaceControl::default(), MAX_SURFACE));
+        let said = p.sanitise();
+        assert_eq!(said.len(), 3, "{said:?}");
+        let kept: Vec<_> = p.surface.iter().take(3).map(|c| (c.kind, c.target.clone())).collect();
+        assert_eq!(
+            kept,
+            [(crate::ControlKind::Slider, Some(Target::InsertVolume { insert: 3 })), (crate::ControlKind::Button, None), (crate::ControlKind::Knob, None)]
+        );
+        assert_eq!((p.surface.len(), p.surface[2].name.chars().count()), (MAX_SURFACE, MAX_SURFACE_NAME));
+        assert_eq!(p.sanitise(), Vec::<String>::new());
     }
 }

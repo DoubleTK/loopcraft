@@ -63,10 +63,10 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
     }
     let size = vec2(WIDTH, rows as f32 * ROW + PAD);
     let panel = Rect::from_min_size(workspace.max - size - vec2(12.0, 12.0), size);
-    egui::Area::new(egui::Id::new("jobs")).order(egui::Order::Foreground).fixed_pos(panel.min).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("jobs")).order(egui::Order::Foreground).fixed_pos(panel.min).show(ctx, |ui| {
         ui.allocate_exact_size(size, Sense::hover());
         // The panel takes the clicks that land on it.
-        ui.interact(panel, egui::Id::new("jobs.panel"), Sense::CLICK);
+        ui.interact(panel, egui::Id::unique("jobs.panel"), Sense::CLICK);
         let p = ui.painter().clone();
         p.rect_filled(panel.translate(vec2(0.0, 3.0)).expand(2.0), 6.0, egui::Color32::from_black_alpha(46));
         p.rect_filled(panel, 4.0, t::WINDOW());

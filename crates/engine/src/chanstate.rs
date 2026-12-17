@@ -65,10 +65,17 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index(p, "channel", s.channel)?;
     let channel = s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
     let (id, was, kind) = (channel.id, channel.plugin.kind, state.plugin.kind);
+    let installed = |plugin: &loopcraft_project::Plugin| plugin.hosted.as_deref().map(|h| (h.format, h.path.clone(), h.id.clone()));
+    let same_installed = installed(&channel.plugin) == installed(&state.plugin);
     adopt(channel, state);
-    if was != kind {
-        // What drove a parameter of the instrument that was there has nothing to drive.
-        crate::routing::retarget(s, |target| !matches!(target, Target::ChannelParam { channel, .. } if *channel == id));
+    if was != kind || !same_installed {
+        // What drove a parameter of the instrument that was there has nothing to drive; the
+        // parameters of an installed plugin are that plugin's own.
+        crate::routing::retarget(s, |target| match target {
+            Target::ChannelParam { channel, .. } => was == kind || *channel != id,
+            Target::ChannelPluginParam { channel, .. } => same_installed || *channel != id,
+            _ => true,
+        });
     }
     Ok(json!({"kind": kind.id(), "warnings": s.load_samples()}))
 }

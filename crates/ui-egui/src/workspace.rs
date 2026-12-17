@@ -70,7 +70,7 @@ pub fn kind_label(kind: PluginKind) -> Cow<'static, str> {
 
 /// The egui id of a window: each has its own, since egui remembers a window's size by it.
 pub fn egui_id(window: Window) -> egui::Id {
-    egui::Id::new(("workspace", window as u8))
+    egui::Id::unique(("workspace", window as u8))
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
@@ -149,7 +149,7 @@ fn listing(app: &mut LoopcraftApp, ui: &mut Ui, id: &str, rect: Rect, count: usi
 
 /// The backup files, read again when the list is a second old.
 fn backups(ui: &Ui, now: f64) -> Arc<Vec<Backup>> {
-    let id = egui::Id::new("workspace.backups");
+    let id = egui::Id::unique("workspace.backups");
     if let Some((read, list)) = ui.data(|d| d.get_temp::<(f64, Arc<Vec<Backup>>)>(id))
         && (now - read).abs() < 1.0
     {

@@ -195,11 +195,12 @@ window is covered step by step in the [user manual](docs/manual/README.md).
 
 - **Playlist.** Place pattern, audio and automation clips; move, resize, copy, slice and mute them;
   insert or delete time; loop a region. Markers, time signature and tempo changes along the song, an
-  overview bar to scroll and zoom, and track heights you set with Alt+wheel.
+  overview bar to scroll and zoom, track heights you set with Alt+wheel, and track groups that fold away
+  and mute together.
 - **Audio clips.** Gain, fades (straight, equal power or S-curve), reverse, pitch, time-stretch, crossfades, slip editing,
   chopping at transients and stripping silence.
 - **Automation.** An automation clip for any fader, knob, send, effect switch, note setting or the
-  tempo. Draw curves with six shapes, add an LFO on top, or record your moves while the song plays.
+  tempo, and for the parameters an installed CLAP or VST3 plugin lets a host automate. Draw curves with six shapes, add an LFO on top, or record your moves while the song plays.
 - **Performance mode.** Turn the playlist into pads: launch clips on the beat or bar, fire whole
   scenes, play from a MIDI controller, and record the jam back into the arrangement.
 
@@ -241,7 +242,7 @@ window is covered step by step in the [user manual](docs/manual/README.md).
   a screen reader its role, name and value. High contrast, reduce motion and interface scale follow the
   system's own settings, or are set in the settings ([`docs/accessibility.md`](docs/accessibility.md)).
 
-**What's missing:** many more instruments and effects, plugin parameters as automation targets, signed
+**What's missing:** many more instruments and effects, MIDI controller links to installed plugins' parameters, signed
 installers and a hosted web app. If something on that list matters to you, [tell us](https://discord.gg/artcraft):
 it changes what we build next.
 

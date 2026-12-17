@@ -86,7 +86,7 @@ impl LoopcraftApp {
             let key = self.drag_key("master.pitch");
             self.exec(ID, json!({"cents": ((to * 2.0 - 1.0) * MASTER_PITCH).round(), "drag": key}));
         }
-        widgets::access(self, ui, egui::Id::new(ID), |node| node.set_value(reading));
+        widgets::access(self, ui, egui::Id::unique(ID), |node| node.set_value(reading));
     }
 
     /// The load well in `well`, with the graph when the bar has the room for it (`graph`).

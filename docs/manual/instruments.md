@@ -270,16 +270,15 @@ does not know are passed over.
 
 ## Known limits
 
-- No third-party plugins.
-- The Sampler has no factory presets.
+- This page describes the built-in instruments only. In the desktop app, instruments installed on
+  your computer are added from the Add menu, under **Installed**, or from the plugin picker
+  (<kbd>F8</kbd>), under **Installed instruments**: CLAP instruments, and VST3 ones on Windows,
+  Linux and FreeBSD (a VST3 bundle does not load on macOS).
 - The Drum Pads have no samples of their own: LoopCraft ships none. A pad's attack and decay are
   left behind when a kit is split into Sampler channels, and every pad plays through the kit's
-  mixer track. Splitting and collecting kits have no menu entry or button yet.
+  mixer track.
 - The Drum Pads were checked by tests and on screen, with samples made for the purpose; not by ear.
 - A preset keeps the path of its sample, not the audio: move the file and the preset loads without it.
-- Pluck plays sharp, and more so the higher the note: measured at 48 kHz, 7 cents at C5, 10 to 20
-  around the octave above it and nearly half a semitone at C7. The [Tuner](effects.md#loudness-meter-and-tuner)
-  shows it. The demo songs written after First Light use other instruments for their melodies.
 - The Granular was opened and set for this manual without a file loaded.
 - A knob's value is shown as a plain number, in the unit its name gives.
 - The SoundFont Player was not tried with a file for this manual; it has no modulators or filters.

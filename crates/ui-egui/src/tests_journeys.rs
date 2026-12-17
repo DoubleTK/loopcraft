@@ -705,7 +705,7 @@ fn journey_5_recording_from_the_typing_keyboard() {
     // Free playing with Record off is remembered: Tools > Dump score log writes it into a new pattern.
     rig.click("transport.record");
     assert!(!rig.app().recording);
-    rig.key("F4");
+    chord(&mut rig, "ctrl", "F4");
     assert!(rig.app().session.pattern == 1 && taken(&rig).is_empty());
     for key in ["Z", "C", "B"] {
         hold(&mut rig, key, 0.5);
@@ -737,7 +737,7 @@ fn journey_6_the_keyboard_alone() {
     // A beat by keys: Ctrl+F6 goes from panel to panel, Tab walks the controls of one in the
     // order they are laid out (a row of the rack is two stops: its controls, then its steps) and
     // Enter presses the one the keyboard is on. The kick's first step, then every fourth: Ctrl+Right is a beat on.
-    let focused = |rig: &Rig, id: &str| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::new(id));
+    let focused = |rig: &Rig, id: &str| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(id));
     let mut keys = 0;
     while !focused(&rig, "panel.channelRack.tab") {
         chord(&mut rig, "ctrl", "F6");
@@ -837,7 +837,7 @@ fn journey_6_the_keyboard_alone() {
     assert!(!rig.has("menu.view.mixer"));
 
     // Transport by keys: Space plays and stops (once Escape has taken the keys back from the
-    // step that had them), L is pattern/song, F4 a new pattern, Ctrl+Z undoes it.
+    // step that had them), L is pattern/song, Ctrl+F4 a new pattern, Ctrl+Z undoes it.
     rig.key("Escape");
     rig.key("Space");
     assert!(rig.app().transport.playing);
@@ -846,7 +846,7 @@ fn journey_6_the_keyboard_alone() {
     rig.key("L");
     assert!(rig.app().session.song_mode);
     rig.key("L");
-    rig.key("F4");
+    chord(&mut rig, "ctrl", "F4");
     assert_eq!(rig.app().session.project.patterns.len(), 2);
     chord(&mut rig, "ctrl", "Z");
     assert_eq!(rig.app().session.project.patterns.len(), 1);
@@ -929,16 +929,73 @@ fn journey_6_the_keyboard_alone() {
     rig.text("Other");
     rig.key("Escape");
     assert_eq!((name(&rig).as_str(), rig.has("prompt.text")), ("Verse", false));
+    // Find next empty takes the empty pattern after the selected one, not the one before it, and
+    // asks its name: from the selector's list, and by F4. Ctrl+F4 does not ask. With no empty
+    // pattern after it, it makes one. In a list longer than the window the finds stay in reach
+    // above the lines, and a line far down is scrolled to.
+    for _ in 0..40 {
+        rig.run("pattern.add", json!({}));
+    }
+    let count = rig.app().session.project.patterns.len();
+    for _ in 0..3 {
+        rig.run("pattern.add", json!({}));
+    }
+    let full = count + 1;
+    rig.run("note.add", json!({"pattern": full, "channel": 0, "start": 0, "key": 60}));
+    let state = |rig: &Rig| (rig.has("prompt.text"), rig.app().session.pattern, rig.app().session.project.patterns.len());
+    rig.click("pattern.picker");
+    rig.click(&format!("pattern.picker.{full}"));
+    assert_eq!(rig.app().session.pattern, full);
+    rig.click("pattern.picker");
+    rig.click("pattern.picker.findNextEmpty");
+    assert_eq!(state(&rig), (true, full + 1, count + 3));
+    rig.text("Chorus");
+    rig.key("Enter");
+    assert_eq!((name(&rig).as_str(), state(&rig)), ("Chorus", (false, full + 1, count + 3)));
+    rig.run("pattern.select", json!({"pattern": full}));
+    rig.key("F4");
+    assert_eq!(state(&rig), (true, full + 1, count + 3));
+    rig.key("Escape");
+    rig.run("pattern.select", json!({"pattern": full}));
+    rig.click("pattern.picker");
+    rig.click("pattern.picker.findNextEmptyNoNaming");
+    assert_eq!(state(&rig), (false, full + 1, count + 3));
+    rig.run("pattern.select", json!({"pattern": full}));
+    chord(&mut rig, "ctrl", "F4");
+    assert_eq!(state(&rig), (false, full + 1, count + 3));
+    chord(&mut rig, "ctrl", "F4");
+    assert_eq!(state(&rig), (false, full + 2, count + 4));
+    // In the scrolled list a line let go over the finds stays where it is (the lines scrolled away
+    // under them are out of reach); let go over a line in sight, it moves there.
+    let filled = |rig: &Rig| rig.app().session.project.patterns.iter().rposition(|p| !p.notes.values().all(Vec::is_empty));
+    let in_sight = |rig: &Rig, n: usize| {
+        let (line, find) = (rig.rect(&format!("pattern.picker.{n}")), rig.rect("pattern.picker.findNextEmptyNoNaming"));
+        assert!(line.top() > find.bottom() && line.bottom() < 900.0, "line {n} at {line:?} is in sight");
+        line.center()
+    };
+    rig.click("pattern.picker");
+    let (line, find) = (in_sight(&rig, full), rig.rect("pattern.picker.findNextEmpty").center());
+    rig.drag(line, find);
+    assert_eq!(filled(&rig), Some(full));
+    rig.key("Escape");
+    rig.click("pattern.picker");
+    let (line, to) = (in_sight(&rig, full), in_sight(&rig, full - 1));
+    rig.drag(line, to);
+    assert_eq!(filled(&rig), Some(full - 1));
+    rig.key("Escape");
 
     // Save by Ctrl+S (the host's dialog names the file), New by Ctrl+N; the question about
     // unsaved work is answered by Escape (cancel).
     chord(&mut rig, "ctrl", "S");
     assert!(dir.join("picked 1.loopproj").is_file() && !rig.app().session.dirty, "{}", rig.app().status);
-    rig.key("F4");
+    let count = rig.app().session.project.patterns.len();
+    // From the last pattern Ctrl+F4 makes one: an unsaved change.
+    rig.run("pattern.select", json!({"pattern": count - 1}));
+    chord(&mut rig, "ctrl", "F4");
     chord(&mut rig, "ctrl", "N");
     assert!(rig.has("confirm.dontsave"));
     rig.key("Escape");
-    assert!(!rig.has("confirm.dontsave") && rig.app().session.project.patterns.len() == 3);
+    assert!(!rig.has("confirm.dontsave") && rig.app().session.project.patterns.len() == count + 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -189,7 +189,7 @@ impl LoopcraftApp {
                 let values: std::collections::HashMap<egui::Id, &str> = self.focus.values.iter().map(|(id, value)| (*id, value.as_str())).collect();
                 let listed = self.last_widgets.iter().enumerate().filter(|(_, (id, _))| id.starts_with(prefix)).map(|(n, (id, r))| {
                     let mut widget = json!({"id": id, "x": r.left(), "y": r.top(), "w": r.width(), "h": r.height()});
-                    if let Some(value) = values.get(&egui::Id::new(id.as_str())) {
+                    if let Some(value) = values.get(&egui::Id::unique(id.as_str())) {
                         widget["value"] = json!(value);
                     }
                     // Listed in the order they were painted, so this is a search in a sorted list.
@@ -235,6 +235,7 @@ impl LoopcraftApp {
                     delta: egui::vec2(d("dx"), d("dy")),
                     phase: egui::TouchPhase::Move,
                     modifiers: modifiers(p),
+                    source: egui::MouseWheelSource::Unknown,
                 });
                 Ok(Value::Null)
             }
@@ -305,8 +306,16 @@ impl LoopcraftApp {
             }
             if req.method == "ui.screenshot" {
                 // Answered when the frame capture arrives (see `collect_screenshots`).
-                self.shots.push((req.params.get("path").and_then(Value::as_str).unwrap_or("loopcraft.png").to_string(), req.reply));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                // Each with a capture of its own, which its callback brings.
+                let (capture, waker) = (crate::Capture::default(), ctx.clone());
+                let path = req.params.get("path").and_then(Value::as_str).unwrap_or("loopcraft.png").to_string();
+                self.shots.push((path, req.reply, capture.clone()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                    if let Ok(mut slot) = capture.lock() {
+                        *slot = Some(image);
+                    }
+                    waker.request_repaint();
+                })));
                 continue;
             }
             self.answer(&req.reply, &req.method, &req.params);
@@ -318,17 +327,22 @@ impl LoopcraftApp {
         if self.shots.is_empty() {
             return;
         }
-        let Some(image) = ctx.input(|i| i.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None })) else {
-            ctx.request_repaint();
-            return;
-        };
-        for (path, reply) in self.shots.drain(..) {
+        let mut waiting = Vec::new();
+        for (path, reply, capture) in std::mem::take(&mut self.shots) {
+            let Some(image) = capture.lock().ok().and_then(|mut slot| slot.take()) else {
+                waiting.push((path, reply, capture));
+                continue;
+            };
             let saved = image::save_buffer(&path, image.as_raw(), image.width() as u32, image.height() as u32, image::ColorType::Rgba8);
             let _ = reply.send(match saved {
                 Ok(()) => json!({"ok": true, "result": {"path": path, "width": image.width(), "height": image.height()}}),
                 Err(e) => json!({"ok": false, "error": format!("{path}: {e}")}),
             });
         }
+        if !waiting.is_empty() {
+            ctx.request_repaint();
+        }
+        self.shots = waiting;
     }
 }
 
@@ -354,6 +368,30 @@ mod tests {
 
     fn set_tempo() -> Value {
         json!({"command": "transport.tempo", "params": {"bpm": 133}})
+    }
+
+    /// Each `ui.screenshot` is answered with the capture of a frame after it came, its own: one
+    /// that comes while another waits for its capture does not take that one's, nor does a later
+    /// one find an earlier one's left over.
+    #[test]
+    fn each_screenshot_is_answered_with_its_own_capture() {
+        let mut rig = rig();
+        let dir = crate::rig::sandbox("shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = |rig: &Rig, name: &str| rig.post("ui.screenshot", json!({"path": dir.join(name).to_str().unwrap()}));
+        let first = shot(&rig, "first.png");
+        rig.frames(1);
+        let second = shot(&rig, "second.png");
+        rig.frames(1);
+        assert!(first.try_recv().is_ok_and(|reply| reply["ok"] == true), "the first has its capture");
+        assert!(second.try_recv().is_err(), "the second waits for a capture of its own");
+        rig.frames(1);
+        assert!(second.try_recv().is_ok_and(|reply| reply["ok"] == true), "the second has its capture");
+        let third = shot(&rig, "third.png");
+        rig.frames(1);
+        assert!(third.try_recv().is_err(), "the third takes nothing left over");
+        rig.frames(1);
+        assert!(third.try_recv().is_ok_and(|reply| reply["ok"] == true), "the third has its capture");
     }
 
     #[test]

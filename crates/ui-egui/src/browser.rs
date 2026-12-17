@@ -1,7 +1,7 @@
 //! The browser: tabs and a search field over a tree of the current project, the plugin database
 //! and the user's folders. Rows are bare lettering with a small icon; the row under the pointer
 //! lights up. Clicking a folder opens or closes it, an instrument adds a channel, an effect goes
-//! onto the selected mixer track, an audio file is auditioned (and loaded on a double-click).
+//! onto the selected mixer track, an audio or MIDI file is auditioned (and loaded on a double-click).
 //! With the pointer over the browser the arrow keys walk the rows and Enter loads. Audio files,
 //! SoundFonts, plugins, patterns and automation clips can be dragged out, onto the channel rack, the
 //! playlist, the piano roll or a mixer track: [`DragPayload`]'s methods here say what a drop does where.
@@ -220,7 +220,7 @@ struct State {
 
 impl State {
     fn id() -> egui::Id {
-        egui::Id::new("browser.state")
+        egui::Id::unique("browser.state")
     }
 }
 
@@ -839,7 +839,7 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bo
         Kind::File(_, kind) => {
             let own: &[&str] = match kind.as_str() {
                 "audio" => &["Preview", "Load into selected channel", "Add as new channel"],
-                "midi" => &["Import"],
+                "midi" => &["Preview", "Import"],
                 "soundfont" => &["Add as new channel"],
                 _ => &["Open"],
             };
@@ -917,9 +917,13 @@ fn list(app: &mut LoopcraftApp, path: &str) {
     };
 }
 
-/// Auditions an audio file and keeps what its decode said about it for the hint bar.
+/// Auditions an audio or MIDI file and keeps what it said about itself for the hint bar: a MIDI
+/// file what it holds (tracks, notes, length, tempo), an audio file its decode.
 fn preview(app: &mut LoopcraftApp, st: &mut State, path: &str) {
     st.info = app.exec("browser.preview", json!({"path": path})).map(|info| {
+        if let Some(summary) = info["summary"].as_str() {
+            return (path.to_string(), summary.to_string());
+        }
         let channels = match info["channels"].as_u64() {
             Some(1) => "mono".to_string(),
             Some(2) => "stereo".to_string(),
@@ -932,9 +936,7 @@ fn preview(app: &mut LoopcraftApp, st: &mut State, path: &str) {
 fn file(app: &mut LoopcraftApp, st: &mut State, path: &str, kind: &str, act: Act) {
     match act {
         Act::Open | Act::Menu("Add as new channel" | "Import" | "Open") => {
-            if kind == "audio" {
-                app.exec("browser.stopPreview", json!({}));
-            }
+            app.exec("browser.stopPreview", json!({}));
             app.open_file(path, kind);
         }
         Act::Menu("Load into selected channel") => {
@@ -945,11 +947,7 @@ fn file(app: &mut LoopcraftApp, st: &mut State, path: &str, kind: &str, act: Act
                 app.status = format!("{REVEAL}: {e}");
             }
         }
-        Act::Arrive | Act::Click | Act::Menu(_) if kind == "audio" => preview(app, st, path),
-        // A MIDI file says what it holds: tracks, notes, length, tempo.
-        Act::Arrive | Act::Click | Act::Menu(_) if kind == "midi" => {
-            st.info = app.exec("file.midiInfo", json!({"path": path})).map(|info| (path.to_string(), info["summary"].as_str().unwrap_or_default().to_string()));
-        }
+        Act::Arrive | Act::Click | Act::Menu(_) if kind == "audio" || kind == "midi" => preview(app, st, path),
         _ => {}
     }
 }
@@ -1016,7 +1014,7 @@ fn apply(app: &mut LoopcraftApp, st: &mut State, node: &Node, act: Act) {
 /// The search field, in the well `well` of the footer: typing narrows the tree, Esc or the cross
 /// clears it. Returns whether it has the keyboard.
 fn search(app: &mut LoopcraftApp, ui: &mut Ui, well: Rect, st: &mut State, hovered: bool) -> bool {
-    let id = egui::Id::new("browser.search");
+    let id = egui::Id::unique("browser.search");
     let p = ui.painter().clone();
     widgets::sunken(&p, well, 1.0, t::INSET_DARK());
 
@@ -1300,7 +1298,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     if widgets::bare_button(app, ui, "browser.find", find, widgets::Icon::Search, false, t::TEXT_DIM(), &widgets::shortcut_hint("Search", "tools.browserFind"))
         .clicked()
     {
-        ui.memory_mut(|m| m.request_focus(egui::Id::new("browser.search")));
+        ui.memory_mut(|m| m.request_focus(egui::Id::unique("browser.search")));
     }
     let favorites = library::favorites();
     let nodes = tree(app, &mut st, &favorites);
@@ -1359,6 +1357,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
             }
         }
     });
+    let selection = act.and_then(|(i, _)| nodes.get(i)).filter(|node| node.id != st.selected).or(selected.filter(|_| went_back));
+    if selection.is_some_and(|node| matches!(node.kind, Kind::File(..))) {
+        app.exec("browser.stopPreview", json!({}));
+        st.info = None;
+    }
     if let Some((i, act)) = act
         && let Some(node) = nodes.get(i)
     {

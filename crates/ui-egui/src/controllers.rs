@@ -71,7 +71,7 @@ fn spans(project: &Project, song: bool, pattern: usize) -> Vec<Span> {
         }
     };
     if song {
-        for clip in project.clips.iter().filter(|c| !c.muted && !project.tracks.get(c.track).is_some_and(|track| track.muted)) {
+        for clip in project.clips.iter().filter(|c| !c.muted && project.track_audible(c.track)) {
             if let ClipSource::Pattern { index } = clip.source {
                 lay(index, f64::from(clip.start) - f64::from(clip.offset), (f64::from(clip.start), f64::from(clip.end())));
             }
@@ -254,7 +254,7 @@ fn window(
     frame: egui::Frame,
     body: impl FnOnce(&mut LoopcraftApp, &mut Ui),
 ) -> bool {
-    widgets::window(app, ctx, egui::Id::new(("controllers", title)), title, at, workspace, frame, body)
+    widgets::window(app, ctx, egui::Id::unique(("controllers", title)), title, at, workspace, frame, body)
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
@@ -541,6 +541,17 @@ mod tests {
         sent.1.borrow_mut().1 += frames as f64 / 48_000.0;
         app.transport = Transport { playing, tick };
         app.midi_output();
+    }
+
+    #[test]
+    fn the_midi_output_leaves_out_a_muted_groups_tracks_as_a_muted_tracks() {
+        let mut s = Session::default();
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 2, "start": 0})).unwrap();
+        s.execute("playlist.groupTracks", &json!({"from": 1, "to": 2})).unwrap();
+        assert!(!super::spans(&s.project, true, 0).is_empty());
+        s.execute("playlist.trackGroup", &json!({"group": 1, "muted": true})).unwrap();
+        assert!(super::spans(&s.project, true, 0).is_empty());
     }
 
     #[test]
