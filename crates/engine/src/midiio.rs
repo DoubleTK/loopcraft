@@ -1556,18 +1556,30 @@ fn tempo_map(project: &Project, song: bool) -> Vec<midi::Tempo> {
 
 /// The file of the song (or of pattern `pattern`, or of its channel `only`): see the module documentation for what is in it.
 fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, single: bool, expand: bool, r: &mut Report) -> midi::Smf {
-    // (pattern, first tick taken, one past the last tick taken, shift into song time)
-    let spans: Vec<(usize, u32, u32, i64)> = if song {
+    // (pattern, first tick taken, one past the last tick taken, shift into song time, clip)
+    let mut spans: Vec<(usize, u32, u32, i64, Option<&Clip>)> = if song {
         let clips = project.clips.iter().filter(|c| plays(project, c));
         clips
             .filter_map(|c| match c.source {
-                ClipSource::Pattern { index } => Some((index, c.offset, c.offset.saturating_add(c.len), i64::from(c.start) - i64::from(c.offset))),
+                ClipSource::Pattern { index } => Some((index, c.offset, c.offset.saturating_add(c.len), i64::from(c.start) - i64::from(c.offset), Some(c))),
                 _ => None,
             })
             .collect()
     } else {
-        vec![(pattern, 0, u32::MAX, 0)]
+        vec![(pattern, 0, u32::MAX, 0, None)]
     };
+    // As playback does, a clip that starts inside a note plays what is left of it, unless the
+    // piece of the same placement right before it played the note (from its start or carried on).
+    let resumes = expand && project.play_cut_notes;
+    if resumes {
+        // In song order, so each piece finds what the one before it played.
+        spans.sort_by_key(|&(_, from, _, shift, _)| i64::from(from) + shift);
+    }
+    // Where the pieces that played each written note start and end, and the song tick its
+    // note-off falls on, by (pattern, channel id, instrument id, note start, written note (none
+    // for an arpeggio's chord, which any of its keys leads), placement origin, track): one entry
+    // for each aligned copy that plays it.
+    let mut playing: BTreeMap<(usize, u32, u32, u32, Option<usize>, i64, usize), Vec<(u32, u32, f64)>> = BTreeMap::new();
     let score = only.is_some() && !expand;
     // A drum score carries piano-roll keys. Channel ten would make a kit interpret them as GM pieces.
     let midi_channels: Vec<u8> =
@@ -1576,15 +1588,17 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     // Swing delays every second sixteenth by up to a third of a step, as playback does.
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
     let (mut events, mut chord) = (Vec::with_capacity(channel::MAX_EVENTS), Vec::new());
-    for &(pattern, from, to, shift) in &spans {
-        let Some(pattern) = project.patterns.get(pattern) else { continue };
+    for &(index, from, to, shift, clip) in &spans {
+        let resume = clip.is_some_and(|c| resumes && c.offset > 0);
+        let Some(pattern) = project.patterns.get(index) else { continue };
         for (id, written) in &pattern.notes {
             let Some((ch, live)) = project.channels.iter().enumerate().find(|(_, c)| c.id == *id) else { continue };
             if only.is_some_and(|only| only != ch) || expand && !project.channel_audible(ch) {
                 continue;
             }
             let sounds = |n: &&Note| !n.muted && !n.slide;
-            for n in written {
+            let grouped = live.settings.arp() != 0;
+            for (i, n) in written.iter().enumerate() {
                 let at = if expand {
                     // The channel's time shift is in milliseconds: so many ticks at the tempo there.
                     let tempo = if song { tempo_at(project, (shift + i64::from(n.start)) as f64) } else { f64::from(project.tempo) };
@@ -1592,9 +1606,12 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 } else {
                     f64::from(n.start)
                 };
-                if at < f64::from(from) || at >= f64::from(to) {
+                // The ticks of a note cut by its clip's start that have already gone by.
+                let into = f64::from(from) - at;
+                if at >= f64::from(to) || (into > 0.0 && (!resume || !sounds(&n))) {
                     continue;
                 }
+                let (at, into) = (at.max(f64::from(from)), into.max(0.0));
                 if !sounds(&n) {
                     r.lost(if n.muted { "muted notes" } else { "slide notes" }, 1);
                     continue;
@@ -1605,17 +1622,6 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 r.lost("note releases", usize::from(n.release != 0.0));
                 events.clear();
                 if expand {
-                    chord.clear();
-                    if live.settings.arp() != 0 {
-                        // A chord is one arpeggio: its first note plays it, over the keys that start with it.
-                        let mut together = written.iter().filter(sounds).filter(|m| m.start == n.start);
-                        if together.next().is_some_and(|first| !std::ptr::eq(first, n)) {
-                            continue;
-                        }
-                        // (A MIDI file has no note filter: the tones are their keys.)
-                        chord.extend(std::iter::once(n).chain(together).take(16).map(|m| Tone::of(m.key)));
-                        Tone::order(&mut chord);
-                    }
                     let seed = n.start.wrapping_mul(131).wrapping_add(*id);
                     let played = Played {
                         key: n.key,
@@ -1629,7 +1635,46 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                         seed,
                         porta: false,
                     };
-                    channel::expand(&project.channels, ch, &played, &chord, &mut events);
+                    // A chord is one arpeggio: its first note still held plays it, on each instrument.
+                    // (A MIDI file has no note filter: the tones are their keys.)
+                    let tone = |m: &Note| Tone::of(m.key);
+                    channel::written(&project.channels, ch, (written, n), into, &mut chord, tone, |at_rack, instrument, chord, len| {
+                        let Some(c) = clip.filter(|_| resumes) else {
+                            channel::own(instrument, at_rack, &played, chord, len, &mut events);
+                            return;
+                        };
+                        // Each instrument carries on what it played in the piece just before, while that still sounds.
+                        let key = (index, *id, instrument.id, n.start, (!grouped).then_some(i), shift, c.track);
+                        // A placement that still plays past the cut from where that piece started
+                        // is another copy, stacked over it: this piece starts its own note.
+                        let stacked = |start: u32| {
+                            project.clips.iter().any(|p| {
+                                p.track == c.track
+                                    && p.start == start
+                                    && p.source == c.source
+                                    && i64::from(p.start) - i64::from(p.offset) == shift
+                                    && p.end() > c.start
+                                    && plays(project, p)
+                            })
+                        };
+                        let pieces = playing.entry(key).or_default();
+                        // Each aligned copy's piece carries one note on: a match is used up.
+                        let carried = (into > 0.0)
+                            .then(|| pieces.iter().position(|&(start, end, off)| end == c.start && off > f64::from(c.start) && !stacked(start)))
+                            .flatten();
+                        let off = match carried {
+                            Some(k) => pieces.swap_remove(k).2,
+                            None => {
+                                let before = events.len();
+                                channel::own(instrument, at_rack, &played, chord, len, &mut events);
+                                if events.len() == before {
+                                    return;
+                                }
+                                shift as f64 + at + len
+                            }
+                        };
+                        pieces.push((c.start, c.end(), off));
+                    });
                 } else {
                     events.push(Event {
                         channel: ch,

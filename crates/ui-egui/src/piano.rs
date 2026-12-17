@@ -175,6 +175,8 @@ enum Pick {
     Props,
     ExportMidi,
     SelectAll,
+    /// The extra notes of exact stacks, as `note.stacked` finds them.
+    Stacked,
     Invert,
 }
 
@@ -664,7 +666,11 @@ fn tool_items(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
         pick = Some(Pick::Props);
     }
     ui.separator();
-    for (id, label, picked) in [("selectAll", "Select all (Ctrl+A)", Pick::SelectAll), ("invertSelection", "Invert selection (Ctrl+I)", Pick::Invert)] {
+    for (id, label, picked) in [
+        ("selectAll", "Select all (Ctrl+A)", Pick::SelectAll),
+        ("selectStacked", "Select stacked duplicates", Pick::Stacked),
+        ("invertSelection", "Invert selection (Ctrl+I)", Pick::Invert),
+    ] {
         if menu_item(app, ui, id, label) {
             pick = Some(picked);
         }
@@ -1098,6 +1104,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         app.piano.selected_in = (channel, pattern);
     }
     app.piano.selected.retain(|i| *i < notes.len());
+    // Looked up once per note drawn: a set keeps a large selection from making each frame quadratic.
+    let chosen: std::collections::HashSet<usize> = app.piano.selected.iter().copied().collect();
     let color = t::rgb_of(ch.color).gamma_multiply(1.35);
     let v = p.with_clip_rect(lane);
     v.rect_filled(lane, 0.0, t::INSET());
@@ -1122,7 +1130,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let name = || crate::pads::key_pad(&ch.plugin, n.key).unwrap_or_else(|| key_name(n.key));
         focus::item(app, ui, egui::Id::unique(("piano.note", i)), nr.intersect(grid), || {
             let porta = if n.porta { ", portamento" } else { "" };
-            (format!("{}, {}{porta}", name(), focus::place(n.start, n.len, project.bar_ticks())), app.piano.selected.contains(&i))
+            (format!("{}, {}{porta}", name(), focus::place(n.start, n.len, project.bar_ticks())), chosen.contains(&i))
         });
         if resize_group.contains(&i) {
             g.rect_stroke(nr, 3.0, line(color.gamma_multiply(0.4)), egui::StrokeKind::Inside);
@@ -1138,7 +1146,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         } else {
             widgets::raised(&g, nr, 3.0, fill, false);
         }
-        if app.piano.selected.contains(&i) {
+        if chosen.contains(&i) {
             g.rect_stroke(nr, 3.0, Stroke::new(1.5, egui::Color32::WHITE), egui::StrokeKind::Inside);
         }
         let inside = g.with_clip_rect(nr.intersect(grid));
@@ -1819,6 +1827,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         Some(Pick::Props) => open_props(app, notes),
         // With a time selection, all is all of it.
         Some(Pick::SelectAll) => app.piano.selected = set.range.map_or_else(|| (0..notes.len()).collect(), |range| in_range(notes, range)),
+        Some(Pick::Stacked) => app.piano.selected = app.exec("note.stacked", json!({})).map(|found| indexes_of(&found)).unwrap_or_default(),
         Some(Pick::Invert) => app.piano.selected = (0..notes.len()).filter(|i| !app.piano.selected.contains(i)).collect(),
         None => {}
     }
@@ -2770,6 +2779,39 @@ mod tests {
         assert!(h.state().piano.selected.is_empty());
         press(&mut h, Modifiers::NONE, Key::Delete);
         assert_eq!(notes(&h), [(96, 24, 72)]);
+    }
+
+    #[test]
+    fn stacked_duplicates_select_all_but_one_of_each_exact_stack() {
+        let mut h = harness();
+        for (len, key) in [(96, 60), (96, 60), (48, 60), (96, 64), (96, 60)] {
+            h.state_mut().exec("note.add", json!({"start": 96, "len": len, "key": key}));
+        }
+        let before = notes(&h);
+        h.run_steps(2);
+        click(&mut h, "piano.tools");
+        click_tool(&mut h, "Select stacked duplicates");
+        assert_eq!(h.state().piano.selected, [1, 4]);
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!(notes(&h), [(96, 96, 60), (96, 48, 60), (96, 96, 64)]);
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(notes(&h), before);
+    }
+
+    #[test]
+    fn a_large_stack_selected_still_draws_and_deletes() {
+        let mut h = harness();
+        h.state_mut().exec("note.add", json!({"start": 96, "len": 96, "key": 60}));
+        // Doubled in place eleven times: one stack of 2048 notes in sight.
+        for _ in 0..11 {
+            h.state_mut().exec("note.duplicate", json!({"offset": 0}));
+        }
+        h.run_steps(2);
+        click(&mut h, "piano.tools");
+        click_tool(&mut h, "Select stacked duplicates");
+        assert_eq!(h.state().piano.selected, (1..2048).collect::<Vec<_>>());
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!(notes(&h), [(96, 96, 60)]);
     }
 
     #[test]

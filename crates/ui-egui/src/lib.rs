@@ -1740,8 +1740,11 @@ impl LoopcraftApp {
             return;
         }
         for (channel, mut note) in std::mem::take(&mut self.next_lap) {
-            if let Some(from) = from {
-                note["start"] = json!(from);
+            // A live step lands on the new lap's start, struck where the playhead is now; with no
+            // next lap (a stop or a seek) the playhead never reaches it in this playback.
+            match from {
+                Some(from) => (note["start"], note["struck"]) = (json!(from), json!(self.transport.tick.max(from))),
+                None => _ = note.as_object_mut().map(|note| note.remove("live")),
             }
             self.record_on_channel(&channel, note);
         }
@@ -1762,8 +1765,9 @@ impl LoopcraftApp {
         let begin = snap(start as f32 + grid as f32 / 2.0, grid);
         let len = snap((end - start) as f32 + grid as f32 / 2.0, grid).max(grid);
         let mut note = json!({"start": begin, "key": key, "len": len, "vel": vel});
+        // Written as its key sounds it: the step it makes does not start again as the playhead reaches it.
         if steps {
-            note["start"] = json!(start);
+            (note["start"], note["live"]) = (json!(start), json!(true));
         }
         if self.session.song_mode
             && let Some((next, boundary)) = self.session.with_renderer(|r| r.song_recording_boundary())
@@ -1776,10 +1780,6 @@ impl LoopcraftApp {
                 self.next_lap.push((channel, note));
                 return;
             }
-        }
-        // Written as its key sounds it: the step it makes does not start again as the playhead reaches it.
-        if steps {
-            note["live"] = json!(true);
         }
         self.record_on_channel(&channel, note);
     }
@@ -2013,7 +2013,8 @@ impl LoopcraftApp {
         });
         // The song passed a record marker: recording starts there.
         if record && !self.session.live.armed {
-            self.exec("transport.record", json!({"on": true}));
+            // Only arms: a stop marker may have stopped the song since, and it stays stopped.
+            self.exec("transport.record", json!({"on": true, "play": false}));
         }
         let playing = self.heard.playing;
         self.transport = Transport { playing, tick: self.heard.tick };
@@ -2307,7 +2308,8 @@ impl LoopcraftApp {
         let lead = match self.lead {
             LeadIn::None => "",
             LeadIn::Count => "Counting in: recording starts after one bar",
-            LeadIn::Input => "Waiting for input: the first note or sound starts recording",
+            LeadIn::Input if self.recording => "Waiting for input: the first note or sound starts recording",
+            LeadIn::Input => "Waiting for input: the first note starts playback",
         };
         let (text, color) = if !self.status.is_empty() {
             (self.status.clone(), t::RECORD())
@@ -2453,7 +2455,7 @@ impl LoopcraftApp {
         if row.group(&p, "metronome") {
             for (id, glyph, label) in [
                 ("options.metronome", Icon::Metronome, "Metronome"),
-                ("options.startOnInput", Icon::Hourglass, "Start on input: recording waits for the first note or sound"),
+                ("options.startOnInput", Icon::Hourglass, "Start on input: Play waits for the first note (or, recording, a sound)"),
                 ("options.precount", Icon::Stopwatch, "Recording precount: a bar is counted in before recording"),
                 ("options.blendNotes", Icon::Blend, "Blend recorded notes: a new take adds to the notes already there"),
                 ("options.loopRecord", Icon::Loop, "Loop record: the pattern keeps looping while recording"),
@@ -3391,14 +3393,28 @@ mod tests {
 
     /// The audio device plays `frames`, and the next frame of the app begins: it sees the
     /// transport and Record as the session has them, and follows the recording pass.
-    fn advance(app: &mut LoopcraftApp, frames: usize) {
-        let (playing, tick, lead, movement) = app.session.with_renderer(|r| {
-            r.render(&mut vec![0.0; frames * 2]);
-            (r.playing, r.pos_ticks(), r.leading(), r.take_recording_move())
+    /// Renders `frames` and returns their peak.
+    fn advance(app: &mut LoopcraftApp, frames: usize) -> f32 {
+        let (playing, tick, lead, movement, peak) = app.session.with_renderer(|r| {
+            let mut out = vec![0.0; frames * 2];
+            r.render(&mut out);
+            (r.playing, r.pos_ticks(), r.leading(), r.take_recording_move(), out.iter().fold(0.0f32, |m, s| m.max(s.abs())))
         });
         app.recording_move = movement;
         (app.transport, app.lead, app.recording) = (Transport { playing, tick }, lead, app.session.live.armed);
         app.record_pass();
+        peak
+    }
+
+    /// Advances `ticks` ticks (of 250 audio frames each): whether a voice started in any of them.
+    fn starts(app: &mut LoopcraftApp, ticks: usize) -> bool {
+        let mut rose = false;
+        for _ in 0..ticks {
+            let before = app.session.with_renderer(|r| r.voice_count());
+            advance(app, 250);
+            rose |= app.session.with_renderer(|r| r.voice_count()) > before;
+        }
+        rose
     }
 
     /// (start, key, len) of the first channel's notes in the first pattern, in order.
@@ -3546,6 +3562,19 @@ mod tests {
     fn start_on_input_waits_for_the_first_note_or_sound() {
         let (mut app, dir) = app("start-on-input");
         app.exec("options.startOnInput", json!({}));
+
+        // Unarmed, the first note starts playback and sounds, and the pattern gains nothing.
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 48000);
+        assert!(app.transport.playing && app.transport.tick == 0.0 && app.lead == LeadIn::Input && !app.rolling(), "Play waits unarmed");
+        app.play(60, true, None);
+        let peak = advance(&mut app, 12000);
+        assert!(app.rolling() && app.transport.tick == 48.0 && peak > 0.0, "the note starts the song and sounds: {peak}");
+        app.play(60, false, None);
+        assert!(notes(&app).is_empty());
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+
         app.exec("transport.record", json!({}));
         app.exec("transport.play", json!({}));
         advance(&mut app, 48000);
@@ -3557,6 +3586,16 @@ mod tests {
         assert!(app.rolling() && app.transport.tick == 48.0);
         app.play(60, false, None);
         assert_eq!(notes(&app), [(0, 60, 48)]);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+
+        // Play and a tap whose press and release all arrive in one frame: the tap is recorded too.
+        assert!(!app.transport.playing);
+        app.exec("transport.play", json!({}));
+        app.play(62, true, None);
+        app.play(62, false, None);
+        advance(&mut app, 12000);
+        assert!(app.rolling() && notes(&app).iter().any(|n| n.0 == 0 && n.1 == 62), "{:?}", notes(&app));
         app.exec("transport.stop", json!({}));
         advance(&mut app, 0);
 
@@ -3584,6 +3623,50 @@ mod tests {
         // The ramp reaches the threshold at its 25th frame.
         assert_eq!(app.session.sample(&take.plugin.sample).unwrap().frames(), 480 - 25);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_can_start_a_take_and_stop_can_disarm_it() {
+        let (mut app, _) = app("record-plays");
+        app.exec("options.playOnRecord", json!({"on": true}));
+        for (disarms, key) in [(true, 60), (false, 64)] {
+            app.exec("options.disarmOnStop", json!({"on": disarms}));
+            app.exec("transport.record", json!({}));
+            advance(&mut app, 0);
+            assert!(app.rolling() && !app.session.song_mode, "Record started the pattern");
+            app.play(key, true, None);
+            advance(&mut app, 12000);
+            app.play(key, false, None);
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            assert_eq!((app.session.live.armed, app.recording), (!disarms, !disarms), "disarm on stop: {disarms}");
+            app.exec("transport.record", json!({"on": false}));
+        }
+        assert_eq!(notes(&app), [(0, 60, 48), (0, 64, 48)], "both phrases are in the selected pattern");
+    }
+
+    #[test]
+    fn a_record_marker_passed_before_a_stop_marker_leaves_the_song_stopped() {
+        let (mut app, _) = app("record-marker");
+        app.exec("options.playOnRecord", json!({"on": true}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("playlist.addClip", json!({"start": 0}));
+        app.exec("marker.add", json!({"tick": 96, "kind": "record"}));
+        app.exec("marker.add", json!({"tick": 192, "kind": "stop"}));
+        app.exec("transport.play", json!({}));
+        // Both markers pass before the interface's next frame: one bar is 96000 frames.
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 96000 * 2]));
+        app.begin_frame(&egui::Context::default());
+        assert!(app.session.live.armed && !app.session.with_renderer(|r| r.playing), "the marker armed Record and the song stayed stopped");
+
+        // A Stop that disarms, between the marker and the next frame, keeps Record off.
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("options.disarmOnStop", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 36000 * 2]));
+        app.exec("transport.stop", json!({}));
+        app.begin_frame(&egui::Context::default());
+        assert!(!app.session.live.armed && !app.recording, "Stop disarmed Record and the passed marker did not arm it again");
     }
 
     #[test]
@@ -3673,24 +3756,95 @@ mod tests {
         app.exec("options.recordSteps", json!({"on": true}));
         app.exec("transport.record", json!({}));
         app.exec("transport.play", json!({}));
-        // `ticks` frames of a tick (250 audio frames) each: whether a voice started in any of them.
-        let started = |app: &mut LoopcraftApp, ticks: usize| {
-            let mut rose = false;
-            for _ in 0..ticks {
-                let before = app.session.with_renderer(|r| r.voice_count());
-                advance(app, 250);
-                rose |= app.session.with_renderer(|r| r.voice_count()) > before;
-            }
-            rose
-        };
         advance(&mut app, 0);
         advance(&mut app, 250 * 382);
         app.play(38, true, Some(0.5));
         assert_eq!(notes(&app), [(0, 38, STEP)], "two ticks before the end: the first step");
-        assert!(!started(&mut app, 12), "the wrap starts no second voice");
+        assert!(!starts(&mut app, 12), "the wrap starts no second voice");
         app.play(38, false, None);
         advance(&mut app, 250 * 366);
-        assert!(started(&mut app, 12), "a lap later it plays");
+        assert!(starts(&mut app, 12), "a lap later it plays");
+
+        // Blend off: the step is a note of the lap it was written for, so stopping early in that lap keeps it.
+        app.exec("transport.stop", json!({}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        advance(&mut app, 250 * 382);
+        app.play(40, true, Some(0.5));
+        app.play(40, false, None);
+        advance(&mut app, 250 * 8);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(notes(&app), [(0, 40, STEP)]);
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 250 * 372);
+        assert!(starts(&mut app, 24), "replayed, it plays on every lap");
+    }
+
+    #[test]
+    fn a_live_step_queued_for_a_song_loop_sounds_once_and_plays_on_the_next_lap() {
+        let (mut app, _) = app("record-steps-song-loop");
+        // A channel that plays 50 ms late: at 120 BPM, about ten ticks.
+        app.exec("channel.settings", json!({"channel": 0, "offset": 50}));
+        app.exec("options.recordSteps", json!({"on": true}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("playlist.addClip", json!({"start": 0}));
+        app.exec("transport.loop", json!({"start": 0, "end": 384}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        advance(&mut app, 250 * 382);
+        app.play(38, true, Some(0.5));
+        assert!(notes(&app).is_empty(), "written when the loop goes round");
+        advance(&mut app, 250 * 4);
+        assert_eq!(notes(&app), [(0, 38, STEP)]);
+        assert!(!starts(&mut app, 24), "the step's late start does not sound the key again");
+        app.play(38, false, None);
+        advance(&mut app, 250 * (384 - 26 - 6));
+        assert!(starts(&mut app, 24), "the next lap plays it");
+    }
+
+    #[test]
+    fn a_live_step_stays_where_song_playback_reaches() {
+        // A clip that plays the pattern from its sixth tick, under a loop over its last three beats
+        // or an End marker: the strike is a step the loop or the song still plays, and a step the
+        // playhead does not reach stays.
+        for looping in [true, false] {
+            let (mut app, _) = app("record-steps-song-interval");
+            app.exec("channel.step", json!({"channel": 0, "step": 4}));
+            app.exec("options.recordSteps", json!({"on": true}));
+            app.exec("transport.mode", json!({"mode": "song"}));
+            app.exec("playlist.addClip", json!({"start": 0}));
+            let (offset, from, strike) = if looping { (6, 96, 380) } else { (18, 330, 364) };
+            app.exec("playlist.setClip", json!({"clip": 0, "offset": offset}));
+            if looping {
+                app.exec("transport.loop", json!({"start": 96, "end": 384}));
+            } else {
+                app.exec("marker.add", json!({"tick": 366, "kind": "end"}));
+                app.session.with_renderer(|r| r.looping = false);
+            }
+            app.exec("transport.record", json!({}));
+            app.exec("transport.seek", json!({"tick": from}));
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 0);
+            advance(&mut app, 250 * (strike - from) as usize);
+            app.play(38, true, Some(0.5));
+            app.play(38, false, None);
+            advance(&mut app, 250 * 6);
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            // Looping, it goes round to the loop's start: the step there is the pattern's sixth (song tick 114).
+            // Up to the End marker at 366, the last step the song plays is the pattern's sixteenth (song tick 342).
+            let step = if looping { 5 * STEP } else { 15 * STEP };
+            assert_eq!(notes(&app), [(4 * STEP, loopcraft_project::ROOT_KEY, STEP), (step, 38, STEP)], "looping {looping}");
+            app.exec("transport.record", json!({"on": false}));
+            app.exec("transport.seek", json!({"tick": step - offset - 12}));
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 0);
+            assert!(starts(&mut app, 18), "replayed, it plays (looping {looping})");
+        }
     }
 
     #[test]
@@ -4184,6 +4338,8 @@ mod tests {
         assert_eq!(app.session.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [2 * bar]);
 
         app.exec("transport.record", json!({"on": false}));
+        // Unarmed, Start on input would hold Play again: the replay is to start at once.
+        app.exec("options.startOnInput", json!({"on": false}));
         app.exec("transport.seek", json!({"tick": 2 * bar}));
         app.exec("transport.play", json!({}));
         let mut out = vec![0.0; 2 * 6000];
