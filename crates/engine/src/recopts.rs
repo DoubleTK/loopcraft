@@ -502,6 +502,10 @@ mod tests {
         assert_eq!(takes(&mut s), [bar(5.0); 2], "every take starts where the ruler was clicked");
         run(&mut s, "transport.seek", json!({"tick": bar(3.0)}));
         assert_eq!(takes(&mut s), [bar(3.0); 2], "the latest seek wins");
+        // A jump to a marker sets it as a click on the marker does.
+        run(&mut s, "marker.add", json!({"tick": 1152}));
+        run(&mut s, "transport.toMarker", json!({"delta": 1}));
+        assert_eq!(takes(&mut s), [bar(4.0); 2]);
 
         // Switching mode forgets it, and so does turning the switch off.
         run(&mut s, "transport.mode", json!({"mode": "pattern"}));
