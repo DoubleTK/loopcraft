@@ -46,6 +46,8 @@ goes into the user data folder instead, so save early.
   is kept there too, so an earlier unsaved state can still be opened after later edits.
   **Options ▸ File settings** shows the folder, sets how many are kept for each project (ten unless
   you change it) and lists them, newest first; click one to open it as a new, unsaved project.
+  Projects of the same name in different folders each keep their own, and only backups LoopCraft
+  made are ever removed: other files in the folder are left alone.
 - **Recovery copy.** While a project has unsaved changes, a copy is written to the user data folder
   every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
   removes it. If it is still there at the next start, LoopCraft offers to recover it.

@@ -4,9 +4,10 @@
 //! the windows that show them are one field of [`crate::View`].
 //!
 //! A backup is the project file as it was before a save replaced it, or a recovery copy autosave
-//! wrote of a project that has a file, copied to the backup folder under the project's name and the
-//! time that version was written. The engine has no clock: the time is the copied file's own
-//! modification time, as the file system reports it.
+//! wrote of a project that has a file, kept in the backup folder under the project's name, the time
+//! that version was written and a key for the project file's full path. The engine has no clock:
+//! the time is the written file's own modification time, as the file system reports it. Only
+//! files named with a project's key count against its limit, so nothing else is ever removed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -233,6 +234,13 @@ pub struct Backup {
     pub project: String,
     /// When that version was saved (UTC), as in the file name.
     pub saved: String,
+    /// The project file's key ([`key`]) in the name of a backup LoopCraft made; only these are
+    /// ever dropped. Files named without one (or older backups) are listed, never removed.
+    #[serde(skip)]
+    key: Option<String>,
+    /// Which of the versions written in the same second this is: later ones count up.
+    #[serde(skip)]
+    seq: u32,
 }
 
 /// `secs` since 1970 as `YYYY-MM-DD HH-MM-SS` (UTC): sorts by time, and is a file name everywhere.
@@ -250,39 +258,83 @@ fn stamp(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}-{:02}-{:02}", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
-/// The backup a file name stands for: `<project> <stamp>.loopproj`.
+/// The backup a file name stands for: `<project> <stamp> <key>[-<seq>].loopproj` as LoopCraft
+/// names them, or `<project> <stamp>.loopproj` as earlier versions did.
 fn parse(name: &str) -> Option<Backup> {
     let stem = name.strip_suffix(PROJECT_EXTENSION)?.strip_suffix('.')?;
+    let tagged = stem.rsplit_once(' ').and_then(|(rest, tag)| {
+        let (key, seq) = tag.split_once('-').unwrap_or((tag, "0"));
+        let hex = key.len() == 8 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        Some((rest, key.to_string(), seq.parse::<u32>().ok().filter(|_| hex && seq.bytes().all(|b| b.is_ascii_digit()))?))
+    });
+    let (stem, key, seq) = match tagged {
+        Some((rest, key, seq)) => (rest, Some(key), seq),
+        None => (stem, None, 0),
+    };
     let at = stem.len().checked_sub(STAMP)?;
     let (project, saved) = (stem.get(..at)?.strip_suffix(' ')?, stem.get(at..)?);
     let stamped = saved.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b' ');
-    stamped.then(|| Backup { name: name.to_string(), project: project.to_string(), saved: saved.to_string() })
+    stamped.then(|| Backup { name: name.to_string(), project: project.to_string(), saved: saved.to_string(), key, seq })
 }
 
 /// The backups in the backup folder, newest first.
 pub fn backups() -> Vec<Backup> {
     let Some(entries) = backup_folder().and_then(|dir| std::fs::read_dir(dir).ok()) else { return Vec::new() };
     let mut found: Vec<Backup> = entries.flatten().take(MAX_LISTED).filter_map(|e| parse(&e.file_name().to_string_lossy())).collect();
-    found.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.project.cmp(&b.project)));
+    found.sort_by(|a, b| b.saved.cmp(&a.saved).then(b.seq.cmp(&a.seq)).then_with(|| a.project.cmp(&b.project)));
     found
 }
 
-/// Copies `from` (if there is such a file) to the backup folder as a backup of the project file at
-/// `path`, stamped with `from`'s modification time, and drops the project's oldest backups beyond
-/// the number kept. Saves copy the file they replace; autosave copies its recovery copy of a named
-/// project, a timed backup.
-pub(crate) fn copy_aside(path: &str, from: &Path) -> std::result::Result<Option<String>, String> {
+/// What tells a project file's backups from those of another file of the same name: its full
+/// path, hashed.
+fn key(path: &str) -> String {
+    let full = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+    format!("{:08x}", loopcraft_audiofile::zip::crc32(full.to_string_lossy().as_bytes()))
+}
+
+/// When the file at `path` was last written, in seconds since 1970 (0 if the file system cannot tell).
+pub(crate) fn written(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Keeps `bytes`, a version of the project file at `path` written `saved` seconds after 1970, in
+/// the backup folder, and drops that file's oldest backups beyond the number kept. Saves keep the
+/// file they replace; autosave keeps what it wrote of a project that has a file.
+pub(crate) fn keep_backup(path: &str, saved: u64, bytes: &[u8]) -> std::result::Result<Option<String>, String> {
     let keep = prefs::with(|p| p.workspace.backups_keep) as usize;
-    // A first save replaces nothing.
-    let Some(meta) = std::fs::metadata(from).ok().filter(|meta| keep > 0 && meta.is_file()) else { return Ok(None) };
+    if keep == 0 {
+        return Ok(None);
+    }
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
-    let saved = meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
     let project: String = Path::new(path).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default().chars().take(MAX_STEM).collect();
-    let name = format!("{project} {}.{PROJECT_EXTENSION}", stamp(saved));
+    let key = key(path);
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(&dir).map_err(io)?;
-    std::fs::copy(from, dir.join(&name)).map_err(io)?;
-    for old in backups().into_iter().filter(|b| b.project == project).skip(keep) {
+    // Versions written in the same second each get a name of their own: none replaces another.
+    let mut made = None;
+    for seq in 0..MAX_BACKUPS {
+        let tag = if seq == 0 { key.clone() } else { format!("{key}-{seq}") };
+        let name = format!("{project} {} {tag}.{PROJECT_EXTENSION}", stamp(saved));
+        match std::fs::File::create_new(dir.join(&name)) {
+            Ok(mut file) => {
+                if let Err(e) = std::io::Write::write_all(&mut file, bytes) {
+                    // A part of a project is no backup.
+                    let _ = std::fs::remove_file(dir.join(&name));
+                    return Err(io(e));
+                }
+                made = Some(name);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    let name = made.ok_or("too many backups in one second")?;
+    for old in backups().into_iter().filter(|b| b.key.as_deref() == Some(key.as_str()) && b.project == project).skip(keep) {
         // One that will not go is offered for one more round.
         let _ = std::fs::remove_file(dir.join(old.name));
     }
@@ -292,7 +344,14 @@ pub(crate) fn copy_aside(path: &str, from: &Path) -> std::result::Result<Option<
 /// What `file.save` reports of the backup it made of the file it replaces: its name (none for a
 /// first save), or why there is none. A backup that fails is a warning, never a failed save.
 pub(crate) fn back_up(path: &str) -> Value {
-    match copy_aside(path, Path::new(path)) {
+    let file = Path::new(path);
+    // A first save replaces nothing.
+    let kept = if file.is_file() {
+        std::fs::read(file).map_err(|e| format!("{path}: {e}")).and_then(|bytes| keep_backup(path, written(file), &bytes))
+    } else {
+        Ok(None)
+    };
+    match kept {
         Ok(name) => json!({"backup": name}),
         Err(e) => json!({"backup": null, "warning": format!("no backup: {e}")}),
     }
@@ -616,13 +675,21 @@ pub(crate) mod tests {
         );
         assert_eq!((stamp(u64::MAX).len(), stamp(1_700_000_000)), (STAMP, "2023-11-14 22-13-20".to_string()));
         assert_eq!(parse("my song 2023-11-14 22-13-20.loopproj").map(|b| (b.project, b.saved)), Some(("my song".into(), "2023-11-14 22-13-20".into())));
-        assert!(["autosave.loopproj", "song 2023-11-14 22-13-20.wav", "é.loopproj", " 2023-11-14 22-13-2x.loopproj"].iter().all(|name| parse(name).is_none()));
+        assert_eq!(
+            parse("my song 2023-11-14 22-13-20 0badf00d-2.loopproj").map(|b| (b.project, b.saved, b.key, b.seq)),
+            Some(("my song".into(), "2023-11-14 22-13-20".into(), Some("0badf00d".into()), 2))
+        );
+        let bad =
+            ["autosave.loopproj", "song 2023-11-14 22-13-20.wav", "é.loopproj", " 2023-11-14 22-13-2x.loopproj", "song 2023-11-14 22-13-20 0BADF00D.loopproj"];
+        assert!(bad.iter().all(|name| parse(name).is_none()), "{bad:?}");
 
         let dir = data_folder().unwrap();
         let file = dir.join("rotate-test.loopproj");
         let path = file.to_str().unwrap();
+        let rk = key(path);
         let _ = std::fs::remove_file(&file);
         let mine = || backups().into_iter().filter(|b| b.project == "rotate-test").map(|b| b.saved).collect::<Vec<_>>();
+        let kept = format!("rotate-test 2023-11-14 22-16-20 {rk}.loopproj");
         let save = |s: &mut Session, bpm: u32, params: Value| {
             run(s, "transport.tempo", json!({"bpm": bpm}));
             run(s, "file.save", params)
@@ -633,16 +700,16 @@ pub(crate) mod tests {
             // The version on disk was saved a minute after the one before it.
             let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + 60 * u64::from(i));
             std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
-            assert_eq!(save(s, 100 + i, json!({}))["backup"], format!("rotate-test 2023-11-14 22-{}-20.loopproj", 13 + i));
+            assert_eq!(save(s, 100 + i, json!({}))["backup"], format!("rotate-test 2023-11-14 22-{}-20 {rk}.loopproj", 13 + i));
         }
         assert_eq!(mine(), ["2023-11-14 22-18-20", "2023-11-14 22-17-20", "2023-11-14 22-16-20"], "the newest three stay");
         let listed = run(s, "file.backups", json!({}));
         assert!(listed["folder"].as_str().unwrap().ends_with("backups"));
-        assert!(listed["backups"].as_array().unwrap().iter().any(|b| b["name"] == "rotate-test 2023-11-14 22-16-20.loopproj"));
+        assert!(listed["backups"].as_array().unwrap().iter().any(|b| b["name"] == kept.as_str() && b.get("key").is_none()));
 
         // A restored backup is the version that save replaced, untitled and unsaved.
         s.view.workspace = None;
-        run(s, "file.restoreBackup", json!({"name": "rotate-test 2023-11-14 22-16-20.loopproj"}));
+        run(s, "file.restoreBackup", json!({"name": kept}));
         assert_eq!((s.project.tempo, &s.path, s.dirty, s.can_undo()), (102.0, &None, true, false));
         assert!(matches!(s.execute("file.save", &json!({})), Err(Error::BadParam(_))), "saving it asks where to");
         for bad in [json!({}), json!({"name": "../rotate-test 2023-11-14 22-16-20.loopproj"}), json!({"name": "rotate-test.loopproj"}), json!({"name": path})] {
@@ -663,36 +730,79 @@ pub(crate) mod tests {
         assert_eq!(run(s, "options.set", json!({"backups_keep": 5000}))["backups_keep"], MAX_BACKUPS);
 
         for saved in mine() {
-            std::fs::remove_file(backup_folder().unwrap().join(format!("rotate-test {saved}.loopproj"))).unwrap();
+            std::fs::remove_file(backup_folder().unwrap().join(format!("rotate-test {saved} {rk}.loopproj"))).unwrap();
         }
         std::fs::remove_file(file).unwrap();
 
         // Autosave keeps each changed copy of a named project as a timed backup, under the same limit.
         let (folder, file) = (backup_folder().unwrap(), dir.join("timed-test.loopproj"));
         let path = file.to_str().unwrap();
-        let timed = || backups().into_iter().filter(|b| b.project == "timed-test").collect::<Vec<_>>();
+        let k = key(path);
+        let timed = |k: &str| backups().into_iter().filter(|b| b.key.as_deref() == Some(k)).map(|b| b.name).collect::<Vec<_>>();
         run(s, "options.set", json!({"backups_keep": 2}));
+        // A project that only looks like a backup is never dropped as one.
+        let lookalike = folder.join("timed-test 2000-01-01 00-00-00.loopproj");
+        std::fs::write(&lookalike, b"mine").unwrap();
         save(s, 90, json!({"path": path}));
-        assert!(!s.autosave().unwrap() && timed().is_empty(), "a saved project has nothing to keep");
+        assert!(!s.autosave().unwrap() && timed(&k).is_empty(), "a saved project has nothing to keep");
         for (i, bpm) in [100, 110, 120].into_iter().enumerate() {
             run(s, "transport.tempo", json!({"bpm": bpm}));
             assert!(s.autosave().unwrap());
             // Stamped now: dated back a minute apart, as copies one interval apart would be.
-            let new = timed().into_iter().find(|b| !b.saved.starts_with("2023")).unwrap();
-            std::fs::rename(folder.join(new.name), folder.join(format!("timed-test 2023-11-14 22-1{i}-20.loopproj"))).unwrap();
+            let new = timed(&k).into_iter().find(|name| !name.contains(" 2023-")).unwrap();
+            std::fs::rename(folder.join(new), folder.join(format!("timed-test 2023-11-14 22-1{i}-20 {k}.loopproj"))).unwrap();
         }
         assert!(!s.autosave().unwrap(), "nothing changed since the last copy");
-        let names: Vec<String> = timed().into_iter().map(|b| b.name).collect();
-        assert_eq!(names, ["timed-test 2023-11-14 22-12-20.loopproj", "timed-test 2023-11-14 22-11-20.loopproj"], "the newest two, newest first");
+        let names = timed(&k);
+        let expected = [format!("timed-test 2023-11-14 22-12-20 {k}.loopproj"), format!("timed-test 2023-11-14 22-11-20 {k}.loopproj")];
+        assert_eq!(names, expected, "the newest two, newest first");
+        assert_eq!(std::fs::read(&lookalike).unwrap(), b"mine");
         run(s, "file.restoreBackup", json!({"name": names[1]}));
         assert_eq!((s.project.tempo, &s.path, s.dirty), (110.0, &None, true));
-        assert!(s.autosave().unwrap() && timed().len() == 2, "an untitled project keeps no timed backups");
+        assert!(s.autosave().unwrap() && timed(&k) == names, "an untitled project keeps no timed backups");
         run(s, "file.open", json!({"path": path}));
         assert_eq!(s.project.tempo, 90.0, "the project file is left as it was saved");
-        for name in names {
+
+        // A timed backup that cannot be made is tried again at the next interval, edited or not.
+        run(s, "options.set", json!({"backup_folder": path}));
+        run(s, "transport.tempo", json!({"bpm": 130}));
+        assert!(matches!(s.autosave(), Err(Error::Io(e)) if e.starts_with("no backup: ")));
+        run(s, "options.set", json!({"backup_folder": ""}));
+        assert!(s.autosave().unwrap() && !s.autosave().unwrap());
+        let names = timed(&k);
+        run(s, "file.restoreBackup", json!({"name": names[0]}));
+        assert_eq!((names.len(), s.project.tempo), (2, 130.0));
+
+        // Another folder's project of the same name keeps two of its own, and versions written in
+        // the same second keep a name each.
+        let other = dir.join("other").join("timed-test.loopproj");
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let other_path = other.to_str().unwrap();
+        let (ok, mut t) = (key(other_path), Session::default());
+        assert_ne!(ok, k);
+        save(&mut t, 60, json!({"path": other_path}));
+        run(&mut t, "transport.tempo", json!({"bpm": 70}));
+        assert!(t.autosave().unwrap());
+        // The file on disk was written in the same second as that copy; the next save keeps it.
+        let copied = std::fs::metadata(dir.join("autosave.loopproj")).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(copied).unwrap();
+        run(&mut t, "file.save", json!({}));
+        let theirs = timed(&ok);
+        assert_eq!((theirs.len(), timed(&k)), (2, names.clone()), "each project has its own limit");
+        assert!(theirs[0].ends_with(&format!(" {ok}-1.loopproj")) && theirs[1].ends_with(&format!(" {ok}.loopproj")), "{theirs:?}");
+        let mut tempos = Vec::new();
+        for name in &theirs {
+            run(&mut t, "file.restoreBackup", json!({"name": name}));
+            tempos.push(t.project.tempo);
+        }
+        assert_eq!(tempos, [60.0, 70.0], "the version saved over, then the timed copy of the same second");
+
+        for name in names.into_iter().chain(theirs) {
             std::fs::remove_file(folder.join(name)).unwrap();
         }
-        std::fs::remove_file(file).unwrap();
+        for leftover in [lookalike, file, other] {
+            std::fs::remove_file(leftover).unwrap();
+        }
     }
 
     /// Run from the one test of the preferences (`prefs`): they are process-global state, and
