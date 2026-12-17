@@ -764,8 +764,9 @@ fn dial(
     if let Some(d) = widgets::drag_amount(ui, &resp, 1.0) {
         app.settings.number_drag = Some((value + f64::from(d) * unit * 0.5).clamp(min, max));
     }
-    // One write when the drag ends, not one per pixel; an arrow key is a write of its own.
-    let moved = if resp.dragged() { None } else { app.settings.number_drag.take().filter(|_| held).or(nudged.map(|d| value + f64::from(d) * unit * 0.5)) };
+    // One write when the drag ends, not one per pixel; an arrow key is a write of its own. Only
+    // the display that holds the drag takes it: the others on show leave it be.
+    let moved = if resp.dragged() { None } else { app.settings.number_drag.take_if(|_| held).or(nudged.map(|d| value + f64::from(d) * unit * 0.5)) };
     moved.map(|value| ((value / unit).round() * unit).clamp(min, max))
 }
 
@@ -919,9 +920,14 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
     }
     list(app, ui, "settings.midi.list", body, ports.len(), |app, ui, n, line| {
         let Some(&(name, connected)) = ports.get(n) else { return };
+        // Told with the port's name, so that a screen reader tells one port's controls from another's.
+        let tell = |app: &LoopcraftApp, id: &str, what: &str| widgets::access(app, ui, egui::Id::unique(id), |node| node.set_label(format!("{what} {name}")));
         let on = enabled.contains(name);
         let lamp = Rect::from_min_size(line.min, vec2(LINE, LINE));
-        if widgets::led(app, ui, &format!("settings.midi.{n}"), lamp, on, "Listen to this MIDI input port").clicked() {
+        let id = format!("settings.midi.{n}");
+        let clicked = widgets::led(app, ui, &id, lamp, on, "Listen to this MIDI input port").clicked();
+        tell(app, &id, "Listen to");
+        if clicked {
             let wanted: Vec<&str> = enabled.iter().copied().filter(|other| *other != name).chain((!on).then_some(name)).collect();
             app.exec("options.set", json!({"midi_inputs": wanted}));
         }
@@ -934,7 +940,10 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
         let (curve, amount) = curve.split_left_right_at_x(curve.left() + 92.0);
         let hint = "How hard this keyboard's notes play: Soft makes light touches louder, Hard asks for a firmer strike, Fixed plays every note alike, \
                     Custom follows points you place";
-        if let Some(curve) = pick(app, ui, &format!("settings.midi.{n}.curve"), curve.shrink2(vec2(3.0, 1.0)), &json!(velocity.curve), &curves(), hint) {
+        let id = format!("settings.midi.{n}.curve");
+        let picked = pick(app, ui, &id, curve.shrink2(vec2(3.0, 1.0)), &json!(velocity.curve), &curves(), hint);
+        tell(app, &id, "Velocity curve of");
+        if let Some(curve) = picked {
             if curve == json!(prefs::VelocityCurve::Custom) {
                 app.settings.velocity_port = Some(name.to_string());
             }
@@ -944,22 +953,28 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
         match velocity.curve {
             prefs::VelocityCurve::Linear => {}
             prefs::VelocityCurve::Custom => {
-                let open = shaping.as_deref() == Some(name);
-                if text_button(app, ui, &format!("settings.midi.{n}.edit"), amount, "Edit", open, "Shapes this keyboard's velocity curve below the list") {
+                let (open, id) = (shaping.as_deref() == Some(name), format!("settings.midi.{n}.edit"));
+                let clicked = text_button(app, ui, &id, amount, "Edit", open, "Shapes this keyboard's velocity curve below the list");
+                tell(app, &id, "Edit the velocity curve of");
+                if clicked {
                     app.settings.velocity_port = (!open).then(|| name.to_string());
                 }
             }
             _ => {
                 let (id, hint) = (format!("settings.midi.{n}.amount"), "How far the curve bends, or the velocity Fixed plays at. Drag up or down");
                 let show = |amount: f64| format!("{:.0}%", amount * 100.0);
-                if let Some(amount) = dial(app, ui, &id, amount, velocity.amount, (0.01, 0.0, 1.0), show, hint) {
+                let dialled = dial(app, ui, &id, amount, velocity.amount, (0.01, 0.0, 1.0), show, hint);
+                tell(app, &id, "Velocity amount of");
+                if let Some(amount) = dialled {
                     app.exec("options.velocity", json!({"port": name, "amount": amount}));
                 }
             }
         }
     });
     if let Some(port) = shaping {
-        velocity_curve(app, ui, editor.with_min_y(editor.top() + 6.0), &port);
+        // Its controls are told as the port's curve's.
+        let group = widgets::group(app, ui, egui::Id::unique("settings.midi.curve.group"), editor, || format!("Velocity curve of {port}"));
+        velocity_curve(app, &group, editor.with_min_y(editor.top() + 6.0), &port);
     }
     let (output, at) = foot.with_min_y(foot.bottom() - 24.0).split_left_right_at_fraction(0.5);
     let hint = "The MIDI output port: notes and clock go there when Options > Enable MIDI output and Enable MIDI master sync are on";
@@ -1009,8 +1024,14 @@ fn velocity_curve(app: &mut LoopcraftApp, ui: &Ui, area: Rect, port: &str) {
     };
 
     let mut points = velocity.points.clone();
-    let (pressed, released, down, latest, origin) =
-        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin()));
+    let (pressed, released, down, latest, origin) = ui.input(|i| {
+        // A press let go within the same frame has no origin left: its event still has it.
+        let press = i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        });
+        (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin().or(press))
+    });
     // A press on a point holds it until the button is let go, however little the pointer moves.
     let mut held = app.settings.curve_drag.filter(|(i, from, _)| points.get(*i) == Some(from));
     if pressed && resp.contains_pointer() {
@@ -1077,8 +1098,17 @@ fn velocity_curve(app: &mut LoopcraftApp, ui: &Ui, area: Rect, port: &str) {
         let ([x, y], (low, high)) = (points.get(n).copied().unwrap_or_default(), room(&points, n));
         let show = |v: f64| format!("{v:.0}");
         widgets::label(p, row(2.0, 0.0, 46.0), "Struck", 12.0, t::TEXT_DIM());
-        let hint = "How hard a key is struck at the selected point. Drag up or down, or use the arrow keys";
-        let struck = dial(app, ui, "settings.midi.curve.struck", row(2.0, 46.0, 44.0), f64::from(x), (1.0, f64::from(low), f64::from(high)), show, hint);
+        let (id, at) = ("settings.midi.curve.struck", row(2.0, 46.0, 44.0));
+        let struck = if low < high {
+            let hint = "How hard a key is struck at the selected point. Drag up or down, or use the arrow keys";
+            dial(app, ui, id, at, f64::from(x), (1.0, f64::from(low), f64::from(high)), show, hint)
+        } else {
+            // Its neighbours leave it no room: shown, not set.
+            let resp = widgets::hit(app, ui, id, at, Sense::hover(), "How hard a key is struck at the selected point: its neighbours hold it there");
+            widgets::lcd(p, at, &show(f64::from(x)), 13.0, t::TEXT_DIM(), Align2::CENTER_CENTER);
+            widgets::access(app, ui, resp.id, |node| node.set_value(show(f64::from(x))));
+            None
+        };
         widgets::label(p, row(2.0, 102.0, 40.0), "Plays", 12.0, t::TEXT_DIM());
         let hint = "How hard it plays at the selected point. Drag up or down, or use the arrow keys";
         let plays = dial(app, ui, "settings.midi.curve.plays", row(2.0, 142.0, 44.0), f64::from(y), (1.0, 0.0, 127.0), show, hint);
@@ -1772,6 +1802,8 @@ mod tests {
     #[test]
     fn a_custom_velocity_curve_is_shaped_with_points_on_the_midi_tab() {
         use crate::rig::Rig;
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
         let dir = sandbox("midi-curve-editor");
         let ports = Ports::default();
         let hosted = ports.clone();
@@ -1807,6 +1839,18 @@ mod tests {
         let from = rig.rect("settings.midi.curve.0").center();
         rig.drag(from, from - vec2(0.0, plot.height() / 127.0));
         assert_eq!((points(), prefs::velocity_of("Keys").apply(32)), (vec![[32, 48], [96, 88]], 48));
+        // The same when the press, the move and the release all come in one frame.
+        rig.run("options.velocity", json!({"port": "Keys", "points": [[32, 47], [96, 88]]}));
+        let (to, primary) = (from - vec2(0.0, plot.height() / 127.0), egui::PointerButton::Primary);
+        rig.h.input_mut().events.push(Event::PointerMoved(from));
+        rig.frames(2);
+        rig.h.input_mut().events.extend([
+            Event::PointerButton { pos: from, button: primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(to),
+            Event::PointerButton { pos: to, button: primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+        rig.frames(3);
+        assert_eq!(points(), [[32, 48], [96, 88]]);
 
         // The keyboard alone: the selected point's velocities move by the arrows, Add puts a point
         // on the curve in the widest gap, Remove takes the selected one away.
@@ -1849,14 +1893,45 @@ mod tests {
         rig.key("Enter");
         assert_eq!(points(), [[32, 48], [96, 88]]);
 
+        // Each velocity's display keeps its own drag, written when it is let go.
+        let center = |rig: &Rig, id: &str| rig.rect(id).center();
+        let plays = center(&rig, "settings.midi.curve.plays");
+        rig.drag(plays, plays - vec2(0.0, 30.0));
+        let [[x, y], next] = points()[..] else { panic!("{:?}", points()) };
+        assert!(x == 32 && y > 48 && next == [96, 88], "{:?}", points());
+        let struck = center(&rig, "settings.midi.curve.struck");
+        rig.drag(struck, struck - vec2(0.0, 30.0));
+        assert!(points()[0][0] > 32 && points()[0][1] == y && points()[1] == [96, 88], "{:?}", points());
+
+        // A point its neighbours leave no room has its struck velocity shown, not set: a value, no NaN.
+        rig.run("options.velocity", json!({"port": "Keys", "points": [[31, 40], [32, 48], [33, 50]]}));
+        rig.click("settings.midi.curve.1");
+        let group = rig.h.get_by_role_and_label(Role::Group, "Velocity curve of Keys");
+        let locked = group.get_by(|node| node.role() == Role::Label && node.value().as_deref() == Some("32")).accesskit_node();
+        assert_eq!(
+            (locked.description().as_deref(), locked.numeric_value()),
+            (Some("How hard a key is struck at the selected point: its neighbours hold it there"), None)
+        );
+        rig.run("options.velocity", json!({"port": "Keys", "points": [[32, 48], [96, 88]]}));
+
         // Each port keeps its own last strike, shown on its own curve.
         ports.sent.borrow_mut().extend([("Keys", [0x90, 60, 32]), ("Pads", [0x90, 62, 100]), ("Keys", [0x90, 60, 0]), ("Pads", [0x90, 62, 0])]);
         rig.frames(2);
         assert_eq!(told(&mut rig)[0], json!("32 plays 48, 96 plays 88. Last key: struck 32 plays 48"));
         rig.run("options.velocity", json!({"port": "Pads", "curve": "custom"}));
-        rig.click("settings.midi.1.edit");
+        // A screen reader tells the two ports' controls apart, and whose curve is open.
+        let editing = |rig: &Rig| ["Keys", "Pads"].map(|port| rig.h.query_by_role_and_label(Role::Group, &format!("Velocity curve of {port}")).is_some());
+        for port in ["Keys", "Pads"] {
+            rig.h.get_by_role_and_label(Role::Button, &format!("Edit the velocity curve of {port}"));
+            rig.h.get_by_role_and_label(Role::ComboBox, &format!("Velocity curve of {port}"));
+        }
+        assert_eq!(editing(&rig), [true, false]);
+        rig.h.get_by_role_and_label(Role::Button, "Edit the velocity curve of Pads").click_accesskit();
+        rig.frames(4);
+        assert_eq!(editing(&rig), [false, true]);
         assert_eq!(told(&mut rig)[0], json!("as struck. Last key: struck 100 plays 100"));
         rig.click("settings.midi.0.edit");
+        assert_eq!(editing(&rig), [true, false]);
         assert_eq!(told(&mut rig)[0], json!("32 plays 48, 96 plays 88. Last key: struck 32 plays 48"));
 
         // Edit closes it and opens it again; Straight takes the points away.
