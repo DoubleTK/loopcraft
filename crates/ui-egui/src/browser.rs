@@ -54,6 +54,8 @@ const INDENT: f32 = 13.0;
 /// Room left of the tree's first level.
 const GUTTER: f32 = 13.0;
 pub(crate) const REVEAL: &str = "Show in file manager";
+/// A file's menu item, away from the folder tree, that opens its folder in the tree with it selected.
+const BROWSE: &str = "Open containing folder";
 /// A folder's menu item that opens the batch dialog of the audio editor on it.
 const PROCESS: &str = "Process…";
 
@@ -216,6 +218,8 @@ struct State {
     filter: Vec<String>,
     /// The file the panel over the footer is about: its path, then its date and size.
     about: Option<(String, String, String)>,
+    /// Whether the selected row is to be brought into view on the next frame.
+    reveal: bool,
 }
 
 impl State {
@@ -843,8 +847,10 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bo
                 "soundfont" => &["Add as new channel"],
                 _ => &["Open"],
             };
+            // A file in the folder tree is in its folder already.
+            let browse: &[&str] = if node.id.starts_with("browser.file.") { &[] } else { &[BROWSE] };
             // The web build has no file manager to show anything in.
-            [own, star, if cfg!(target_arch = "wasm32") { &[] } else { &[REVEAL] }].concat()
+            [own, star, browse, if cfg!(target_arch = "wasm32") { &[] } else { &[REVEAL] }].concat()
         }
         // (The web build has no folders to write processed files into.)
         Kind::Dir { root, .. } => {
@@ -917,6 +923,39 @@ fn list(app: &mut LoopcraftApp, path: &str) {
     };
 }
 
+/// Opens the folder `path` is in, in the Files tree: the search and the tags are cleared, the
+/// folders from the added one down to it are read, and the file is selected and brought into view.
+/// A file gone, or no longer in any added folder, leaves the browser as it is and says so.
+fn browse(app: &mut LoopcraftApp, st: &mut State, path: &str) {
+    let target = Path::new(path);
+    let mut dir = library::folders().into_iter().find(|root| target.starts_with(root));
+    // Down the tree, a folder at a time, by the paths the listings give (the rows' ids are made of them).
+    let row = loop {
+        let Some(at) = dir.take() else { break None };
+        // A folder that cannot be read any more is closed, and the walk ends there.
+        list(app, &at);
+        let listed = app.browser_listing.dirs.get(&at).map_or(&[][..], Vec::as_slice);
+        if let Some((_, full, _)) = listed.iter().find(|(_, full, kind)| kind != "folder" && Path::new(full) == target) {
+            break Some(full.clone());
+        }
+        dir = listed.iter().find(|(_, full, kind)| kind == "folder" && target.starts_with(full)).map(|(_, full, _)| full.clone());
+    };
+    let Some(row) = row else {
+        app.status = format!("{BROWSE}: {} is no longer in your folders", file_name(path));
+        // What the search found is read again.
+        st.found = None;
+        return;
+    };
+    st.query.clear();
+    st.filter.clear();
+    app.browser_closed.retain(|key| *key != "files");
+    if app.browser_tab != 0 {
+        app.browser_tab = 3;
+    }
+    st.selected = format!("browser.file.{row}");
+    st.reveal = true;
+}
+
 /// Auditions an audio or MIDI file and keeps what it said about itself for the hint bar: a MIDI
 /// file what it holds (tracks, notes, length, tempo), an audio file its decode.
 fn preview(app: &mut LoopcraftApp, st: &mut State, path: &str) {
@@ -947,6 +986,7 @@ fn file(app: &mut LoopcraftApp, st: &mut State, path: &str, kind: &str, act: Act
                 app.status = format!("{REVEAL}: {e}");
             }
         }
+        Act::Menu(BROWSE) => browse(app, st, path),
         Act::Arrive | Act::Click | Act::Menu(_) if kind == "audio" || kind == "midi" => preview(app, st, path),
         _ => {}
     }
@@ -1324,7 +1364,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         about(app, ui, panel, &mut st, path);
         foot = panel.top();
     }
-    let reveal_row = nodes.iter().position(|node| went_back && node.id == st.selected);
+    // A file whose folder was just opened is centred, with its neighbours around it.
+    let centre = std::mem::take(&mut st.reveal);
+    let reveal_row = nodes.iter().position(|node| (went_back || centre) && node.id == st.selected);
     let key = keys(ui, &st, &nodes, hovered, typing);
     let mut act = key;
     let tags = library::tags();
@@ -1334,13 +1376,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     inner.spacing_mut().item_spacing.y = 0.0;
     let items = library::favorite_items();
     egui::ScrollArea::vertical().id_salt("browser").auto_shrink(false).show_rows(&mut inner, ROW, nodes.len(), |ui, rows| {
-        // The row the keyboard moved to, or Back went to, is brought into view, drawn yet or not.
+        // The row the keyboard moved to, Back went to or a file's folder was opened on is brought into view, drawn yet or not.
         if let Some(to) = reveal_row.or(match key {
             Some((to, Act::Arrive)) => Some(to),
             _ => None,
         }) {
             let top = ui.max_rect().top() + (to as f32 - rows.start as f32) * ROW;
-            ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, ROW)), None);
+            ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, ROW)), centre.then_some(egui::Align::Center));
         }
         for (i, node) in nodes.iter().enumerate().take(rows.end).skip(rows.start) {
             let path = if let Kind::File(path, _) = &node.kind { path.as_str() } else { "" };
@@ -1661,5 +1703,61 @@ mod tests {
         rig.frames(3);
         assert!(!rig.app().session.project.automation[0].favorite && !rig.has("browser.automation0"));
         assert!(rig.has("browser.favorites.none"));
+    }
+
+    #[test]
+    fn a_search_result_opens_its_own_folder_in_the_tree() {
+        let dir = crate::rig::sandbox("browser-browse");
+        let root = dir.join("Samples");
+        let (drums, acoustic) = (root.join("Drums"), root.join("Drums").join("Acoustic"));
+        std::fs::create_dir_all(&acoustic).unwrap();
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        for file in [drums.join("kick.wav"), drums.join("snare.wav"), acoustic.join("kick.wav"), acoustic.join("ride.wav")] {
+            crate::tests_journeys::write_wav(&file, 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
+        }
+        let text = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+        let (first, second, ride) = (text(drums.join("kick.wav")), text(acoustic.join("kick.wav")), text(acoustic.join("ride.wav")));
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.run("browser.addFolder", json!({"path": text(root.clone())}));
+        // Both kicks tagged and the tree narrowed to the tag, then searched for: two results, the nearer first.
+        for kick in [&first, &second] {
+            rig.run("browser.tag", json!({"key": kick, "tag": "Kicks"}));
+        }
+        rig.click("browser.tags");
+        rig.click("browser.tags.menu.kicks");
+        rig.run("tools.browserFind", json!({"query": "kick"}));
+        rig.frames(3);
+        let state = |rig: &crate::rig::Rig| rig.h.ctx.data(|d| d.get_temp::<State>(State::id())).unwrap_or_default();
+        let found: Vec<String> = state(&rig).found.map(|f| f.files.into_iter().map(|(_, path, _)| path).collect()).unwrap_or_default();
+        assert_eq!(found, [first.clone(), second.clone()]);
+        assert!(!rig.has(&format!("browser.file.{ride}")), "the neighbours are not listed yet");
+
+        let before = (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len());
+        let row = format!("browser.found.{second}");
+        rig.send("ui.click", json!({"id": row, "button": "secondary"}));
+        rig.click(&format!("{row}.menu.openContainingFolder"));
+        // Its own folder is open, with the file selected and in view, and nothing else searched or narrowed.
+        let st = state(&rig);
+        assert_eq!((st.selected, st.query.as_str(), st.filter.len()), (format!("browser.file.{second}"), "", 0));
+        assert!(rig.has(&format!("browser.file.{second}")) && rig.has(&format!("browser.file.{ride}")));
+        let mut open: Vec<String> = rig.app().browser_listing.dirs.keys().cloned().collect();
+        open.sort();
+        assert_eq!(open, [text(root.clone()), text(drums.clone()), text(acoustic.clone())]);
+        assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
+        // A neighbour is a click away from being heard.
+        rig.click(&format!("browser.file.{ride}"));
+        assert_eq!(state(&rig).info.map(|(of, _)| of), Some(ride));
+
+        // A folder taken away since the search: the browser says so and stays as it is.
+        rig.run("tools.browserFind", json!({"query": "kick"}));
+        rig.frames(3);
+        std::fs::remove_dir_all(&acoustic).unwrap();
+        rig.send("ui.click", json!({"id": row, "button": "secondary"}));
+        rig.click(&format!("{row}.menu.openContainingFolder"));
+        assert!(rig.app().status.contains("no longer in your folders"), "{}", rig.app().status);
+        let st = state(&rig);
+        assert_eq!((st.query.as_str(), st.selected), ("kick", row.clone()));
+        assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
