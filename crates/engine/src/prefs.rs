@@ -87,8 +87,9 @@ pub const COMMANDS: &[Command] = &[
 /// motion could not follow the system, and every file written named them: one from then that has
 /// them as they came (100%, off, off) follows the system for each, since nothing in it tells a
 /// value chosen from one left alone; one set otherwise holds. After that the user's choice holds
-/// again.
-pub const PREFS_VERSION: u32 = 4;
+/// again. Before 5 Find next empty had no keys of its own (F4 and Ctrl+F4 since): a script bound to
+/// one of them keeps it, and the command goes without.
+pub const PREFS_VERSION: u32 = 5;
 
 /// A page of the settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,6 +564,13 @@ impl Prefs {
             self.ui_scale = self.ui_scale.filter(|scale| *scale != 1.0);
             self.high_contrast = self.high_contrast.filter(|on| *on);
             self.reduce_motion = self.reduce_motion.filter(|on| *on);
+        }
+        if self.version < 5 {
+            for id in ["pattern.nextEmpty", "pattern.nextEmptyNoName"] {
+                if self.script_shortcuts.values().any(|keys| spelled(keys).as_deref() == own_shortcut(id)) {
+                    self.shortcuts.entry(id.to_string()).or_default();
+                }
+            }
         }
         self.version = self.version.max(PREFS_VERSION);
         self.buffer_size = or_default(self.buffer_size, 16, 8192);
@@ -1110,6 +1118,17 @@ pub(crate) mod tests {
         s.execute("script.save", &json!({"name": "Faster", "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
         store(None);
         assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("", "Ctrl+Shift+Y"));
+        // Find next empty took F4 and Ctrl+F4 in version 5: a script that had one before keeps it,
+        // and the command goes without; from version 5 on the command's own key wins as ever.
+        let kept = std::fs::read(&path).unwrap();
+        for (version, script, command) in [(4, "Ctrl+F4", ""), (5, "", "Ctrl+F4")] {
+            std::fs::write(&path, json!({"version": version, "script_shortcuts": {"Slower": "Ctrl+F4"}}).to_string()).unwrap();
+            store(None);
+            assert_eq!((stored().script_shortcut("Slower"), stored().shortcut_of("pattern.nextEmptyNoName")), (script, command), "{version}");
+            assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
+        }
+        std::fs::write(&path, kept).unwrap();
+        store(None);
 
         // A combination is never shared: set directly, a command keeps its own, and of two
         // scripts the first by name keeps it; so does a later run.

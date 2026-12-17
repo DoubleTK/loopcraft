@@ -931,7 +931,11 @@ fn journey_6_the_keyboard_alone() {
     assert_eq!((name(&rig).as_str(), rig.has("prompt.text")), ("Verse", false));
     // Find next empty takes the empty pattern after the selected one, not the one before it, and
     // asks its name: from the selector's list, and by F4. Ctrl+F4 does not ask. With no empty
-    // pattern after it, it makes one.
+    // pattern after it, it makes one. In a list longer than the window the finds stay in reach
+    // above the lines, and a line far down is scrolled to.
+    for _ in 0..40 {
+        rig.run("pattern.add", json!({}));
+    }
     let count = rig.app().session.project.patterns.len();
     for _ in 0..3 {
         rig.run("pattern.add", json!({}));
@@ -939,7 +943,9 @@ fn journey_6_the_keyboard_alone() {
     let full = count + 1;
     rig.run("note.add", json!({"pattern": full, "channel": 0, "start": 0, "key": 60}));
     let state = |rig: &Rig| (rig.has("prompt.text"), rig.app().session.pattern, rig.app().session.project.patterns.len());
-    rig.run("pattern.select", json!({"pattern": full}));
+    rig.click("pattern.picker");
+    rig.click(&format!("pattern.picker.{full}"));
+    assert_eq!(rig.app().session.pattern, full);
     rig.click("pattern.picker");
     rig.click("pattern.picker.findNextEmpty");
     assert_eq!(state(&rig), (true, full + 1, count + 3));
@@ -950,6 +956,10 @@ fn journey_6_the_keyboard_alone() {
     rig.key("F4");
     assert_eq!(state(&rig), (true, full + 1, count + 3));
     rig.key("Escape");
+    rig.run("pattern.select", json!({"pattern": full}));
+    rig.click("pattern.picker");
+    rig.click("pattern.picker.findNextEmptyNoNaming");
+    assert_eq!(state(&rig), (false, full + 1, count + 3));
     rig.run("pattern.select", json!({"pattern": full}));
     chord(&mut rig, "ctrl", "F4");
     assert_eq!(state(&rig), (false, full + 1, count + 3));

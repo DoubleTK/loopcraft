@@ -1,7 +1,7 @@
 //! The pattern selector's list: a line per pattern (`pattern.picker.<n>`) with its colour. A click
 //! selects, a drag puts the pattern in another place, and a right-click opens the line's menu
 //! (`pattern.picker.menu.<item>`, as `mergeWithNext`): rename, colour, clone, move, merge, split and delete.
-//! Under the lines, Find next empty and its no-naming variant.
+//! Above the lines, which scroll in a long list, Find next empty and its no-naming variant.
 
 use egui::{Rect, Sense, Stroke, vec2};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ const ITEMS: [(&str, &str); 6] = [
     ("Split by channel", "pattern.splitByChannel"),
     ("Delete", "pattern.remove"),
 ];
-/// The entries under the list (`pattern.picker.findNextEmpty`, …), which run as their shortcuts do.
+/// The entries above the list (`pattern.picker.findNextEmpty`, …), which run as their shortcuts do.
 const FIND: [(&str, &str); 2] = [("Find next empty", "pattern.nextEmpty"), ("Find next empty (no naming)", "pattern.nextEmptyNoName")];
 
 /// The list that drops down from the selector's button, and the menu of the line right-clicked in it.
@@ -31,33 +31,36 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
     let mut asked = None;
     let mut find = None;
     egui::Popup::menu(button).show(|ui| {
-        let mut lines = Vec::with_capacity(project.patterns.len());
-        let (mut dragged, mut dropped) = (None, false);
-        for (i, pattern) in project.patterns.iter().enumerate() {
-            // (The colour sits at the right end, where the row cuts its lettering off.)
-            let row = widgets::MenuRow::new(pattern.name.as_str()).mark(widgets::Mark::Radio(i == app.session.pattern));
-            let item = widgets::menu_row(ui, row, Sense::click_and_drag());
-            app.register(&format!("pattern.picker.{i}"), item.rect);
-            ui.painter().rect_filled(Rect::from_center_size(item.rect.right_center() - vec2(10.0, 0.0), vec2(8.0, 8.0)), 2.0, t::rgb_of(pattern.color));
-            if item.clicked() {
-                act = Some(("pattern.select", json!({"pattern": i})));
-                ui.close();
-            }
-            if item.secondary_clicked() {
-                asked = Some(i);
-            }
-            if item.dragged() || item.drag_stopped() {
-                (dragged, dropped) = (Some(i), item.drag_stopped());
-            }
-            lines.push(item.rect);
-        }
-        ui.separator();
+        // The finds stay on top, however long the list under them.
         for (label, command) in FIND {
             if widgets::menu_item(app, ui, "pattern.picker", &widgets::menu_id(label), label, true) {
                 find = Some(command);
                 ui.close();
             }
         }
+        ui.separator();
+        let mut lines = Vec::with_capacity(project.patterns.len());
+        let (mut dragged, mut dropped) = (None, false);
+        widgets::menu_scroll(ui, "pattern.picker", |ui| {
+            for (i, pattern) in project.patterns.iter().enumerate() {
+                // (The colour sits at the right end, where the row cuts its lettering off.)
+                let row = widgets::MenuRow::new(pattern.name.as_str()).mark(widgets::Mark::Radio(i == app.session.pattern));
+                let item = widgets::menu_row(ui, row, Sense::click_and_drag());
+                app.register_in(ui, &format!("pattern.picker.{i}"), item.rect);
+                ui.painter().rect_filled(Rect::from_center_size(item.rect.right_center() - vec2(10.0, 0.0), vec2(8.0, 8.0)), 2.0, t::rgb_of(pattern.color));
+                if item.clicked() {
+                    act = Some(("pattern.select", json!({"pattern": i})));
+                    ui.close();
+                }
+                if item.secondary_clicked() {
+                    asked = Some(i);
+                }
+                if item.dragged() || item.drag_stopped() {
+                    (dragged, dropped) = (Some(i), item.drag_stopped());
+                }
+                lines.push(item.rect);
+            }
+        });
         // A dragged line lands in the place of the one it is let go over: a bar shows where.
         let Some((from, at)) = dragged.zip(ui.input(|i| i.pointer.interact_pos())) else { return };
         let to = lines.iter().position(|line| at.y < line.bottom()).unwrap_or(lines.len().saturating_sub(1));
