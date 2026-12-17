@@ -352,9 +352,9 @@ fn solo_routed(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Insert `i` and every insert whose audio reaches it, or that its audio reaches, over the sends,
-/// however indirectly. (A sidechain send carries no audio onward, so it links nothing.)
+/// however indirectly. A sidechain send links too: a silenced key would change what its effect does.
 fn routed(mixer: &[Insert], i: usize) -> Vec<bool> {
-    let feeds = |from: usize, to: usize| mixer.get(from).is_some_and(|ins| ins.sends.iter().any(|send| send.to == to && !send.sidechain && send.level > 0.0));
+    let feeds = |from: usize, to: usize| mixer.get(from).is_some_and(|ins| ins.sends.iter().any(|send| send.to == to && send.level > 0.0));
     let mut on: Vec<bool> = (0..mixer.len()).map(|n| n == i).collect();
     for downstream in [true, false] {
         let mut queue = vec![i];
@@ -1651,24 +1651,31 @@ mod tests {
         use loopcraft_audio::{PlayMode, render_offline};
         let mut s = Session::default();
         // Channels 0 and 1 play into inserts 1 and 2, which feed only bus 3; 3 feeds only insert 4.
-        // Channel 2 plays into insert 5, straight to the master. Insert 6 keys bus 3's sidechain.
-        for (channel, insert) in [(0, 1), (1, 2), (2, 5)] {
+        // Channel 2 plays into insert 5, straight to the master. Channel 3 plays into insert 6,
+        // which only keys the compressor on bus 3.
+        for (channel, insert) in [(0, 1), (1, 2), (2, 5), (3, 6)] {
             s.execute("channel.set", &json!({"channel": channel, "insert": insert})).unwrap();
             s.execute("channel.step", &json!({"channel": channel, "step": 0})).unwrap();
         }
         for (insert, to) in [(1, 3), (2, 3), (3, 4)] {
             s.execute("mixer.routeTo", &json!({"insert": insert, "to": to})).unwrap();
         }
+        s.execute("mixer.route", &json!({"insert": 6, "to_master": false})).unwrap();
         s.execute("mixer.sidechain", &json!({"insert": 6, "to": 3, "on": true})).unwrap();
+        let mut keyed = Plugin::new(PluginKind::Compressor);
+        // Threshold, ratio, attack, release, detector: sidechain.
+        assert!([(0, -30.0), (1, 20.0), (2, 1.0), (3, 40.0), (5, 1.0)].into_iter().all(|(i, v)| keyed.set(i, v)));
+        s.edit().mixer[3].effects = vec![EffectSlot { plugin: keyed, ..EffectSlot::default() }];
         s.execute("mixer.set", &json!({"insert": 7, "solo": true, "muted": true})).unwrap();
         let solos = |s: &Session| s.project.mixer.iter().enumerate().filter(|(_, ins)| ins.solo).map(|(i, _)| i).collect::<Vec<_>>();
         let before = s.project.mixer.clone();
 
         assert_eq!(s.execute("mixer.soloRouted", &json!({"insert": 3})).unwrap(), json!({"solo": true}));
-        assert_eq!(solos(&s), [1, 2, 3, 4], "the sidechain source and the other solo are left out");
+        assert_eq!(solos(&s), [1, 2, 3, 4, 6], "the sidechain source stays in, the other solo is left out");
         assert!((1..=4).all(|i| s.project.insert_audible(i)) && !s.project.insert_audible(5));
-        // Both sources reach the master through insert 4, and insert 5 is silent: the same as no
-        // solo with insert 5 muted, and not the same as everything playing.
+        // Both sources reach the master through insert 4, the key still drives the compressor and
+        // insert 5 is silent: the same as no solo with insert 5 muted. Without either source, or
+        // the key, or with everything playing, it is not the same.
         let render = |muted: &[usize]| {
             let mut p = (*s.project).clone();
             for (i, ins) in p.mixer.iter_mut().enumerate() {
@@ -1680,7 +1687,9 @@ mod tests {
         assert!(soloed.peak() > 0.01);
         assert_eq!(soloed.channels, render(&[5]));
         assert_ne!(soloed.channels, render(&[]));
-        assert_ne!(soloed.channels, render(&[1, 5]), "both sources are heard");
+        assert_ne!(soloed.channels, render(&[1, 5]), "insert 1 is heard");
+        assert_ne!(soloed.channels, render(&[2, 5]), "insert 2 is heard");
+        assert_ne!(soloed.channels, render(&[5, 6]), "the key ducks the bus");
 
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.project.mixer, before, "one undo: the old solo, the sends and the mutes as they were");

@@ -269,16 +269,21 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         &id("mute"),
         Rect::from_center_size(pos2(cx, head.bottom() + 9.0), vec2(13.0, 13.0)),
         project.insert_audible(i),
-        "Mute / solo: click to mute, right-click to solo, Ctrl+click to solo this track alone, Alt+click to solo it with the tracks routed into and out of it",
+        if i == 0 {
+            "Mute: click to mute the master"
+        } else {
+            "Mute / solo: click to mute, right-click to solo, Ctrl+click to solo this track alone, Alt+click to solo it with the tracks routed into and out of it"
+        },
     );
     app.focus.cell(ui, resp.id, cell(i, 1));
     widgets::access(app, ui, resp.id, |node| node.set_label("Audible"));
     if resp.clicked() {
         let held = ui.input(|input| input.modifiers);
-        if i > 0 && held.command {
-            app.exec("mixer.soloOnly", json!({"insert": i}));
-        } else if i > 0 && held.alt {
-            app.exec("mixer.soloRouted", json!({"insert": i}));
+        // The solo clicks do nothing on the master, which is never soloed: they don't mute it either.
+        if held.command || held.alt {
+            if i > 0 {
+                app.exec(if held.command { "mixer.soloOnly" } else { "mixer.soloRouted" }, json!({"insert": i}));
+            }
         } else {
             app.exec("mixer.set", json!({"insert": i, "muted": !ins.muted}));
         }
@@ -910,6 +915,11 @@ mod tests {
         run(&mut h, "mixer.routeTo", json!({"insert": 1, "to": 2}));
         click(&mut h, "mixer.2.mute", Modifiers::ALT);
         assert_eq!(solos(&h), [1, 2]);
+        // On the master they do nothing: it is neither soloed nor muted.
+        for held in [Modifiers::ALT, Modifiers::COMMAND] {
+            click(&mut h, "mixer.0.mute", held);
+        }
+        assert!(!h.state().session.project.mixer[0].muted && solos(&h) == [1, 2]);
         run(&mut h, "mixer.select", json!({"insert": 1}));
         h.key_press_modifiers(Modifiers::ALT, egui::Key::S);
         h.run_steps(3);
