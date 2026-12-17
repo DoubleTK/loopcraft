@@ -11,11 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loopcraft_project::{Note, PPQ, STEP, Tick};
+use loopcraft_project::{MAX_PATTERN_BARS, Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, apply_note, cmd, flag, need, notes_mut, text};
+use crate::commands::{Command, apply_note, cmd, flag, need, notes_mut, pattern_mut, text};
 use crate::{Error, Result, Session};
 
 macro_rules! addressed {
@@ -108,6 +108,16 @@ pub const COMMANDS: &[Command] = &[
         chop,
     ),
     cmd("note.flip", "Flip notes", "", "", addressed!(", axis (time|pitch)"), flip),
+    cmd(
+        "note.rotate",
+        "Rotate notes",
+        "",
+        "",
+        addressed!(
+            ", by (ticks; negative is left): the notes move round the score's bars, a note pushed past the end coming in at the start keeping its key and length"
+        ),
+        rotate,
+    ),
     cmd(
         "note.claw",
         "Claw machine",
@@ -558,6 +568,18 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
             n.key = (sum - i64::from(n.key)).clamp(0, 127) as u8;
         }
     }))
+}
+
+/// Moves the picked notes `by` ticks round the score: the pattern's set bars, or else the whole bars
+/// its notes start in. The span follows starts, not ends, so rotating back always undoes a rotation.
+fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
+    let by = ranged(p, "by", -(MAX_TICK as f64), MAX_TICK as f64, None)? as i64;
+    let bar = s.project.bar_ticks().max(1);
+    let pattern = pattern_mut(s, p)?;
+    let last = pattern.notes.values().flatten().map(|n| n.start).max().unwrap_or(0);
+    let span = i64::from(pattern.bars.min(MAX_PATTERN_BARS).max(last / bar + 1)) * i64::from(bar);
+    let (notes, indexes) = picked(s, p)?;
+    Ok(change(notes, &indexes, |n| n.start = to_tick((i64::from(n.start) + by).rem_euclid(span))))
 }
 
 /// The key of the scale nearest to `key`; the lower one when two are equally near.
@@ -1213,6 +1235,28 @@ mod tests {
     }
 
     #[test]
+    fn rotate_wraps_round_the_score_and_back() {
+        let mut s = session(&[(0, 48, 60), (336, 48, 64)]);
+        run(&mut s, "note.rotate", json!({"by": 48}));
+        assert_eq!(notes(&s), [(48, 48, 60), (0, 48, 64)]);
+        run(&mut s, "note.rotate", json!({"by": -48}));
+        assert_eq!(notes(&s), [(0, 48, 60), (336, 48, 64)]);
+        // A tail that hangs past the end after a wrap leaves the span alone: right undoes left.
+        let mut s = session(&[(0, 96, 60)]);
+        run(&mut s, "note.rotate", json!({"by": -48}));
+        assert_eq!(notes(&s), [(336, 96, 60)]);
+        run(&mut s, "note.rotate", json!({"by": 48}));
+        assert_eq!(notes(&s), [(0, 96, 60)]);
+        // Only the selection moves, round the pattern's set length; a step of one undo.
+        let mut s = session(&[(0, 24, 60), (96, 24, 62)]);
+        run(&mut s, "pattern.length", json!({"bars": 2}));
+        let undo = s.undo.len();
+        run(&mut s, "note.rotate", json!({"indexes": [1], "by": -192}));
+        assert_eq!((notes(&s), s.undo.len()), (vec![(0, 24, 60), (672, 24, 62)], undo + 1));
+        assert!(s.execute("note.rotate", &json!({})).is_err() && s.execute("note.rotate", &json!({"by": 24, "indexes": [9]})).is_err());
+    }
+
+    #[test]
     fn flip_mirrors_in_time_and_pitch() {
         let mut s = session(&[(0, 24, 60), (48, 48, 64), (96, 24, 67)]);
         run(&mut s, "note.flip", json!({"axis": "time"}));
@@ -1356,7 +1400,7 @@ mod tests {
     #[test]
     fn empty_selections_and_empty_patterns_change_nothing() {
         let params = |extra: Value| {
-            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major"});
+            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major", "by": 24});
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             p
         };

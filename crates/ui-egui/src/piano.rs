@@ -1593,15 +1593,21 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             }
         }
         let on_grid = || json!({"grid": tool_grid});
-        // Ctrl moves by an octave or a bar, Shift by a semitone or a grid step.
-        let nudges = [(Modifiers::SHIFT, i64::from(snap_to)), (Modifiers::COMMAND, i64::from(bar))];
-        let moves = nudges
-            .into_iter()
-            .flat_map(|(modifiers, by)| [(modifiers, Key::ArrowLeft, json!({"dstart": -by})), (modifiers, Key::ArrowRight, json!({"dstart": by}))]);
+        // Ctrl moves by an octave or a bar, Shift by a semitone or a grid step, and Ctrl+Shift rotates
+        // a grid step round the score (tried first: plain Ctrl's keys would take it too).
+        let (snap, bar) = (i64::from(snap_to), i64::from(bar));
+        let nudges = [
+            (Modifiers::COMMAND | Modifiers::SHIFT, "note.rotate", "by", snap),
+            (Modifiers::SHIFT, "note.edit", "dstart", snap),
+            (Modifiers::COMMAND, "note.edit", "dstart", bar),
+        ];
+        let moves = nudges.into_iter().flat_map(|(modifiers, command, field, by)| {
+            [(modifiers, Key::ArrowLeft, Pick::Run(command, json!({field: -by}))), (modifiers, Key::ArrowRight, Pick::Run(command, json!({field: by})))]
+        });
         let keyed = TRANSPOSE
             .into_iter()
             .map(|(modifiers, key, semitones, ..)| (modifiers, key, Pick::Run("note.transpose", json!({"semitones": semitones}))))
-            .chain(moves.map(|(modifiers, key, by)| (modifiers, key, Pick::Run("note.edit", by))))
+            .chain(moves)
             .chain([
                 (Modifiers::COMMAND, Key::A, Pick::SelectAll),
                 (Modifiers::COMMAND, Key::I, Pick::Invert),
@@ -2116,6 +2122,27 @@ mod tests {
         assert_eq!(h.state().session.view.piano.snap, None);
         click_cell(&mut h, 900.0, 67, Modifiers::NONE);
         assert_eq!(notes(&h).last().map(|n| n.0), Some(864));
+    }
+
+    #[test]
+    fn ctrl_shift_arrows_rotate_the_notes_a_snap_step_round_the_bar() {
+        let mut h = harness();
+        h.state_mut().session.view.snap = Snap::Beat;
+        for (start, key) in [(0, 60), (288, 64)] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": 48}));
+        }
+        h.run_steps(2);
+        press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowRight);
+        assert_eq!(notes(&h), [(96, 48, 60), (0, 48, 64)], "the last beat comes round to the first");
+        press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowLeft);
+        assert_eq!(notes(&h), [(0, 48, 60), (288, 48, 64)]);
+        assert_eq!(h.state().session.history().0.last(), Some(&"Rotate notes"));
+        // Only the selection, and plain Ctrl still moves a bar.
+        h.state_mut().piano.selected = vec![1];
+        press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowRight);
+        assert_eq!(notes(&h), [(0, 48, 60), (0, 48, 64)]);
+        press(&mut h, Modifiers::COMMAND, Key::ArrowRight);
+        assert_eq!(notes(&h), [(0, 48, 60), (384, 48, 64)]);
     }
 
     #[test]

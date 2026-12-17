@@ -49,6 +49,10 @@ With notes selected:
 
 - <kbd>Shift</kbd>+<kbd>Up</kbd> / <kbd>Down</kbd> moves them a semitone,
   <kbd>Ctrl</kbd>+<kbd>Up</kbd> / <kbd>Down</kbd> an octave.
+- <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd> rotates them a snap step
+  through the pattern's bars: a note pushed past the end comes back in at the start, with its
+  pitch and length. With no notes selected it rotates those in the time selection, or else every
+  note. Rotating the other way puts them back.
 - <kbd>Ctrl</kbd>+<kbd>C</kbd>, <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Ctrl</kbd>+<kbd>V</kbd> copy, cut and
   paste. Paste puts the notes back where they were copied from, so move them afterwards.
 - <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates them right after themselves. With nothing selected it
