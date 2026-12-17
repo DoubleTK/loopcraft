@@ -125,6 +125,14 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("playlist.muteClips", "Mute clips", "", "", "clips (indexes), muted? (toggles when omitted)", mute_clips),
     cmd("playlist.makeUnique", "Make clip unique", "", "", "clip (it gets its own copy of its pattern, or of its audio channel)", make_unique),
+    cmd(
+        "playlist.duplicateUnique",
+        "Duplicate clip as unique",
+        "",
+        "",
+        "clip (a pattern clip), start? (ticks), track? (the clip's own when omitted): the copy plays its own copy of the pattern, with the clip's trim",
+        duplicate_unique,
+    ),
     cmd("playlist.soloTrack", "Solo playlist track", "", "", "track (mutes every other track; again unmutes them all)", solo_track),
     cmd("transport.loop", "Set loop region", "", "", "start, end (ticks; song mode loops over the region)", set_loop),
     cmd("transport.clearLoop", "Clear loop region", "", "", "", clear_loop),
@@ -834,6 +842,26 @@ fn make_unique(s: &mut Session, p: &Value) -> Result<Value> {
         clip.source = ClipSource::Pattern { index: pattern };
     }
     Ok(json!({"pattern": pattern}))
+}
+
+/// Places a copy of a pattern clip at `start` on `track` and makes it unique: the original keeps
+/// its pattern, and the copy keeps the clip's trim. One step; a track that does not take the copy
+/// (one locked to other content) leaves neither the clip nor the pattern behind.
+fn duplicate_unique(s: &mut Session, p: &Value) -> Result<Value> {
+    let (i, clip) = clip_at(s, p)?;
+    if !matches!(clip.source, ClipSource::Pattern { .. }) {
+        return Err(Error::BadParam(format!("clip {i} is not a pattern clip")));
+    }
+    let start = tick(p, "start").unwrap_or(clip.start).min(MAX_TICK);
+    let track = index(p, "track", clip.track)?;
+    if track >= s.project.tracks.len() {
+        return Err(missing("track", track));
+    }
+    let clips = &mut s.edit().clips;
+    clips.push(Clip { start, track, group: 0, ..clip });
+    let copy = clips.len() - 1;
+    let made = make_unique(s, &json!({"clip": copy}))?;
+    Ok(json!({"clip": copy, "pattern": made["pattern"]}))
 }
 
 /// Points audio clip `i` at a copy of channel `id`, placed after it in the rack. Unlike
@@ -2075,6 +2103,53 @@ mod tests {
         for bad in [json!({"track": 999}), json!({"track": -1}), json!({})] {
             assert!(s.execute("playlist.soloTrack", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_unique_copy_of_a_shared_trimmed_clip_lands_with_its_own_pattern() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-unique-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.loopproj");
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 4}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "playlist.addClip", json!({"start": 384, "track": 1}));
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 480, "len": 288, "offset": 96}));
+        let (originals, pattern) = (s.project.clips.clone(), s.project.patterns[0].clone());
+
+        let made = run(&mut s, "playlist.duplicateUnique", json!({"clip": 1, "start": 1536, "track": 2}));
+        assert_eq!(made, json!({"clip": 2, "pattern": 1}));
+        assert_eq!((s.project.clips.len(), s.project.patterns.len()), (3, 2), "one clip and one pattern added");
+        assert_eq!(s.project.clips[..2], originals[..], "the originals stay as they were");
+        let copy = Clip { source: ClipSource::Pattern { index: 1 }, start: 1536, track: 2, group: 0, ..originals[1].clone() };
+        assert_eq!(s.project.clips[2], copy, "the copy keeps the trim and length");
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 8, "pattern": 1}));
+        assert_eq!(s.project.patterns[0], pattern, "editing the copy leaves the shared pattern alone");
+        assert_ne!(s.project.patterns[1].notes, pattern.notes);
+
+        run(&mut s, "file.saveAs", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "file.open", json!({"path": path}));
+        assert_eq!((&opened.project.clips, &opened.project.patterns[0]), (&s.project.clips, &pattern), "and so it opens again");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // One undo takes both the clip and the pattern.
+        run(&mut s, "edit.undo", json!({})); // the step
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((&s.project.clips, s.project.patterns.len()), (&originals, 1));
+
+        // A locked track does not take the copy: nothing is added.
+        run(&mut s, "playlist.track", json!({"track": 2, "locked": true}));
+        assert!(s.execute("playlist.duplicateUnique", &json!({"clip": 1, "start": 1536, "track": 2})).unwrap_err().to_string().contains("locked"));
+        // Not even on the clip's own locked track, which holds only the shared pattern.
+        run(&mut s, "playlist.track", json!({"track": 1, "locked": true}));
+        assert!(s.execute("playlist.duplicateUnique", &json!({"clip": 1, "start": 1536})).is_err());
+        assert_eq!((&s.project.clips, s.project.patterns.len()), (&originals, 1));
+        s.edit().clips.push(Clip { source: ClipSource::Automation { index: 0 }, ..originals[0].clone() });
+        for bad in [json!({"clip": 2}), json!({"clip": 9}), json!({}), json!({"clip": 0, "track": 999})] {
+            assert!(s.execute("playlist.duplicateUnique", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.project.patterns.len(), 1);
     }
 
     #[test]
