@@ -174,8 +174,9 @@ pub(crate) fn choice<T: serde::de::DeserializeOwned>(p: &Value, key: &str, defau
 
 impl RenderOptions {
     /// These options with the ones in a command's parameters laid over them. Rates and tails are
-    /// brought into range; anything else that is off is refused.
-    fn with(mut self, p: &Value) -> Result<Self> {
+    /// brought into range; anything else that is off is refused. Public so that a caller with work
+    /// to do before the export (the CLI) can have its options refused first.
+    pub fn with(mut self, p: &Value) -> Result<Self> {
         self.format = choice(p, "format", self.format)?;
         self.mode = choice(p, "mode", self.mode)?;
         self.tail_mode = choice(p, "tail_mode", self.tail_mode)?;

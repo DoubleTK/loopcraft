@@ -53,6 +53,20 @@ as a script of its own, in order, and prints a JSON line per line it ran: `{"lin
 "result"}`.
 
 ```bash
+loopcraft-cli commands tempo --json           # the commands whose id or label holds "tempo"
+loopcraft-cli describe transport.tempo        # one command, with a JSON line to fill in
+loopcraft-cli script song.jsonl --bounce song.wav --save song.loopproj
+loopcraft-cli score --from-tempo intro.tempo.json --emit intro.jsonl --bounce intro.wav
+```
+
+`script` runs a `.loopscript` or a [JSON-lines script](manual/scripts.md#json-lines-scripts) on
+a new project (or `--project`) and can bounce it (48 kHz unless `--rate`; the selected pattern when
+there is no arrangement) and save it under another path. `score`
+builds a JSON-lines score whose sections land on a cue sheet's bars; `--emit` keeps the script to
+edit and run again. Both check every option before anything runs and refuse an output path that
+is an input or another output.
+
+```bash
 loopcraft-cli render beat.loopproj -o beat.wav
 loopcraft-cli render beat.loopproj -o loop.flac --pattern --bits 16 --tail wrap --normalize -1
 loopcraft-cli render beat.loopproj -o beat.mp3 --kbps 320
@@ -217,7 +231,8 @@ them: `jobs.<id>` and `jobs.<id>.cancel` while one runs, then `jobs.done.<id>`,
 `jobs.done.<id>.dismiss`. The question asked when a project is closed under a render has
 `confirm.wait`, `confirm.canceljob` and `confirm.keepworking`.
 
-`loopcraft-cli --help` lists every subcommand: `commands`, `info`, `run`, `render`, `convert`, `mcp`, `control`.
+`loopcraft-cli --help` lists every subcommand: `commands`, `describe`, `script`, `score`,
+`info`, `run`, `render`, `convert`, `mcp`, `control`.
 With no arguments it prints that help on stderr and exits 2.
 
 ### Time signature and tempo along the song

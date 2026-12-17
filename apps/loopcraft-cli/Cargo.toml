@@ -24,6 +24,9 @@ loopcraft-audiofile = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
+craft-atomic = { workspace = true }
+# Whether two paths are one file, hard links included.
+same-file = "1.0.6"
 
 [dev-dependencies]
 clap_complete = { workspace = true }

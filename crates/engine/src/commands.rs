@@ -68,7 +68,7 @@ pub const CORE: &[Command] = &[
     )),
     no_history(cmd("file.open", "Open…", "File/Open…", "Ctrl+O", "path", file_open)),
     cmd("file.save", "Save", "File/Save", "Ctrl+S", "path?", file_save),
-    cmd("file.saveAs", "Save as…", "File/Save as…", "Ctrl+Shift+S", "path", file_save),
+    cmd("file.saveAs", "Save as…", "File/Save as…", "Ctrl+Shift+S", "path", file_save_as),
     cmd("file.export", "WAV file…", "File/Export/WAV file…", "Ctrl+R", EXPORT_PARAMS, |s, p| export(s, p, Format::Wav, Split::Single)),
     cmd("file.saveNewVersion", "Save new version", "File/Save new version", "Ctrl+Alt+S", "", file_save_new_version),
     no_history(cmd("file.revert", "Revert to saved", "File/Revert to saved", "", "", file_revert)),
@@ -471,11 +471,18 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"warnings": warnings}))
 }
 
+/// Never falls back to the open project's own file, as [`file_save`] does without a path.
+fn file_save_as(s: &mut Session, p: &Value) -> Result<Value> {
+    path_of(p)?;
+    file_save(s, p)
+}
+
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut path = text(p, "path")
-        .map(str::to_string)
-        .or_else(|| s.path.clone())
-        .ok_or_else(|| Error::BadParam("'path' is required for a project that was never saved".into()))?;
+    let mut path = match p.get("path") {
+        None | Some(Value::Null) => s.path.clone().ok_or_else(|| Error::BadParam("'path' is required for a project that was never saved".into()))?,
+        // A path that is given but is none is an error, not a save in place.
+        Some(_) => path_of(p)?.to_string(),
+    };
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
