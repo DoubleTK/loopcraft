@@ -66,7 +66,7 @@ const TOOLS: [(Tool, &str, &str); 6] = [
     (Tool::Paint, "paint", "Paint: drag to lay copies of the selected pattern end to end along a track"),
     (Tool::Delete, "delete", "Delete: click or drag over clips to remove them"),
     (Tool::Mute, "mute", "Mute: click a clip to mute or unmute it"),
-    (Tool::Slice, "slice", "Slice: click a clip to cut it in two at the grid"),
+    (Tool::Slice, "slice", "Slice: click a clip to cut it in two at the grid, or drag up or down across lanes to cut every clip crossed"),
     (Tool::Select, "select", "Select: drag a box around clips, click one to pick it, drag the selection to move it"),
 ];
 
@@ -88,6 +88,8 @@ enum Drag {
     /// Clips `step` ticks apart from the tick `origin`, laid wherever the pointer goes; `last` is
     /// the track and step it was on.
     Paint { origin: u32, step: u32, last: (usize, i64) },
+    /// The slice tool drawn from here: let go, it cuts the clips of every lane it crossed.
+    Knife { origin: Pos2 },
 }
 
 pub(crate) struct View {
@@ -1409,6 +1411,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let ClipSource::Automation { index } = c.source else { return None };
         Some((i, index, autocurve::hit(&curve_of(c, cr), project.automation.get(index)?, pos)?))
     };
+    // A knife stroke from `from` to `to`: the grid line it cuts at (nearest where it ends), and the
+    // clips in sight on the lanes it crossed that lie across that line.
+    let knifed = |from: Pos2, to: Pos2| {
+        let (tick, top, bottom) = (nearest(to.x), from.y.min(to.y).max(grid.top()), from.y.max(to.y).min(grid.bottom()));
+        let crossed = project.clips.iter().enumerate().filter(|(_, c)| {
+            let cr = clip_rect(c);
+            shown(c) && cr.top() < bottom && cr.bottom() > top && c.start < tick && tick < c.end()
+        });
+        (tick, crossed.map(|(i, _)| i).collect::<Vec<_>>())
+    };
     // A click that closes the menu does nothing else.
     let menu_open = resp.context_menu_opened();
     let key = app.drag_key("clip");
@@ -1453,6 +1465,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     None => Drag::Move { clip: i, grab },
                 })
             }
+            (Tool::Slice, _) if !ctrl => Some(Drag::Knife { origin }),
             (Tool::Select, None) => Some(Drag::Band { origin }),
             (_, None) if ctrl => Some(Drag::Band { origin }),
             _ => None,
@@ -1547,9 +1560,20 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 }
                 app.playlist.drag = Some(Drag::Paint { origin, step, last: (track, at) });
             }
+            Drag::Knife { origin } => {
+                let x = x_of(knifed(origin, pos).0 as f32);
+                g.line_segment([pos2(x, origin.y), pos2(x, pos.y)], Stroke::new(2.0, t::ACCENT()));
+            }
         }
     }
     if resp.drag_stopped() {
+        // Every cut of the stroke is one undo step.
+        if let (Some(Drag::Knife { origin }), Some(to)) = (app.playlist.drag, ui.input(|i| i.pointer.interact_pos())) {
+            let (tick, clips) = knifed(origin, to);
+            if !clips.is_empty() {
+                app.clip_command("playlist.split", json!({"clips": clips, "tick": tick, "inSight": true}));
+            }
+        }
         app.playlist.drag = None;
     }
     // The delete tool takes every clip the pointer crosses.
@@ -2103,6 +2127,35 @@ mod tests {
         rig.click("playlist.snap");
         rig.click("playlist.snap.0");
         assert_eq!(rig.app().session.view.arrange.snap, None);
+    }
+
+    #[test]
+    fn the_knife_cuts_the_clips_of_every_lane_it_crosses_in_one_undo_step() {
+        use crate::rig::Rig;
+        use loopcraft_engine::views::Snap;
+        let mut session = Session::default();
+        (session.view.browser, session.view.snap, session.view.arrange.tool) = (false, Snap::Beat, Tool::Slice);
+        for track in 0..4 {
+            session.execute("playlist.addClip", &json!({"track": track, "start": 0, "len": 384})).unwrap();
+        }
+        session.execute("playlist.setClip", &json!({"clip": 1, "offset": 48})).unwrap();
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        let clips = |rig: &Rig| rig.app().session.project.clips.iter().map(|c| (c.track, c.start, c.len, c.offset)).collect::<Vec<_>>();
+        let before = clips(&rig);
+        // Down through the first three lanes, let go just past the half-bar line: the fourth is left alone.
+        let (first, third) = (rig.rect("playlist.clip0"), rig.rect("playlist.clip2"));
+        let x = first.left() + 200.0 * rig.app().playlist.px_per_tick;
+        rig.drag(pos2(x, first.center().y), pos2(x, third.center().y));
+        let cut = [(0, 0, 192, 0), (1, 0, 192, 48), (2, 0, 192, 0), (3, 0, 384, 0), (0, 192, 192, 192), (1, 192, 192, 240), (2, 192, 192, 192)];
+        assert_eq!(clips(&rig), cut);
+        assert_eq!(rig.app().session.history().0.last(), Some(&"Split at playhead"));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(clips(&rig), before, "one undo joins them all again");
+        // A stroke that crosses no clip at its line changes nothing.
+        let history = rig.app().session.history();
+        let empty = x + 600.0 * rig.app().playlist.px_per_tick;
+        rig.drag(pos2(empty, first.center().y), pos2(empty, third.center().y));
+        assert_eq!((clips(&rig), rig.app().session.history()), (before, history));
     }
 
     /// An audio clip's own handles and drags, its keys, and the dialog its menu opens.
