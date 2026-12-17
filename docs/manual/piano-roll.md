@@ -159,8 +159,10 @@ at. The flag goes with the note through copy, paste, the note tools and undo.
 
 ## The event lane
 
-The strip under the grid shows one stem per note. Drag a stem's handle up or down. The button at its
-left chooses what the stems show (**Velocity**, **Pan**, **Fine pitch**, **Filter cutoff**,
+The strip under the grid shows one stem per note. Drag a stem's handle up or down. To give several
+notes one value, hold Shift, press at that height and drag across them: every stem the pointer
+crosses takes the value where you pressed, and one undo puts them all back. The button at the
+strip's left chooses what the stems show (**Velocity**, **Pan**, **Fine pitch**, **Filter cutoff**,
 **Resonance** or **Release**) and offers **LFO…** and
 **Scale levels…** to shape them across many notes.
 

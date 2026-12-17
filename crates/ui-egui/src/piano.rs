@@ -99,15 +99,22 @@ impl Lane {
         }
     }
 
+    /// The value at height `frac`, as the note stores it (fine pitch in whole cents).
+    fn level(self, frac: f32) -> f32 {
+        match self {
+            Lane::Velocity => frac,
+            Lane::Fine => (frac * 200.0 - 100.0).round(),
+            _ => frac * 2.0 - 1.0,
+        }
+    }
+
     /// The command that gives note `index` the value at height `frac`.
     fn set(self, index: usize, frac: f32) -> (&'static str, Value) {
+        let (level, field) = (self.level(frac), self.names().1);
         match self {
-            Lane::Velocity => ("note.set", json!({"index": index, "vel": frac})),
-            Lane::Pan => ("note.set", json!({"index": index, "pan": frac * 2.0 - 1.0})),
-            Lane::Fine => ("note.fine", json!({"indexes": [index], "cents": (frac * 200.0 - 100.0).round()})),
-            Lane::Cutoff => ("note.set", json!({"index": index, "cutoff": frac * 2.0 - 1.0})),
-            Lane::Resonance => ("note.set", json!({"index": index, "resonance": frac * 2.0 - 1.0})),
-            Lane::Release => ("note.set", json!({"index": index, "release": frac * 2.0 - 1.0})),
+            Lane::Velocity => ("note.set", json!({"index": index, "vel": level})),
+            Lane::Fine => ("note.fine", json!({"indexes": [index], "cents": level})),
+            _ => ("note.set", json!({"index": index, field: level})),
         }
     }
 }
@@ -210,6 +217,11 @@ pub(crate) struct View {
     pub lane: Lane,
     /// The note whose handle a drag in the lane edits, picked as it began.
     lane_note: Option<usize>,
+    /// A drag pressed with Shift in the lane, giving the notes it crosses `lane_level` (a height
+    /// in the lane, 0..1, where it was pressed). `lane_shift`: the last press in the lane had Shift.
+    lane_sweep: widgets::Sweep,
+    lane_level: f32,
+    lane_shift: bool,
     /// Rows the tool strip took last frame: it wraps when the window is too narrow for one.
     strip_rows: usize,
     /// The keyboard's cursor on the grid (a tick and a key), and where a selection made with
@@ -275,6 +287,9 @@ impl Default for View {
             held: Held::default(),
             lane: Lane::default(),
             lane_note: None,
+            lane_sweep: widgets::Sweep::default(),
+            lane_level: 0.0,
+            lane_shift: false,
             cursor: (0, loopcraft_project::ROOT_KEY),
             anchor: None,
             passing: None,
@@ -769,7 +784,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let lane = Rect::from_min_max(pos2(ruler.left(), rect.bottom() - VEL_H), rect.max);
     let grid = Rect::from_min_max(ruler.left_bottom(), lane.right_top());
     let keys = Rect::from_min_max(pos2(rect.left(), grid.top()), grid.left_bottom());
-    if app.session.record.auto_scroll && !app.session.song_mode && app.transport.playing && !app.input_batched() && !app.piano.sweep.pins_view(ui) {
+    if app.session.record.auto_scroll
+        && !app.session.song_mode
+        && app.transport.playing
+        && !app.input_batched()
+        && !app.piano.sweep.pins_view(ui)
+        && !app.piano.lane_sweep.pins_view(ui)
+    {
         crate::follow(&mut app.piano.scroll, app.transport.tick as f32, grid.width() / app.piano.px_per_tick, project.bar_ticks());
     }
     let (ppt, scroll, top_key) = (app.piano.px_per_tick, app.piano.scroll, app.piano.top_key);
@@ -1766,11 +1787,34 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         Sense::click_and_drag(),
         &format!("{label}: drag a note's handle up or down, Shift+drag across notes to give them all one value"),
     );
+    // The lane's value at height `y`. Near the centre line, pan and pitch settle on it.
+    let frac_at = |y: f32| {
+        let frac = ((lane.bottom() - y) / (lane.height() - 6.0)).clamp(0.0, 1.0);
+        if kind.bipolar() && (frac - 0.5).abs() < 0.05 { 0.5 } else { frac }
+    };
+    // Pressed with Shift, a drag sweeps: every note whose handle its path crosses, up to where it
+    // is let go, takes the value where the press landed, all in one undo step.
+    for press in widgets::Sweep::presses_on(ui, &resp, &[PointerButton::Primary]) {
+        app.piano.lane_shift = press.modifiers.shift;
+        if press.modifiers.shift {
+            app.gesture += 1;
+            app.piano.lane_level = frac_at(press.at.y);
+            let key = app.drag_key(name);
+            app.piano.lane_sweep.press(ui, press, key);
+        }
+    }
+    for swept in app.piano.lane_sweep.take(ui, &resp).0 {
+        let crossed = |n: &Note| swept.path.iter().any(|(a, b)| (a.x.min(b.x)..=a.x.max(b.x)).contains(&x_of(n.start as f32)));
+        let indexes: Vec<usize> = notes.iter().enumerate().filter(|(_, n)| crossed(n)).map(|(i, _)| i).collect();
+        if !indexes.is_empty() {
+            app.exec("note.props", json!({"channel": channel, "indexes": indexes, name: kind.level(app.piano.lane_level), "drag": swept.key}));
+        }
+    }
     // The note a press edits is picked as it lands and kept for the drag. The notes of a chord
     // share a start: of those, the selected one, else the one whose handle is nearest the pointer.
     // It is picked where the pointer went down, however far it has moved by the time the drag is
-    // known; where the pointer is now sets the value.
-    let pressed = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged());
+    // known; where the pointer is now sets the value. A drag pressed with Shift is a sweep instead.
+    let pressed = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged() && !app.piano.lane_shift);
     let origin = ui.input(|i| i.pointer.press_origin());
     if let Some(pos) = pressed.filter(|_| resp.clicked() || resp.drag_started() || app.piano.lane_note.is_none()).map(|now| origin.unwrap_or(now)) {
         let near = |n: &Note| (x_of(n.start as f32) - pos.x).abs();
@@ -1787,26 +1831,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .map(|(i, _)| i)
         });
     }
-    if let Some(pos) = pressed {
-        // Shift sweeps: every note whose handle the pointer crossed since the last frame (since
-        // the press as the drag begins) takes the value at its height.
-        let targets: Vec<usize> = if resp.dragged() && ui.input(|i| i.modifiers.shift) {
-            let from = if resp.drag_started() { origin.map_or(pos.x, |o| o.x) } else { pos.x - ui.input(|i| i.pointer.delta().x) };
-            let (lo, hi) = (from.min(pos.x), from.max(pos.x));
-            notes.iter().enumerate().filter(|(_, n)| (lo..=hi).contains(&x_of(n.start as f32))).map(|(i, _)| i).collect()
-        } else {
-            app.piano.lane_note.filter(|i| *i < notes.len()).into_iter().collect()
-        };
-        let frac = ((lane.bottom() - pos.y) / (lane.height() - 6.0)).clamp(0.0, 1.0);
-        // Near the centre line, pan and pitch settle on it.
-        let frac = if kind.bipolar() && (frac - 0.5).abs() < 0.05 { 0.5 } else { frac };
-        for i in targets {
-            let (command, mut params) = kind.set(i, frac);
-            params["channel"] = json!(channel);
-            // One undo step per drag.
-            params["drag"] = json!(app.drag_key(name));
-            app.exec(command, params);
-        }
+    if let Some(pos) = pressed
+        && let Some(i) = app.piano.lane_note.filter(|i| *i < notes.len())
+    {
+        let (command, mut params) = kind.set(i, frac_at(pos.y));
+        params["channel"] = json!(channel);
+        // One undo step per drag.
+        params["drag"] = json!(app.drag_key(name));
+        app.exec(command, params);
     }
     if !resp.dragged() {
         app.piano.lane_note = None;
@@ -2006,16 +2038,23 @@ mod tests {
         };
         let history = h.state().session.history().0.len();
         let (grid, lane) = (rect_of(&h, "piano.grid"), rect_of(&h, "piano.lane"));
-        let at = |tick: f32| pos2(grid.left() + tick, lane.bottom() - (lane.height() - 6.0) * 0.5);
-        // From between the first and second handles to between the third and fourth, Shift held.
-        let path: Vec<Pos2> = (0..=8).map(|step| at(144.0 + 24.0 * step as f32)).collect();
-        h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
-        drag_through(&mut h, &path, Modifiers::SHIFT);
-        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
-        h.run_steps(1);
+        let at = |tick: f32, frac: f32| pos2(grid.left() + tick, lane.bottom() - (lane.height() - 6.0) * frac);
+        let shift = Modifiers::SHIFT;
+        // Pressed at 50% between the first and second handles, with Shift held throughout.
+        h.input_mut().events.extend([egui::Event::ModifiersChanged(shift), egui::Event::PointerMoved(at(144.0, 0.5)), button(at(144.0, 0.5), true, shift)]);
+        h.run_steps(2);
+        // Across the second handle, then drifting up before the third.
+        for to in [at(200.0, 0.5), at(250.0, 0.8)] {
+            h.event(egui::Event::PointerMoved(to));
+            h.run_steps(2);
+        }
+        // Down across the third handle and let go between the third and fourth, in one frame.
+        let end = at(336.0, 0.3);
+        h.input_mut().events.extend([egui::Event::PointerMoved(end), button(end, false, shift), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        h.run_steps(3);
         let swept = vels(&h);
-        assert!(swept[0] == 0.9 && swept[3] == 0.4, "{swept:?}");
-        assert!((swept[1] - 0.5).abs() < 0.01 && (swept[2] - 0.5).abs() < 0.01, "{swept:?}");
+        assert_eq!([swept[0], swept[3]], [0.9, 0.4], "the outer notes keep theirs");
+        assert!(swept[1] == swept[2] && (swept[1] - 0.5).abs() < 0.01, "the crossed notes take the value where the sweep was pressed: {swept:?}");
         assert_eq!(h.state().session.history().0.len(), history + 1, "one undo step");
         h.state_mut().exec("edit.undo", json!({}));
         assert_eq!(vels(&h), [0.9, 0.2, 0.7, 0.4]);
