@@ -1,6 +1,6 @@
 //! Recording options and the recording in progress: the Options-menu switches (count-in, start on
-//! input, blend, loop record, step edit, auto scrolling), the pass over a pattern that played notes
-//! are recorded in, step recording, and the score log of what was played lately.
+//! input, blend, loop record, step edit, auto and smooth scrolling), the pass over a pattern that
+//! played notes are recorded in, step recording, and the score log of what was played lately.
 //!
 //! A frontend arms Record (`transport.record`), sends every key of the typing keyboard and of its
 //! MIDI inputs through `record.key`, and while a pattern plays with Record armed reports the pass
@@ -37,6 +37,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("options.loopRecord", "Loop record", "Options/Loop record", "", ON, |s, p| option(s, p, |o| &mut o.loop_record)),
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
+    cmd("options.smoothScroll", "Smooth scrolling", "Options/Smooth scrolling", "", ON, |s, p| option(s, p, |o| &mut o.smooth_scroll)),
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
     cmd("transport.record", "Record", "", "Shift+R", ON, |s, p| {
         s.live.armed = flag(p, "on").unwrap_or(!s.live.armed);
@@ -96,6 +97,8 @@ pub struct RecordOptions {
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
     pub auto_scroll: bool,
+    /// Following scrolls on every frame, the playhead held mid-window; off, a page at a time.
+    pub smooth_scroll: bool,
     /// With Record armed and the song playing, a parameter that is moved writes its automation clip
     /// (see [`crate::autoedit`]).
     pub record_automation: bool,
@@ -112,6 +115,7 @@ impl Default for RecordOptions {
             loop_record: true,
             step_edit: false,
             auto_scroll: true,
+            smooth_scroll: false,
             record_automation: false,
             punch: false,
         }
@@ -367,6 +371,7 @@ impl Session {
             "options.stepEdit" => o.step_edit,
             "options.loopRecord" => o.loop_record,
             "options.autoScroll" => o.auto_scroll,
+            "options.smoothScroll" => o.smooth_scroll,
             "options.recordAutomation" => o.record_automation,
             "options.punch" => o.punch,
             "options.monitorInput" => self.monitor_input,
@@ -439,6 +444,7 @@ mod tests {
             ("options.stepEdit", "step_edit", false),
             ("options.loopRecord", "loop_record", true),
             ("options.autoScroll", "auto_scroll", true),
+            ("options.smoothScroll", "smooth_scroll", false),
         ] {
             assert_eq!((s.checked(id), &s.inspect()["options"][name]), (Some(default), &json!(default)), "{id}");
             assert_eq!(run(&mut s, id, json!({}))["on"], !default);
