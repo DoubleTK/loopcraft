@@ -596,6 +596,7 @@ impl Session {
             "options.monitorInput" => self.monitor_input,
             "options.metronome" => self.metronome,
             "options.typingKeyboard" => self.typing_keyboard,
+            "options.playCutNotes" => self.project.play_cut_notes,
             "options.recordAudio" => self.record_audio,
             "perform.toggle" => self.perform.on,
             "script.record" => self.scripts.recording().is_some(),
