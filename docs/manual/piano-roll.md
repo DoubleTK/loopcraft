@@ -112,6 +112,7 @@ With neither selection active, they edit every note.
 | Transpose, Length…, Fine pitch… | Semitones, a fixed length in ticks, cents |
 | Properties… | The note properties dialog |
 | Select all, Invert selection | |
+| Select stacked duplicates | Selects the extra notes of exact stacks (same key, start and length), leaving one of each stack unselected, so <kbd>Delete</kbd> removes the extras |
 
 A dialog shows the tool's settings with small buttons to step each value, says what it will act on,
 and has **Apply** (<kbd>Enter</kbd>) and **Close** (<kbd>Esc</kbd>). Apply is one undo step.

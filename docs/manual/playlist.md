@@ -250,7 +250,9 @@ Use it to save processor load on a finished track.
 
 ## The ruler
 
-- Click or drag to move the song position.
+- Click or drag to move the song position. With **Remember start position** on (Options menu, or
+  right-click the Stop button), Stop
+  goes back to the position you last set instead of the start, so every take starts there.
 - <kbd>Ctrl</kbd>+drag sets the **loop region**: in song mode, playback loops over it.
   <kbd>Ctrl</kbd>+click clears it.
 - <kbd>Shift</kbd>+drag makes a **time selection**. <kbd>Shift</kbd>+click clears it.
@@ -278,7 +280,7 @@ Right-click a marker to choose what it does in song mode, or to delete it.
 | End the song here | Red | The song ends here: playback wraps or stops, and an export is this long |
 | Jump to another marker | Blue | Playback goes on at the marker you pick in its submenu, or at the start of the song. Moving that marker takes the jump with it |
 | Pause here | Amber | Playback stops on the marker; Play goes on from it |
-| Stop here | Salmon | Playback stops and goes back to the start, as Stop does |
+| Stop here | Salmon | Playback stops and goes back to the start, as Stop does: with **Remember start position** on, to the position you last set instead |
 | Start recording | Pink | Record turns on as the song passes it |
 | Skip to the next marker | Teal | Playback passes over what lies between it and the next marker |
 

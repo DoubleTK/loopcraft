@@ -239,6 +239,13 @@ mod tests {
         assert_eq!(names(&s), "ABCD");
         // Find first empty picks the first without notes, used or not.
         assert_eq!(run(&mut s, "pattern.firstEmpty", json!({}))["pattern"], 1);
+        // Find next empty looks after the selected pattern only, and makes one past the end.
+        for id in ["pattern.nextEmpty", "pattern.nextEmptyNoName"] {
+            let mut s = session();
+            run(&mut s, "pattern.select", json!({"pattern": 2}));
+            assert_eq!((run(&mut s, id, json!({}))["pattern"].clone(), s.pattern, names(&s).as_str()), (json!(3), 3, "ABCD"), "{id}");
+            assert_eq!((run(&mut s, id, json!({}))["pattern"].clone(), s.pattern, s.project.patterns.len()), (json!(4), 4, 5), "{id}");
+        }
         // Nothing but empty patterns: one stays, the selected one.
         let mut empty = Session::default();
         run(&mut empty, "pattern.add", json!({"name": "Two"}));

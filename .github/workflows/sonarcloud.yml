@@ -21,4 +21,8 @@ jobs:
   sonarcloud:
     # Tracked at @main so org-wide CI improvements propagate without PR churn.
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
+    # Rust coverage runs its instrumented build with CRAFT_HOSTILE_DIVISOR=8, which the fuzz test's
+    # render budget reads (crates/engine/tests/fuzz/main.rs).
+    with:
+      sampled-rust-tests: true
     secrets: inherit

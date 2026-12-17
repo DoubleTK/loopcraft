@@ -490,8 +490,61 @@ fn sound_render(s: &Session, rng: &mut Rng) -> Result<(), String> {
     rendered(&s.project, &s.bank(), rng)
 }
 
-/// How long a render of a few seconds of audio may take, at its fastest of two tries.
+/// How long a render of a few seconds of audio may take, at its fastest of two tries, counted as the
+/// calling thread's CPU time (see [`Stopwatch`]). The wall clock also counts the time the other
+/// tests of a loaded, instrumented run keep the render off the CPU, so it measures the runner.
 const RENDER_BUDGET: Duration = Duration::from_secs(10);
+
+/// How long one command step of the sweep may take, counted the same way as a render. Past it the
+/// step is a hang (see `fuzz`).
+const STEP_BUDGET: Duration = Duration::from_secs(20);
+
+/// The factor on each budget for a sampled run: one that sets `CRAFT_HOSTILE_DIVISOR` above 1, as the
+/// coverage job does for its instrumented build. Its renders measured 12.4 to 15.7 s against the
+/// 10 s [`RENDER_BUDGET`], so the budgets are doubled there. The divisor itself is not the factor:
+/// it samples cases, it does not make each render or step faster.
+const INSTRUMENTED_FACTOR: u32 = 2;
+
+/// `base` on the normal gate, [`INSTRUMENTED_FACTOR`] times it when `CRAFT_HOSTILE_DIVISOR` (the same
+/// variable the hostile-input sweeps sample by) is above 1.
+fn budget_for(base: Duration) -> Duration {
+    let sampled = std::env::var("CRAFT_HOSTILE_DIVISOR").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|divisor| divisor > 1);
+    if sampled { base * INSTRUMENTED_FACTOR } else { base }
+}
+
+/// The CPU time the calling thread has used, on Linux (`CLOCK_THREAD_CPUTIME_ID`). `None` where the
+/// platform has no such clock: a [`Stopwatch`] then reads the wall clock.
+#[cfg(target_os = "linux")]
+fn thread_cpu_time() -> Option<Duration> {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Some(Duration::new(u64::try_from(time.tv_sec).ok()?, u32::try_from(time.tv_nsec).ok()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// Times a span by the calling thread's CPU time where the platform has that clock, else by the wall
+/// clock. Work the span hands to other threads is not counted: the sweep runs its jobs sliced, on
+/// the calling thread, so there the whole of a step is counted.
+struct Stopwatch {
+    began: Instant,
+    cpu: Option<Duration>,
+}
+
+impl Stopwatch {
+    fn start() -> Self {
+        Self { began: Instant::now(), cpu: thread_cpu_time() }
+    }
+
+    fn elapsed(&self) -> Duration {
+        match (self.cpu, thread_cpu_time()) {
+            (Some(before), Some(after)) => after.saturating_sub(before),
+            _ => self.began.elapsed(),
+        }
+    }
+}
 
 /// As [`sound_render`], for any project: one that was never loaded or repaired must render as safely.
 pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -> Result<(), String> {
@@ -501,9 +554,9 @@ pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -
     let short = loopcraft_audio::ticks_to_secs(project, project.pattern_len(pattern)) < 20.0;
     let (mode, span) = if short && rng.chance(50) { (PlayMode::Pattern(pattern), None) } else { (PlayMode::Song, Some((start, start.saturating_add(48)))) };
     let render = || {
-        let began = Instant::now();
+        let clock = Stopwatch::start();
         let (audio, _) = render_span(project.clone(), bank.clone(), 8000, mode, span, 0.05);
-        (audio, began.elapsed())
+        (audio, clock.elapsed())
     };
     let (first, took) = caught(render).map_err(|panic| format!("rendering {mode:?} {span:?} panicked: {panic}"))?;
     if first.frames() > 8000 * 60 {
@@ -516,8 +569,9 @@ pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -
     // The faster of the two renders is held to the limit: a render that never ends or runs away is slow
     // both times, while one that the other tests on a loaded or instrumented runner starved once is not.
     let fastest = took.min(took_again);
-    if fastest > RENDER_BUDGET {
-        return Err(format!("rendering {mode:?} {span:?} took {took:?} and then {took_again:?}, and made {} frames", first.frames()));
+    let budget = budget_for(RENDER_BUDGET);
+    if fastest > budget {
+        return Err(format!("rendering {mode:?} {span:?} took {took:?} and then {took_again:?} (budget {budget:?}), and made {} frames", first.frames()));
     }
     if fingerprint(&first) != fingerprint(&second) {
         return Err(format!("rendering {mode:?} {span:?} twice gave two different results"));
@@ -697,6 +751,7 @@ fn fuzz(from: Start, seed: u64, steps: usize) -> Vec<String> {
     if let Err(what) = sound(&s) {
         return vec![format!("{from:?} is unsound from the start: {what}")];
     }
+    let step_budget = budget_for(STEP_BUDGET);
     for step in 0..steps {
         let mut at = rng.below(COMMANDS.len());
         if replaces(&COMMANDS[at]) && rng.chance(85) {
@@ -708,9 +763,9 @@ fn fuzz(from: Start, seed: u64, steps: usize) -> Vec<String> {
             eprintln!("> {from:?} seed {seed} step {step}: {} {}", command.id, params.to_string().chars().take(300).collect::<String>());
         }
         let before = s.project.clone();
-        let began = Instant::now();
+        let clock = Stopwatch::start();
         let outcome = caught(|| s.execute(command.id, &params));
-        let took = began.elapsed();
+        let took = clock.elapsed();
         *TALLY.lock().unwrap().entry(command.id).or_default() += usize::from(matches!(outcome, Ok(Ok(_))));
         if let Ok(Ok(answer)) = &outcome {
             strings(answer, &mut seen);
@@ -730,7 +785,7 @@ fn fuzz(from: Start, seed: u64, steps: usize) -> Vec<String> {
         }
         let verdict = match outcome {
             Err(panic) => Err(format!("panicked: {panic}")),
-            Ok(_) if took > Duration::from_secs(20) => Err(format!("took {took:?}")),
+            Ok(_) if took > step_budget => Err(format!("took {took:?}, over the {step_budget:?} budget for a step")),
             Ok(Err(_)) if !kept => Err("failed, and left another project behind".into()),
             Ok(_) => sound(&s).and_then(|()| {
                 // Taking the step back and making it again leads to the same project.
