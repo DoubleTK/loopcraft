@@ -246,7 +246,8 @@ Use it to save processor load on a finished track.
 
 ## The ruler
 
-- Click or drag to move the song position.
+- Click or drag to move the song position. With **Options ▸ Remember start position** on, Stop
+  goes back to the position you last set instead of the start, so every take starts there.
 - <kbd>Ctrl</kbd>+drag sets the **loop region**: in song mode, playback loops over it.
   <kbd>Ctrl</kbd>+click clears it.
 - <kbd>Shift</kbd>+drag makes a **time selection**. <kbd>Shift</kbd>+click clears it.

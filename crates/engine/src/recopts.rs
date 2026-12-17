@@ -36,6 +36,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("options.loopRecord", "Loop record", "Options/Loop record", "", ON, |s, p| option(s, p, |o| &mut o.loop_record)),
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
+    cmd("options.rememberStart", "Remember start position", "Options/Remember start position", "", ON, |s, p| option(s, p, |o| &mut o.remember_start)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
     cmd("transport.record", "Record", "", "Shift+R", ON, |s, p| {
@@ -101,6 +102,9 @@ pub struct RecordOptions {
     pub record_automation: bool,
     /// An audio take keeps only what falls inside the time selection, else the loop region.
     pub punch: bool,
+    /// Stop goes back to the song position last set (a click on the ruler), not to the start, so
+    /// every take starts there.
+    pub remember_start: bool,
 }
 
 impl Default for RecordOptions {
@@ -114,6 +118,7 @@ impl Default for RecordOptions {
             auto_scroll: true,
             record_automation: false,
             punch: false,
+            remember_start: false,
         }
     }
 }
@@ -127,6 +132,9 @@ pub struct Live {
     pub step: Tick,
     /// A recording was cancelled: a frontend capturing audio lets its take go and resets this.
     pub cancelled: bool,
+    /// The song position the last `transport.seek` set: where Stop goes back to while
+    /// [`RecordOptions::remember_start`] is on.
+    pub start: f64,
     /// The keys that are down.
     held: u32,
     /// The grid of the chord written at the step cursor: the cursor moves on when its keys are up.
@@ -369,6 +377,7 @@ impl Session {
             "options.autoScroll" => o.auto_scroll,
             "options.recordAutomation" => o.record_automation,
             "options.punch" => o.punch,
+            "options.rememberStart" => o.remember_start,
             "options.monitorInput" => self.monitor_input,
             "options.metronome" => self.metronome,
             "options.typingKeyboard" => self.typing_keyboard,
@@ -439,6 +448,7 @@ mod tests {
             ("options.stepEdit", "step_edit", false),
             ("options.loopRecord", "loop_record", true),
             ("options.autoScroll", "auto_scroll", true),
+            ("options.rememberStart", "remember_start", false),
         ] {
             assert_eq!((s.checked(id), &s.inspect()["options"][name]), (Some(default), &json!(default)), "{id}");
             assert_eq!(run(&mut s, id, json!({}))["on"], !default);
@@ -467,6 +477,38 @@ mod tests {
         assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)), "the first note starts the song");
         run(&mut s, "transport.record", json!({"on": false}));
         assert_eq!(lead_in(&s).0, LeadIn::None);
+    }
+
+    #[test]
+    fn stop_goes_back_to_the_remembered_start_while_the_switch_is_on() {
+        let mut s = Session::default();
+        run(&mut s, "transport.mode", json!({"mode": "song"}));
+        let pos = |s: &Session| s.with_renderer(|r| r.pos_ticks());
+        // Plays into the next bar and stops, twice: where each Stop leaves the playhead.
+        let takes = |s: &mut Session| {
+            [0; 2].map(|_| {
+                run(s, "transport.play", json!({}));
+                s.with_renderer(|r| r.seek(r.pos_ticks() + 384.0));
+                run(s, "transport.stop", json!({}));
+                pos(s)
+            })
+        };
+        let bar = |n: f64| (n - 1.0) * 384.0;
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [0.0; 2], "off: Stop goes back to the start");
+
+        run(&mut s, "options.rememberStart", json!({"on": true}));
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [bar(5.0); 2], "every take starts where the ruler was clicked");
+        run(&mut s, "transport.seek", json!({"tick": bar(3.0)}));
+        assert_eq!(takes(&mut s), [bar(3.0); 2], "the latest seek wins");
+
+        // Switching mode forgets it, and so does turning the switch off.
+        run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+        assert_eq!(takes(&mut s), [0.0; 2]);
+        run(&mut s, "transport.seek", json!({"tick": 96}));
+        run(&mut s, "options.rememberStart", json!({"on": false}));
+        assert_eq!(takes(&mut s), [0.0; 2]);
     }
 
     #[test]

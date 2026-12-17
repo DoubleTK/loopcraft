@@ -481,7 +481,7 @@ impl Session {
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
-        let lead_in = self.lead_in();
+        let (lead_in, start) = (self.lead_in(), if self.record.remember_start { self.live.start } else { 0.0 });
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
@@ -497,6 +497,7 @@ impl Session {
                 r.metronome = metronome;
                 r.set_monitor(monitor);
                 r.lead_in = lead_in;
+                r.start = start;
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);
@@ -647,8 +648,10 @@ impl Session {
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
         self.perform = perform::State::default();
+        self.live.start = 0.0;
         self.with_renderer(|r| {
             r.perform(false, 0.0);
+            r.start = 0.0;
             r.stop();
         });
         self.cancel_placing_jobs();

@@ -530,6 +530,9 @@ pub struct Renderer {
     clicks: Vec<(usize, f32, f32)>,
     /// The lead-in [`Renderer::play`] starts with.
     pub lead_in: LeadIn,
+    /// The tick [`Renderer::stop`] goes back to outside a performance: 0 unless a start
+    /// position is remembered.
+    pub start: f64,
     /// The lead-in in progress: the ticks of the count bar still to come, infinite while waiting
     /// for [`Renderer::go`].
     lead: Option<f64>,
@@ -734,6 +737,7 @@ impl Renderer {
             metronome: false,
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
+            start: 0.0,
             lead: None,
             preview: None,
             load: Load::default(),
@@ -965,15 +969,15 @@ impl Renderer {
         }
     }
 
-    /// Stops and rewinds: to the start, or while performing, to where the performance began
-    /// (every lane stops).
+    /// Stops and rewinds: to [`Renderer::start`], or while performing, to where the performance
+    /// began (every lane stops).
     pub fn stop(&mut self) {
         self.playing = false;
         let home = if self.perform.on {
             self.stop_lanes(self.pos);
             self.perform.home
         } else {
-            0.0
+            self.start
         };
         self.seek(home);
     }
