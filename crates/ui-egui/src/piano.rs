@@ -491,8 +491,8 @@ fn in_range(notes: &[Note], (from, to): (u32, u32)) -> Vec<usize> {
 /// The extra notes of exact stacks, by index: every note with the key, start and length of an
 /// earlier one, so the first of each stack stays out.
 fn stacked(notes: &[Note]) -> Vec<usize> {
-    let place = |n: &Note| (n.key, n.start, n.len);
-    notes.iter().enumerate().filter(|(i, n)| notes.iter().take(*i).any(|m| place(m) == place(n))).map(|(i, _)| i).collect()
+    let mut seen = std::collections::HashSet::with_capacity(notes.len());
+    notes.iter().enumerate().filter(|(_, n)| !seen.insert((n.key, n.start, n.len))).map(|(i, _)| i).collect()
 }
 
 /// How much longer a resize makes the notes `held` (by index) when it makes note `index` end at
@@ -2719,6 +2719,18 @@ mod tests {
         assert_eq!(notes(&h), [(96, 96, 60), (96, 48, 60), (96, 96, 64)]);
         h.state_mut().exec("edit.undo", json!({}));
         assert_eq!(notes(&h), before);
+    }
+
+    #[test]
+    fn stacked_duplicates_stay_quick_on_a_large_pattern() {
+        // As many notes as a MIDI import may bring, nearly all distinct, with three extra notes stacked.
+        let mut notes: Vec<Note> = (0..500_000).map(|i| Note { start: i, len: 24, key: 60, ..Note::default() }).collect();
+        for start in [7, 7, 400_000] {
+            notes.push(Note { start, len: 24, key: 60, ..Note::default() });
+        }
+        let began = std::time::Instant::now();
+        assert_eq!(stacked(&notes), [500_000, 500_001, 500_002]);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5), "took {:?}", began.elapsed());
     }
 
     #[test]
