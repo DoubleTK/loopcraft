@@ -1755,10 +1755,16 @@ impl LoopcraftApp {
     }
 
     fn record_note(&mut self, key: u8, channel: HeldChannel, start: f64, end: f64, vel: Option<f32>) {
-        let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
+        // Record as steps keeps to the step grid, and leaves the strike where it was played for the
+        // engine to put on the step it plays as.
+        let steps = self.session.record.record_steps;
+        let grid = if steps { STEP } else { self.snap_grid(STEP, self.session.project.bar_ticks()) };
         let begin = snap(start as f32 + grid as f32 / 2.0, grid);
         let len = snap((end - start) as f32 + grid as f32 / 2.0, grid).max(grid);
         let mut note = json!({"start": begin, "key": key, "len": len, "vel": vel});
+        if steps {
+            note["start"] = json!(start);
+        }
         if self.session.song_mode
             && let Some((next, boundary)) = self.session.with_renderer(|r| r.song_recording_boundary())
             && start < f64::from(boundary)
@@ -1770,6 +1776,10 @@ impl LoopcraftApp {
                 self.next_lap.push((channel, note));
                 return;
             }
+        }
+        // Written as its key sounds it: the step it makes does not start again as the playhead reaches it.
+        if steps {
+            note["live"] = json!(true);
         }
         self.record_on_channel(&channel, note);
     }
@@ -1830,12 +1840,11 @@ impl LoopcraftApp {
                 }
                 // Only into an open take: not one a wrap ended earlier this frame (Loop record off).
                 let mut start = (self.recording && self.rolling() && self.session.live.recording_pass()).then_some(self.transport.tick);
-                // Record as steps writes the strike now, where it was played (the engine puts it on
-                // the nearest step), and nothing when the key is let go.
+                // Record as steps writes the strike now, and nothing when the key is let go.
                 if self.session.record.record_steps
                     && let Some(at) = start.take()
                 {
-                    self.record_on_channel(&held, json!({"start": at, "key": note, "vel": vel}));
+                    self.record_note(note, held.clone(), at, at, vel);
                 }
                 self.held.push((note, held, start, vel));
             }
@@ -3288,9 +3297,12 @@ pub(crate) fn snap(tick: f32, grid: u32) -> u32 {
 }
 
 /// Auto scrolling: turns an editor's page (`scroll`, in ticks, `page` of them wide) when the
-/// playhead leaves it, rather than creeping every frame.
-pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32) {
-    if tick < *scroll || tick >= *scroll + page {
+/// playhead leaves it, or with `smooth` on scrolls every frame so the playhead stays mid-page
+/// (from the start until it gets there). Reduce motion turns pages whatever `smooth` says.
+pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32, smooth: bool) {
+    if smooth && t::eases() {
+        *scroll = (tick - page / 2.0).max(0.0);
+    } else if tick < *scroll || tick >= *scroll + page {
         let bar_start = (tick / bar as f32).floor() * bar as f32;
         *scroll = if tick - bar_start < page { bar_start } else { tick };
     }
@@ -3656,6 +3668,32 @@ mod tests {
     }
 
     #[test]
+    fn a_strike_just_before_the_wrap_sounds_once_on_the_first_step() {
+        let (mut app, _) = app("record-steps-wrap");
+        app.exec("options.recordSteps", json!({"on": true}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        // `ticks` frames of a tick (250 audio frames) each: whether a voice started in any of them.
+        let started = |app: &mut LoopcraftApp, ticks: usize| {
+            let mut rose = false;
+            for _ in 0..ticks {
+                let before = app.session.with_renderer(|r| r.voice_count());
+                advance(app, 250);
+                rose |= app.session.with_renderer(|r| r.voice_count()) > before;
+            }
+            rose
+        };
+        advance(&mut app, 0);
+        advance(&mut app, 250 * 382);
+        app.play(38, true, Some(0.5));
+        assert_eq!(notes(&app), [(0, 38, STEP)], "two ticks before the end: the first step");
+        assert!(!started(&mut app, 12), "the wrap starts no second voice");
+        app.play(38, false, None);
+        advance(&mut app, 250 * 366);
+        assert!(started(&mut app, 12), "a lap later it plays");
+    }
+
+    #[test]
     fn record_as_steps_writes_only_strikes_inside_the_take() {
         let (mut app, _) = app("record-steps-take");
         app.exec("channel.step", json!({"channel": 0, "step": 0}));
@@ -4017,8 +4055,9 @@ mod tests {
 
     #[test]
     fn notes_snapped_to_a_song_boundary_sound_on_replay() {
-        for (looping, cross_boundary) in [(true, true), (false, true), (true, false)] {
+        for ((looping, cross_boundary), steps) in [(true, true), (false, true), (true, false)].into_iter().flat_map(|case| [(case, false), (case, true)]) {
             let (mut app, _) = app("boundary-note");
+            app.exec("options.recordSteps", json!({"on": steps}));
             app.exec("transport.mode", json!({"mode": "song"}));
             if looping {
                 app.exec("transport.loop", json!({"start": 96, "end": 1536}));
@@ -4046,7 +4085,9 @@ mod tests {
             let at = if looping && cross_boundary { 96 } else { 1536 - STEP };
             let clip = app.session.project.clips.iter().find(|c| (c.start..c.end()).contains(&at)).unwrap();
             let start = at - clip.start + clip.offset;
-            assert_eq!(notes(&app), [(start, 60, STEP), (start, 64, STEP)]);
+            // As steps, the strikes share a step: the later one is its trigger.
+            let both = if steps { vec![(start, 64, STEP)] } else { vec![(start, 60, STEP), (start, 64, STEP)] };
+            assert_eq!(notes(&app), both, "looping {looping}, across {cross_boundary}, steps {steps}");
             app.exec("transport.seek", json!({"tick": at}));
             app.exec("transport.play", json!({}));
             let mut out = vec![0.0; 2 * 250 * STEP as usize];

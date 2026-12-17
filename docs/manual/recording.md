@@ -92,7 +92,8 @@ Options that change how a take is made, all in the Options menu:
 | Record as steps | Each note is written as a channel rack step on the step nearest where its key went down (whatever the snap), as the key goes down and however long it is held, with the key and velocity you played (it replaces the step already there). Edit it in the rack's graph editor |
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |
 | Monitor input | The live audio input is heard through a mixer track (off by default: use headphones) |
-| Auto scrolling | The windows follow the playhead |
+| Auto scrolling | The playlist and the piano roll follow the playhead, turning a page when it reaches the edge |
+| Smooth scrolling | With Auto scrolling on, they scroll continuously instead, the playhead held in the middle of the window (not with Reduce motion on: they turn pages) |
 
 ## Recording audio
 

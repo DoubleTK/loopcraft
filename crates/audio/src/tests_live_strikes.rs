@@ -46,7 +46,33 @@ fn strike(r: &mut Renderer, p: &mut Project, (ch, id): (usize, u32), notes: Vec<
     let struck = r.pos_ticks();
     p.patterns[0].notes.insert(id, notes);
     r.set_project(Arc::new(p.clone()));
-    r.struck_live(0, id, 2 * STEP, 60, struck);
+    r.struck_live(0, id, 2 * STEP, 60, struck, false);
+}
+
+#[test]
+fn a_strike_rounded_into_the_next_lap_sounds_once_across_the_wrap() {
+    // Two ticks before the end of the one-bar pattern: its step is the next lap's first.
+    let (mut r, mut p, ch, id) = rig(120.0, &[]);
+    run_to(&mut r, 382.0);
+    r.note_on(ch, 60, 1.0);
+    let struck = r.pos_ticks();
+    p.patterns[0].notes.insert(id, vec![Note { start: 0, key: 60, ..Note::default() }]);
+    r.set_project(Arc::new(p));
+    r.struck_live(0, id, 0, 60, struck, true);
+    assert_eq!(run_to(&mut r, f64::from(STEP)).0, 0, "the wrap and the step after it start no second voice");
+    r.note_off(ch, 60);
+    assert_eq!(run_to(&mut r, f64::from(STEP)).0, 1, "a lap later it plays");
+
+    // Told only after the playhead wrapped (the frontend a frame behind): a step still ahead is let be once.
+    let (mut r, mut p, ch, id) = rig(120.0, &[("offset", 50.0)]);
+    run_to(&mut r, 382.0);
+    r.note_on(ch, 60, 1.0);
+    run_to(&mut r, 2.0);
+    p.patterns[0].notes.insert(id, vec![Note { start: 0, key: 60, ..Note::default() }]);
+    r.set_project(Arc::new(p));
+    r.struck_live(0, id, 0, 60, 382.0, true);
+    assert_eq!(run_to(&mut r, f64::from(STEP)).0, 0);
+    assert_eq!(run_to(&mut r, f64::from(STEP)).0, 1);
 }
 
 #[test]
@@ -84,7 +110,7 @@ fn a_longer_note_in_the_struck_cell_plays_as_written() {
     assert_eq!(run_to(&mut r, 2.5 * f64::from(STEP)).0, 2, "the next lap plays both");
 
     // A strike waited for and not reached before a stop is let go: played again from the start, both sound.
-    r.struck_live(0, id, 2 * STEP, 60, 0.0);
+    r.struck_live(0, id, 2 * STEP, 60, 0.0, false);
     r.stop();
     r.play();
     assert_eq!(run_to(&mut r, 2.5 * f64::from(STEP)).0, 2);
