@@ -156,12 +156,18 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
         let at = Rect::from_min_size(row.min + vec2(pitch * f32::from(ch - 1), 0.0), vec2(pitch - 2.0, row.height()));
         let on = o.channels.contains(&ch);
         let hint = "Click to take or leave out the notes on this MIDI channel of the file, whichever track they are on";
-        if widgets::text_button(app, when(!arranged), &format!("midiImport.channels.{ch}"), at, &ch.to_string(), on, hint) {
+        let id = format!("midiImport.channels.{ch}");
+        if widgets::text_button(app, when(!arranged), &id, at, &ch.to_string(), on, hint) {
             match o.channels.binary_search(&ch) {
                 Ok(at) => _ = o.channels.remove(at),
                 Err(at) => o.channels.insert(at, ch),
             }
         }
+        // Assistive technology hears what the number is for, and whether it is on or off.
+        widgets::access(app, when(!arranged), egui::Id::unique(&id), |node| {
+            node.set_label(format!("MIDI channel {ch}"));
+            node.set_toggled(on.into());
+        });
     }
 
     let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 24.0), inner.max);
@@ -308,6 +314,19 @@ mod tests {
         assert_eq!(channels(&rig), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         rig.click("midiImport.channels.3");
         assert_eq!(channels(&rig), (1..=16).collect::<Vec<u8>>());
+        // A screen reader hears each channel by its purpose, on and off.
+        {
+            use egui::accesskit::{Role, Toggled};
+            use egui_kittest::kittest::{NodeT, Queryable};
+            let told = |rig: &Rig| rig.h.get_by_role_and_label(Role::Button, "MIDI channel 4").accesskit_node().toggled();
+            assert_eq!(told(&rig), Some(Toggled::True));
+            rig.click("midiImport.channels.4");
+            rig.frames(2);
+            assert_eq!(told(&rig), Some(Toggled::False));
+            rig.click("midiImport.channels.4");
+            rig.frames(2);
+            assert_eq!(told(&rig), Some(Toggled::True));
+        }
 
         // Import: the second part's notes land in the selected channel, and the dialog is gone.
         rig.click("midiImport.go");

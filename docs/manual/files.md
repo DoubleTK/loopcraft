@@ -145,7 +145,8 @@ is added to the project at once (on the playlist its clips start on the track an
 the pointer), and the project keeps its tempo; onto the **piano roll** its notes go into the pattern
 shown, for the channel shown, the file's start on the snap line at or before the pointer. A file
 that splits into more than one import part (by default one part per MIDI channel for a format 0
-file, one per track for the other formats) opens the dialog set to Into pattern and to that place,
+file, one per track for the other formats), or into one part that plays on more than one MIDI
+channel, opens the dialog set to Into pattern and to that place,
 to choose one or all. While it is open it keeps to the pattern and the channel it was dropped on,
 wherever they are moved in their lists; deleting either of them, an undo or a redo closes the dialog.
 

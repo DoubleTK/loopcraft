@@ -883,6 +883,56 @@ fn chosen_midi_channels_of_one_track_go_into_a_pattern_and_no_others() {
 }
 
 #[test]
+fn a_part_of_several_midi_channels_dropped_on_a_pattern_asks_which_channels() {
+    let dir = folder("dropped");
+    // A conductor track and one track of notes on MIDI channels 1, 4 and 10: one part.
+    let file = Smf {
+        format: 1,
+        tempos: vec![Tempo { tick: 0, bpm: 120.0 }],
+        tracks: vec![
+            Track::default(),
+            Track { name: "Lead".into(), notes: vec![note(0, 96, 60, 100, 0), note(96, 96, 64, 100, 3), note(192, 96, 36, 100, DRUMS)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "dropped.mid", &file);
+    let mut s = Session::default();
+    let out = run(&mut s, "view.midiImport", json!({"path": path, "mode": "intoPattern", "channel": 0, "tick": 384, "choose": true}));
+    assert_eq!((&out["parts"], s.can_undo()), (&json!(["Lead"]), false), "the dialog opens, with nothing imported");
+    run(&mut s, "view.midiImport", json!({"channels": [1, 4]}));
+    let dialog = s.view.midi_import.clone().unwrap();
+    assert_eq!((dialog.options.mode, dialog.options.tick), (Mode::IntoPattern, 384));
+    let mut p = json!(dialog.options);
+    p["path"] = json!(path);
+    run(&mut s, "file.importMidi", p);
+    assert_eq!(notes_of(&s, 0, 0), [(384, 96, 60, 100), (480, 96, 64, 100)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_part_asked_for_is_the_one_listed_whatever_channels_free_room_for() {
+    let dir = folder("room");
+    // By channel, the first track fills the most one import brings in on MIDI channels 14 to 16,
+    // so the second track's channel 1 is no part of the list: Channel 14, 15, 16.
+    let mut first: Vec<_> = (0..MAX_NOTES as u32 - 2).map(|i| note(i, 1, 60, 100, 13)).collect();
+    first.extend([note(0, 96, 62, 100, 14), note(0, 96, 64, 100, 15)]);
+    let file = Smf {
+        format: 1,
+        tracks: vec![Track { notes: first, ..Track::default() }, Track { notes: vec![note(0, 96, 40, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "room.mid", &file);
+    let mut s = Session::default();
+    let out = run(&mut s, "view.midiImport", json!({"path": path, "mode": "intoPattern", "split": "byChannel"}));
+    assert_eq!(out["parts"], json!(["Channel 14", "Channel 15", "Channel 16"]));
+    // Channel 16, the third listed, with channels 1 and 16 chosen: channel 1 now fits, and is not taken.
+    let p = json!({"path": path, "mode": "intoPattern", "split": "byChannel", "channel": 0, "part": 2, "channels": [1, 16]});
+    let out = run(&mut s, "file.importMidi", p);
+    assert_eq!((notes_of(&s, 0, 0), &out["notes"]), (vec![(0, 96, 64, 100)], &json!(1)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_soundfont_plays_the_file_on_the_presets_of_its_programs() {
     let dir = folder("font");
     let path = saved(&dir, "song.mid", &song());
