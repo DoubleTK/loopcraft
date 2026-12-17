@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Pos2, Rect, Sense, Ui, pos2, vec2};
 use loopcraft_engine::prefs::{self, Tab};
 use loopcraft_engine::{COMMANDS, Theme};
 use serde_json::{Value, json};
@@ -78,6 +78,12 @@ pub(crate) struct State {
     /// The number whose display is being dragged (the default tempo, the recording offset);
     /// written to its setting on release.
     number_drag: Option<f64>,
+    /// The MIDI input port whose custom velocity curve is open to shape on the MIDI tab.
+    velocity_port: Option<String>,
+    /// The point of that curve being dragged (its index), and where it is now; written on release.
+    curve_drag: Option<(usize, [u8; 2])>,
+    /// The MIDI input port a key was last struck on, and how hard: the curve shows where it lands.
+    pub(crate) struck: Option<(std::sync::Arc<str>, u8)>,
 }
 
 impl State {
@@ -111,6 +117,9 @@ impl State {
             autosave_secs: f64::from(prefs::Prefs::default().autosave_secs),
             tone: None,
             number_drag: None,
+            velocity_port: None,
+            curve_drag: None,
+            struck: None,
         }
     }
 
@@ -890,6 +899,10 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
         .collect();
     let (head, rest) = area.split_top_bottom_at_y(area.top() + LINE);
     let (body, foot) = rest.split_top_bottom_at_y(rest.bottom() - 30.0);
+    // The custom curve that is open to shape, of a port listed, takes the bottom of the list's room.
+    let custom = |port: &String| ports.iter().any(|(name, _)| *name == port.as_str()) && prefs::velocity_of(port).curve == prefs::VelocityCurve::Custom;
+    let shaping = app.settings.velocity_port.clone().filter(custom);
+    let (body, editor) = if shaping.is_some() { body.split_top_bottom_at_y(body.bottom() - CURVE_H) } else { (body, Rect::NOTHING) };
     let about = match (&app.settings.midi, ports.is_empty()) {
         (None, _) => "This version of LoopCraft has no MIDI input.",
         (_, true) => "No MIDI input ports found. Connect a keyboard, then rescan.",
@@ -911,21 +924,39 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
         let (text, curve) = Rect::from_min_max(pos2(lamp.right() + 6.0, line.top()), line.max).split_left_right_at_x(line.right() - VELOCITY_W);
         let (caption, color) = if connected { (name.to_string(), t::TEXT()) } else { (format!("{name} (not connected)"), t::TEXT_DIM()) };
         widgets::label(ui.painter(), text, &caption, 12.0, color);
-        // How hard its notes play: a curve, and how far it bends (or the one velocity of Fixed).
+        // How hard its notes play: a curve, and how far it bends (or the one velocity of Fixed, or
+        // the points of Custom, shaped below the list).
         let velocity = prefs::velocity_of(name);
         let (curve, amount) = curve.split_left_right_at_x(curve.left() + 92.0);
-        let hint = "How hard this keyboard's notes play: Soft makes light touches louder, Hard asks for a firmer strike, Fixed plays every note alike";
+        let hint = "How hard this keyboard's notes play: Soft makes light touches louder, Hard asks for a firmer strike, Fixed plays every note alike, \
+                    Custom follows points you place";
         if let Some(curve) = pick(app, ui, &format!("settings.midi.{n}.curve"), curve.shrink2(vec2(3.0, 1.0)), &json!(velocity.curve), &curves(), hint) {
+            if curve == json!(prefs::VelocityCurve::Custom) {
+                app.settings.velocity_port = Some(name.to_string());
+            }
             app.exec("options.velocity", json!({"port": name, "curve": curve}));
         }
-        if velocity.curve != prefs::VelocityCurve::Linear {
-            let (id, hint) = (format!("settings.midi.{n}.amount"), "How far the curve bends, or the velocity Fixed plays at. Drag up or down");
-            let show = |amount: f64| format!("{:.0}%", amount * 100.0);
-            if let Some(amount) = dial(app, ui, &id, amount.shrink2(vec2(3.0, 1.0)), velocity.amount, (0.01, 0.0, 1.0), show, hint) {
-                app.exec("options.velocity", json!({"port": name, "amount": amount}));
+        let amount = amount.shrink2(vec2(3.0, 1.0));
+        match velocity.curve {
+            prefs::VelocityCurve::Linear => {}
+            prefs::VelocityCurve::Custom => {
+                let open = shaping.as_deref() == Some(name);
+                if text_button(app, ui, &format!("settings.midi.{n}.edit"), amount, "Edit", open, "Shapes this keyboard's velocity curve below the list") {
+                    app.settings.velocity_port = (!open).then(|| name.to_string());
+                }
+            }
+            _ => {
+                let (id, hint) = (format!("settings.midi.{n}.amount"), "How far the curve bends, or the velocity Fixed plays at. Drag up or down");
+                let show = |amount: f64| format!("{:.0}%", amount * 100.0);
+                if let Some(amount) = dial(app, ui, &id, amount, velocity.amount, (0.01, 0.0, 1.0), show, hint) {
+                    app.exec("options.velocity", json!({"port": name, "amount": amount}));
+                }
             }
         }
     });
+    if let Some(port) = shaping {
+        velocity_curve(app, ui, editor.with_min_y(editor.top() + 6.0), &port);
+    }
     let (output, at) = foot.with_min_y(foot.bottom() - 24.0).split_left_right_at_fraction(0.5);
     let hint = "The MIDI output port: notes and clock go there when Options > Enable MIDI output and Enable MIDI master sync are on";
     choice(app, ui, "settings.midi.output", output.shrink2(vec2(3.0, 0.0)), "midi_output_port", current, &devices("No MIDI output", &outputs), hint);
@@ -935,9 +966,116 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
 /// The width of a MIDI input's velocity curve and its amount.
 const VELOCITY_W: f32 = 156.0;
 
-fn curves() -> [(String, Value); 4] {
+fn curves() -> [(String, Value); 5] {
     use prefs::VelocityCurve::*;
-    [("Linear", Linear), ("Soft", Soft), ("Hard", Hard), ("Fixed", Fixed)].map(|(name, curve)| (name.to_string(), json!(curve)))
+    [("Linear", Linear), ("Soft", Soft), ("Hard", Hard), ("Fixed", Fixed), ("Custom", Custom)].map(|(name, curve)| (name.to_string(), json!(curve)))
+}
+
+/// The height of the custom velocity curve under the MIDI input ports.
+const CURVE_H: f32 = 156.0;
+/// How close the pointer has to be to a point of the curve to take it.
+const GRAB: f32 = 7.0;
+
+/// The custom velocity curve of the MIDI input port `port`, to shape: how hard a key is struck
+/// runs to the right, how hard it plays upwards. A click adds a point, a drag moves one (written
+/// once it is let go), a right-click takes one away; the last key struck on the port shows where
+/// it lands. Each point registers as `settings.midi.curve.<n>`.
+fn velocity_curve(app: &mut LoopcraftApp, ui: &Ui, area: Rect, port: &str) {
+    let velocity = prefs::velocity_of(port);
+    let (graph, side) = area.split_left_right_at_x(area.left() + area.height());
+    let hint = "Click to add a point, drag one to move it, right-click one to take it away";
+    let resp = widgets::hit(app, ui, "settings.midi.curve", graph, Sense::click_and_drag(), hint);
+    let plot = graph.shrink(7.0);
+    let at = |[x, y]: [u8; 2]| pos2(plot.left() + plot.width() * f32::from(x) / 127.0, plot.bottom() - plot.height() * f32::from(y) / 127.0);
+    let vel = |v: f32| (v * 127.0).round().clamp(0.0, 127.0) as u8;
+    let under = |pos: Pos2| [vel((pos.x - plot.left()) / plot.width()), vel((plot.bottom() - pos.y) / plot.height())];
+    let near = |points: &[[u8; 2]], pos: Pos2| points.iter().position(|point| at(*point).distance(pos) <= GRAB);
+
+    let mut points = velocity.points.clone();
+    // A drag is this graph's while the pointer holds it.
+    let mut held = app.settings.curve_drag.filter(|(i, _)| (resp.dragged() || resp.drag_stopped()) && *i < points.len());
+    if resp.drag_started() {
+        held = ui.input(|i| i.pointer.press_origin()).and_then(|pos| near(&points, pos)).and_then(|i| Some((i, *points.get(i)?)));
+    }
+    let pointer = resp.interact_pointer_pos();
+    if let (Some((i, point)), Some(pos)) = (held.as_mut(), pointer.filter(|_| resp.dragged())) {
+        // Between its neighbours: one point to a struck velocity.
+        let low = if *i == 0 { 0 } else { points.get(*i - 1).map_or(0, |p| p[0].saturating_add(1)) };
+        let high = points.get(*i + 1).map_or(127, |p| p[0].saturating_sub(1));
+        let [x, y] = under(pos);
+        *point = [x.max(low).min(high), y];
+    }
+    if let Some((i, point)) = held
+        && let Some(slot) = points.get_mut(i)
+    {
+        *slot = point;
+    }
+    let mut changed = false;
+    if resp.drag_stopped() {
+        (held, changed) = (None, held.is_some());
+    } else if let Some(pos) = pointer.filter(|_| resp.clicked()).filter(|pos| near(&points, *pos).is_none()) {
+        if points.len() < prefs::MAX_VELOCITY_POINTS {
+            points.push(under(pos));
+            changed = true;
+        } else {
+            app.status = format!("A velocity curve holds {} points at most: take one away first", prefs::MAX_VELOCITY_POINTS);
+        }
+    } else if let Some(i) = pointer.filter(|_| resp.secondary_clicked()).and_then(|pos| near(&points, pos)) {
+        points.remove(i);
+        changed = true;
+    }
+    app.settings.curve_drag = held;
+    if changed {
+        app.exec("options.velocity", json!({"port": port, "points": points}));
+    }
+
+    let p = ui.painter();
+    widgets::lcd(p, graph, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
+    let faint = t::line(t::TEXT_DIM().gamma_multiply(0.3));
+    for quarter in [32, 64, 96] {
+        p.vline(at([quarter, 0]).x, plot.y_range(), faint);
+        p.hline(plot.x_range(), at([0, quarter]).y, faint);
+    }
+    // As struck, to compare with; then the curve from end to end.
+    p.line_segment([at([0, 0]), at([127, 127])], faint);
+    let first = points.first().filter(|point| point[0] == 0).is_none().then_some([0, 0]);
+    let last = points.last().filter(|point| point[0] == 127).is_none().then_some([127, 127]);
+    let line = first.into_iter().chain(points.iter().copied()).chain(last).map(at).collect();
+    p.add(egui::Shape::line(line, egui::Stroke::new(1.5, t::ACCENT())));
+    for (n, point) in points.iter().enumerate() {
+        let lit = held.is_some_and(|(i, _)| i == n);
+        p.circle_filled(at(*point), 3.5, t::BORDER());
+        p.circle_filled(at(*point), 2.5, if lit { t::ACCENT() } else { t::TEXT() });
+        app.register(&format!("settings.midi.curve.{n}"), Rect::from_center_size(at(*point), vec2(2.0 * GRAB, 2.0 * GRAB)));
+    }
+    // The last key struck on this port, where it landed.
+    let struck = app.settings.struck.as_ref().filter(|(on, _)| &**on == port).map(|(_, v)| *v);
+    let shaped = prefs::Velocity { points: points.clone(), ..velocity };
+    if let Some(v) = struck {
+        let landed = at([v.min(127), shaped.apply(v)]);
+        p.vline(landed.x, plot.y_range(), t::line(t::LED().gamma_multiply(0.5)));
+        p.circle_filled(landed, 3.0, t::LED());
+    }
+
+    // Beside it: whose curve it is, the point in hand or under the pointer, the last strike, and a way back to straight.
+    let side = side.shrink2(vec2(10.0, 0.0));
+    let row = |n: f32| Rect::from_min_size(side.min + vec2(0.0, n * 20.0), vec2(side.width(), 18.0));
+    widgets::label(p, row(0.0), &format!("Velocity curve of {port}"), 12.0, t::TEXT());
+    let pointed = held.map(|(_, point)| point).or_else(|| resp.hover_pos().and_then(|pos| points.get(near(&points, pos)?).copied()));
+    let (text, colour) = match pointed {
+        Some([x, y]) => (format!("Point: struck {x} plays {y}"), t::TEXT()),
+        None => (format!("{} of {} points", points.len(), prefs::MAX_VELOCITY_POINTS), t::TEXT_DIM()),
+    };
+    widgets::label(p, row(1.0), &text, 12.0, colour);
+    let (text, colour) = match struck {
+        Some(v) => (format!("Last key: struck {v} plays {}", shaped.apply(v)), t::TEXT()),
+        None => ("Strike a key to see where it lands".to_string(), t::TEXT_DIM()),
+    };
+    widgets::label(p, row(2.0), &text, 12.0, colour);
+    let reset = Rect::from_min_size(pos2(side.left(), graph.bottom() - 24.0), vec2(side.width().min(120.0), 24.0));
+    if text_button(app, ui, "settings.midi.curve.reset", reset, "Straight", false, "Takes every point away: notes play as struck") && !points.is_empty() {
+        app.exec("options.velocity", json!({"port": port, "points": []}));
+    }
 }
 
 /// Where the user's scripts are found, as the Keyboard tab shows it.
@@ -1525,6 +1663,80 @@ mod tests {
         app.session.channel = 1;
         app.midi_input();
         assert_eq!((app.bent, last(&app)), (None, ("channel.bend".to_string(), json!({"channel": 0, "amount": 0}).to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_custom_velocity_curve_shapes_the_notes_recorded_and_outlives_a_restart() {
+        let dir = sandbox("midi-curve");
+        let ctx = egui::Context::default();
+        let ports = Ports::default();
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_midi_input(Box::new(ports.clone()));
+        let play = |app: &mut LoopcraftApp, message| {
+            ports.sent.borrow_mut().push(("Keys", message));
+            app.midi_input();
+        };
+        let notes = |app: &LoopcraftApp| app.session.project.patterns[0].notes.values().flatten().map(|n| (n.key, n.start, n.len, n.vel)).collect::<Vec<_>>();
+        app.exec("options.set", json!({"midi_inputs": ["Keys"]}));
+        app.exec("options.velocity", json!({"port": "Keys", "points": [[32, 48], [96, 88]]}));
+        sync(&mut app, &ctx);
+        app.recording = true;
+        app.transport = crate::Transport { playing: true, tick: 0.0 };
+
+        // Struck at 32 and 96, the keys play and are written at 48 and 88; a note on at velocity 0
+        // lets the key go, as a note off does.
+        let strike = |app: &mut LoopcraftApp, key: u8, vel: u8, at: f64| {
+            app.transport.tick = at;
+            play(app, [0x90, key, vel]);
+            assert_eq!(app.settings.struck.as_ref().map(|(port, v)| (&**port, *v)), Some(("Keys", vel)), "the curve shows where it landed");
+            app.transport.tick = at + 24.0;
+            play(app, [0x90, key, 0]);
+            assert!(app.held.is_empty(), "let go cleanly");
+        };
+        strike(&mut app, 60, 32, 0.0);
+        strike(&mut app, 64, 96, 48.0);
+        assert_eq!(notes(&app), [(60, 0, 24, 48.0 / 127.0), (64, 48, 24, 88.0 / 127.0)]);
+
+        // A new start reads the curve from the preferences file, and plays the same.
+        loopcraft_engine::prefs::reload();
+        assert_eq!(prefs::velocity_of("Keys").points, [[32, 48], [96, 88]]);
+        strike(&mut app, 67, 32, 96.0);
+        assert_eq!(notes(&app).last(), Some(&(67, 96, 24, 48.0 / 127.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_custom_velocity_curve_is_shaped_with_points_on_the_midi_tab() {
+        use crate::rig::Rig;
+        let dir = sandbox("midi-curve-editor");
+        let mut rig = Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.run("options.set", json!({"midi_inputs": ["Keys"]}));
+        rig.run("options.midi", json!({}));
+        assert!(!rig.has("settings.midi.curve"), "closed until a curve is custom");
+        rig.click("settings.midi.0.curve");
+        rig.click("settings.midi.0.curve.4");
+        assert_eq!(prefs::velocity_of("Keys").curve, prefs::VelocityCurve::Custom);
+
+        // Where the struck and played velocities are on the graph.
+        let plot = rig.rect("settings.midi.curve").shrink(7.0);
+        let at = |x: f32, y: f32| pos2(plot.left() + plot.width() * x / 127.0, plot.bottom() - plot.height() * y / 127.0);
+        rig.click_at(at(32.0, 48.0), json!({}));
+        rig.click_at(at(96.0, 88.0), json!({}));
+        rig.click_at(at(64.0, 64.0), json!({}));
+        assert_eq!(prefs::velocity_of("Keys").points, [[32, 48], [64, 64], [96, 88]]);
+        // A point is dragged no further than its neighbours, and a right-click takes it away.
+        rig.drag(rig.rect("settings.midi.curve.1").center(), at(120.0, 20.0));
+        assert_eq!(prefs::velocity_of("Keys").points, [[32, 48], [95, 20], [96, 88]]);
+        rig.click_at(rig.rect("settings.midi.curve.1").center(), json!({"button": "secondary"}));
+        let shaped = prefs::velocity_of("Keys");
+        assert_eq!((shaped.points.as_slice(), shaped.apply(32), shaped.apply(96)), ([[32, 48], [96, 88]].as_slice(), 48, 88));
+
+        // Edit closes it and opens it again; Straight takes the points away.
+        rig.click("settings.midi.0.edit");
+        assert!(!rig.has("settings.midi.curve"));
+        rig.click("settings.midi.0.edit");
+        rig.click("settings.midi.curve.reset");
+        assert!(prefs::velocity_of("Keys").points.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

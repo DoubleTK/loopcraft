@@ -1747,6 +1747,9 @@ impl LoopcraftApp {
                 midi::MidiEvent::Note(note) if perform::midi(self, note) => {}
                 midi::MidiEvent::Note(note) => {
                     let vel = prefs::velocity_of(&port).apply(note.vel);
+                    if note.vel > 0 {
+                        self.settings.struck = Some((port.clone(), note.vel));
+                    }
                     self.play(note.key, vel > 0, Some(f32::from(vel) / 127.0));
                 }
                 midi::MidiEvent::Control(control) => {
