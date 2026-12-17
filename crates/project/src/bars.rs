@@ -94,6 +94,16 @@ impl Bars {
         self.changes.iter().rev().find(|s| s.tick <= tick).unwrap_or(&self.base)
     }
 
+    /// The snap lines enclosing a tick. Each signature section starts a fresh grid.
+    pub fn grid_lines(&self, tick: Tick, cell: impl FnOnce(&Section) -> Tick) -> (Tick, Tick) {
+        let (prior, later) = self.changes.split_at(self.changes.partition_point(|s| s.tick <= tick));
+        let section = prior.last().unwrap_or(&self.base);
+        let cell = cell(section).max(1);
+        let before = tick - section.into(tick) % cell;
+        let after = before.saturating_add(cell);
+        (before, later.first().map_or(after, |s| after.min(s.tick)))
+    }
+
     /// The tick bar `bar` (from 0) starts at.
     pub fn bar_tick(&self, bar: u32) -> Tick {
         let s = self.changes.iter().rev().find(|s| s.bar <= bar).unwrap_or(&self.base);

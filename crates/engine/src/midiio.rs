@@ -1449,6 +1449,7 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
 /// pattern as the patterns move: `now` gives a pattern's new place by its old one, or nothing when
 /// it is gone, and then the dialog closes rather than import into whatever took its place.
 pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usize>) {
+    s.live.follow_patterns(&now);
     let Some(dialog) = &mut s.view.midi_import else { return };
     let Some(was) = dialog.options.pattern else { return };
     match now(was) {
@@ -1574,10 +1575,10 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
         // In song order, so each piece finds what the one before it played.
         spans.sort_by_key(|&(_, from, _, shift, _)| i64::from(from) + shift);
     }
-    // Where the last piece that played each written note ends and the song tick its note-off
-    // falls on, by (pattern, channel id, instrument id, note start, key (none for an arpeggio's
-    // chord), placement origin, track): as playback keys the voices it carries on.
-    let mut playing: BTreeMap<(usize, u32, u32, u32, Option<u8>, i64, usize), (u32, f64)> = BTreeMap::new();
+    // Where the last piece that played each written note starts and ends, and the song tick its
+    // note-off falls on, by (pattern, channel id, instrument id, note start, written note (none
+    // for an arpeggio's chord, which any of its keys leads), placement origin, track).
+    let mut playing: BTreeMap<(usize, u32, u32, u32, Option<usize>, i64, usize), (u32, u32, f64)> = BTreeMap::new();
     let score = only.is_some() && !expand;
     // A drum score carries piano-roll keys. Channel ten would make a kit interpret them as GM pieces.
     let midi_channels: Vec<u8> =
@@ -1596,7 +1597,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
             }
             let sounds = |n: &&Note| !n.muted && !n.slide;
             let grouped = live.settings.arp() != 0;
-            for n in written {
+            for (i, n) in written.iter().enumerate() {
                 let at = if expand {
                     // The channel's time shift is in milliseconds: so many ticks at the tempo there.
                     let tempo = if song { tempo_at(project, (shift + i64::from(n.start)) as f64) } else { f64::from(project.tempo) };
@@ -1642,9 +1643,20 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                             return;
                         };
                         // Each instrument carries on what it played in the piece just before, while that still sounds.
-                        let key = (index, *id, instrument.id, n.start, (!grouped).then_some(n.key), shift, c.track);
+                        let key = (index, *id, instrument.id, n.start, (!grouped).then_some(i), shift, c.track);
+                        // A placement that still plays past the cut from where that piece started
+                        // is another copy, stacked over it: this piece starts its own note.
+                        let stacked = |start: u32| {
+                            project.clips.iter().any(|p| {
+                                p.track == c.track
+                                    && p.start == start
+                                    && p.source == c.source
+                                    && i64::from(p.start) - i64::from(p.offset) == shift
+                                    && p.end() > c.start
+                            })
+                        };
                         let off = match playing.get(&key) {
-                            Some(&(end, off)) if into > 0.0 && end == c.start && off > f64::from(c.start) => off,
+                            Some(&(start, end, off)) if into > 0.0 && end == c.start && off > f64::from(c.start) && !stacked(start) => off,
                             _ => {
                                 let before = events.len();
                                 channel::own(instrument, at_rack, &played, chord, len, &mut events);
@@ -1654,7 +1666,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                                 shift as f64 + at + len
                             }
                         };
-                        playing.insert(key, (c.end(), off));
+                        playing.insert(key, (c.start, c.end(), off));
                     });
                 } else {
                     events.push(Event {
