@@ -104,7 +104,9 @@ pub const COMMANDS: &[Command] = &[
         "Chop notes",
         "",
         "",
-        addressed!(", grid? (ticks, default 24; notes longer than it become repeated notes this far apart), gate? (0–1 of each piece that sounds, default 1)"),
+        addressed!(
+            ", grid? (ticks, default 24; notes longer than it become repeated notes this far apart), gate? (0–1 of each piece that sounds, default 1), align? (note: cuts a grid step apart from each note's start, the default; score: cuts on the score's grid lines)"
+        ),
         chop,
     ),
     cmd("note.flip", "Flip notes", "", "", addressed!(", axis (time|pitch)"), flip),
@@ -661,20 +663,24 @@ fn chop(s: &mut Session, p: &Value) -> Result<Value> {
     let grid = ranged(p, "grid", 1.0, MAX_GRID, Some(f64::from(STEP)))? as u32;
     let gate = ranged(p, "gate", 0.0, 1.0, Some(1.0))?;
     let sounding = |len: u32| to_len((f64::from(len) * gate).round() as i64);
+    let score = choice(p, "align", &[("note", false), ("score", true)], Some(false))?;
     let (notes, indexes) = picked(s, p)?;
     let from = notes.len();
     for i in indexes {
-        let Some(whole) = notes.get(i).filter(|n| n.len > grid).cloned() else { continue };
-        let pieces = whole.len.div_ceil(grid);
+        let Some(whole) = notes.get(i).cloned() else { continue };
+        let end = whole.start.saturating_add(whole.len);
+        // The first cut: a grid line of the score, or a grid step past the note's own start.
+        let first = if score { (whole.start / grid).saturating_add(1).saturating_mul(grid) } else { whole.start.saturating_add(grid) };
+        if first >= end {
+            continue;
+        }
+        let pieces = (end - first).div_ceil(grid) + 1;
         if (notes.len() - from).saturating_add(pieces as usize) > MAX_NEW {
             return Err(bad(format!("'grid' {grid} would make more than {MAX_NEW} notes; use a coarser grid")));
         }
+        let bound = |nth: u32| if nth == 0 { whole.start } else { first.saturating_add((nth - 1) * grid).min(end) };
         // The first piece is the note itself, so it keeps its place among the others.
-        let piece = |nth: u32| Note {
-            start: whole.start.saturating_add(nth * grid).min(loopcraft_project::MAX_TICK),
-            len: sounding(grid.min(whole.len - nth * grid)),
-            ..whole.clone()
-        };
+        let piece = |nth: u32| Note { start: bound(nth).min(loopcraft_project::MAX_TICK), len: sounding(bound(nth + 1) - bound(nth)), ..whole.clone() };
         if let Some(n) = notes.get_mut(i) {
             *n = piece(0);
         }
@@ -1615,6 +1621,29 @@ mod tests {
         let mut s = session(&[(0, u32::MAX / 2, 60)]);
         assert!(matches!(s.execute("note.chop", &json!({"grid": 1})), Err(Error::BadParam(_))));
         assert_eq!(notes(&s).len(), 1);
+    }
+
+    #[test]
+    fn chop_cuts_on_the_score_grid_or_from_each_notes_start() {
+        let id = |s: &Session| s.project.channels[s.channel].id;
+        let velocity = |s: &Session| s.project.patterns[s.pattern].notes[&id(s)].iter().map(|n| n.vel).collect::<Vec<_>>();
+        let mut s = session(&[(10, 60, 60)]);
+        let channel = id(&s);
+        if let Some(n) = s.project.patterns[s.pattern].notes.get_mut(&channel).and_then(|ns| ns.first_mut()) {
+            n.vel = 0.5;
+        }
+        run(&mut s, "note.chop", json!({"align": "score"}));
+        assert_eq!(notes(&s), [(10, 14, 60), (24, 24, 60), (48, 22, 60)]);
+        assert_eq!(velocity(&s), [0.5; 3]);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "note.chop", json!({"align": "note"}));
+        assert_eq!(notes(&s), [(10, 24, 60), (34, 24, 60), (58, 12, 60)]);
+        assert_eq!(velocity(&s), [0.5; 3]);
+        // A short note that crosses a grid line is cut on the score's grid; one inside a step is left.
+        let mut s = session(&[(20, 10, 60), (0, 24, 62)]);
+        assert_eq!(run(&mut s, "note.chop", json!({"align": "score"}))["indexes"], json!([2]));
+        assert_eq!(notes(&s), [(20, 4, 60), (0, 24, 62), (24, 6, 60)]);
+        assert!(matches!(s.execute("note.chop", &json!({"align": "bar"})), Err(Error::BadParam(_))));
     }
 
     #[test]
