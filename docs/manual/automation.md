@@ -34,6 +34,11 @@ With the draw tool:
 
 - Click the clip to add a point; drag a point to move it. Right-click a point for its menu.
 - Drag the handle in the middle of a stretch to bend it.
+- With **STEP** on in the playlist's title bar, drag across the curve (below the clip's name) to
+  write a point on each grid line you cross, at the height you pass it. While you hold
+  <kbd>Shift</kbd>, the level before each line you cross holds until that line and jumps there. The
+  stroke replaces the points it spans, every clip of the curve shows it, and it is one undo step. A
+  curve holds at most 16384 points: a stroke that would fill it stops there, and the status bar says so.
 
 With the draw or select tool, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+drag inside a trimmed clip slides the curve under it
 without moving the clip: left to play a later part of the curve. It stops where the curve starts and
