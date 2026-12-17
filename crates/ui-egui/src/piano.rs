@@ -1758,7 +1758,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     });
     app.piano.lane = shown.unwrap_or(kind);
-    let resp = widgets::hit(app, ui, "piano.lane", lane, Sense::click_and_drag(), &format!("{label}: drag a note's handle up or down"));
+    let resp = widgets::hit(
+        app,
+        ui,
+        "piano.lane",
+        lane,
+        Sense::click_and_drag(),
+        &format!("{label}: drag a note's handle up or down, Shift+drag across notes to give them all one value"),
+    );
     // The note a press edits is picked as it lands and kept for the drag. The notes of a chord
     // share a start: of those, the selected one, else the one whose handle is nearest the pointer.
     // It is picked where the pointer went down, however far it has moved by the time the drag is
@@ -1780,16 +1787,26 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .map(|(i, _)| i)
         });
     }
-    if let Some(pos) = pressed
-        && let Some(i) = app.piano.lane_note.filter(|i| *i < notes.len())
-    {
+    if let Some(pos) = pressed {
+        // Shift sweeps: every note whose handle the pointer crossed since the last frame (since
+        // the press as the drag begins) takes the value at its height.
+        let targets: Vec<usize> = if resp.dragged() && ui.input(|i| i.modifiers.shift) {
+            let from = if resp.drag_started() { origin.map_or(pos.x, |o| o.x) } else { pos.x - ui.input(|i| i.pointer.delta().x) };
+            let (lo, hi) = (from.min(pos.x), from.max(pos.x));
+            notes.iter().enumerate().filter(|(_, n)| (lo..=hi).contains(&x_of(n.start as f32))).map(|(i, _)| i).collect()
+        } else {
+            app.piano.lane_note.filter(|i| *i < notes.len()).into_iter().collect()
+        };
         let frac = ((lane.bottom() - pos.y) / (lane.height() - 6.0)).clamp(0.0, 1.0);
         // Near the centre line, pan and pitch settle on it.
-        let (command, mut params) = kind.set(i, if kind.bipolar() && (frac - 0.5).abs() < 0.05 { 0.5 } else { frac });
-        params["channel"] = json!(channel);
-        // One undo step per drag.
-        params["drag"] = json!(app.drag_key(name));
-        app.exec(command, params);
+        let frac = if kind.bipolar() && (frac - 0.5).abs() < 0.05 { 0.5 } else { frac };
+        for i in targets {
+            let (command, mut params) = kind.set(i, frac);
+            params["channel"] = json!(channel);
+            // One undo step per drag.
+            params["drag"] = json!(app.drag_key(name));
+            app.exec(command, params);
+        }
     }
     if !resp.dragged() {
         app.piano.lane_note = None;
@@ -1973,6 +1990,35 @@ mod tests {
         drag_in(&mut h, at(0.5), at(0.9), 1);
         let close = vels(&h);
         assert!(close[0] > 0.8 && close[1] == 0.56, "{close:?}");
+    }
+
+    #[test]
+    fn a_shift_sweep_across_the_lane_gives_the_notes_it_crosses_one_value_in_one_step() {
+        let mut h = harness();
+        for (start, vel) in [(96, 0.9), (192, 0.2), (288, 0.7), (384, 0.4)] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": 60, "len": 48, "vel": vel}));
+        }
+        h.run_steps(2);
+        let vels = |h: &Harness<'_, LoopcraftApp>| {
+            let session = &h.state().session;
+            let id = session.project.channels[session.channel].id;
+            session.project.patterns[0].notes.get(&id).into_iter().flatten().map(|n| n.vel).collect::<Vec<f32>>()
+        };
+        let history = h.state().session.history().0.len();
+        let (grid, lane) = (rect_of(&h, "piano.grid"), rect_of(&h, "piano.lane"));
+        let at = |tick: f32| pos2(grid.left() + tick, lane.bottom() - (lane.height() - 6.0) * 0.5);
+        // From between the first and second handles to between the third and fourth, Shift held.
+        let path: Vec<Pos2> = (0..=8).map(|step| at(144.0 + 24.0 * step as f32)).collect();
+        h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+        drag_through(&mut h, &path, Modifiers::SHIFT);
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(1);
+        let swept = vels(&h);
+        assert!(swept[0] == 0.9 && swept[3] == 0.4, "{swept:?}");
+        assert!((swept[1] - 0.5).abs() < 0.01 && (swept[2] - 0.5).abs() < 0.01, "{swept:?}");
+        assert_eq!(h.state().session.history().0.len(), history + 1, "one undo step");
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(vels(&h), [0.9, 0.2, 0.7, 0.4]);
     }
 
     #[test]
