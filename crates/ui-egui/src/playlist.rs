@@ -1792,7 +1792,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // A tool that asks for numbers first: its dialog, and what it opens on.
     let mut dialog: Option<(&str, Value)> = None;
     let mut alike = None;
-    egui::Popup::context_menu(&resp).open_memory(open).show(|ui| {
+    // A click on a pattern chooser's scroll bar must not close it: its entries close it when chosen.
+    egui::Popup::context_menu(&resp).open_memory(open).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         if let Some((automation, index)) = point_menu {
             return autocurve::point_menu(app, ui, "playlist.point", automation, index);
         }
@@ -1819,6 +1820,25 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         if matches!(clip.source, ClipSource::Pattern { .. } | ClipSource::Audio { .. }) && item(ui, "unique", "Make unique", clip.audio.frozen == 0) {
             action = Some(("playlist.makeUnique", json!({"clip": i})));
+        }
+        if let ClipSource::Pattern { index } = clip.source
+            && clip.audio.frozen == 0
+            && project.patterns.len() > 1
+        {
+            for (id, label, preserve) in
+                [("playlist.menu.replace", "Replace with full pattern", false), ("playlist.menu.preserve", "Replace pattern and keep trim", true)]
+            {
+                let entry = widgets::sub_menu(ui, label, |ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (pattern, pat) in project.patterns.iter().enumerate() {
+                            if item(ui, &format!("pattern{pattern}"), &pat.name, pattern != index) {
+                                action = Some(("playlist.setClip", json!({"clip": i, "pattern": pattern, "preserveTrim": preserve})));
+                            }
+                        }
+                    });
+                });
+                subs.push((id, label, entry));
+            }
         }
         // The selection becomes one group; a grouped clip can leave with the rest of its group.
         if item(ui, "group", "Group", group.len() > 1) {

@@ -65,6 +65,9 @@ The Patterns menu also has:
 
 - **Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>): selects the first pattern without notes,
   or makes one.
+- **Find next empty** (<kbd>F4</kbd>): selects the next pattern without notes after the selected
+  one, or makes one, and asks for its name. <kbd>Ctrl</kbd>+<kbd>F4</kbd> does the same without
+  asking.
 - **Delete unused**: removes every pattern that has no notes and no playlist clip.
 
 Playlist clips follow their pattern when patterns move or go, and all of this can be undone.

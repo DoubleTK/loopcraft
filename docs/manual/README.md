@@ -62,7 +62,8 @@ limits.
    from the bar at its top first.
 6. Press <kbd>F7</kbd>. The piano roll opens on the new channel. Click in the grid to add notes;
    drag a note to move it, drag its right edge to change its length, right-click to delete it.
-7. Press <kbd>F4</kbd> for a second pattern and write a variation.
+7. Press <kbd>F4</kbd> for a second pattern. Type a name for it and press <kbd>Enter</kbd> (or
+   <kbd>Escape</kbd> to keep the one it has), then write a variation.
 8. Press <kbd>F5</kbd> for the playlist. Click a pattern's name in the list at its left, then click
    the grid to place it. Place a few, one after another.
 9. Press <kbd>L</kbd> so the transport reads **SONG**, then <kbd>Space</kbd>: the playlist plays.

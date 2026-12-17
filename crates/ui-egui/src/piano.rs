@@ -198,8 +198,8 @@ pub(crate) struct View {
     resize_dropped: bool,
     /// A press on a note's right edge that has not become a resize yet, kept until the press ends.
     edge_press: Option<EdgePress>,
-    /// The note sounding while the pointer is held (channel, key).
-    previewing: Option<(usize, u8)>,
+    /// The note sounding while the pointer is held (channel ID, key).
+    previewing: Option<(u32, u8)>,
     /// Whether the last press on the grid landed on a note.
     on_note: bool,
     /// Selected note indexes, valid for `selected_in` (channel, pattern).
@@ -691,15 +691,20 @@ fn open_props(app: &mut LoopcraftApp, notes: &[Note]) {
 impl LoopcraftApp {
     /// Sounds `note` (channel, key) at `vel` (the channel's own when left out) until another, or none, is asked for.
     fn preview(&mut self, note: Option<(usize, u8)>, vel: Option<f32>) {
-        if self.piano.previewing == note {
+        let channels = &self.session.project.channels;
+        let sounding = note.and_then(|(channel, key)| Some((channels.get(channel)?.id, key)));
+        if self.piano.previewing == sounding {
             return;
         }
-        if let Some((channel, key)) = self.piano.previewing.take() {
+        // Its channel may have moved in the rack since: the note ends where the channel is now.
+        if let Some((id, key)) = self.piano.previewing.take()
+            && let Some(channel) = self.session.project.channels.iter().position(|ch| ch.id == id)
+        {
             self.exec("channel.noteOff", json!({"channel": channel, "key": key}));
         }
-        if let Some((channel, key)) = note {
+        if let (Some((channel, key)), Some(_)) = (note, sounding) {
             self.exec("channel.noteOn", json!({"channel": channel, "key": key, "vel": vel}));
-            self.piano.previewing = note;
+            self.piano.previewing = sounding;
         }
     }
 
@@ -1003,7 +1008,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             g.line_segment([pos2(grid.left(), y + key_h), pos2(grid.right(), y + key_h)], line(t::GRID_BAR()));
         }
         let key_rect = Rect::from_min_size(pos2(keys.left(), y), vec2(KEYS_W, key_h));
-        let sounding = app.piano.previewing == Some((channel, key as u8));
+        let sounding = app.piano.previewing == Some((ch.id, key as u8));
         // White rows span the keyboard; black keys are shorter and sit on top, like the real thing.
         let white = key_rect.shrink2(vec2(0.0, 0.5));
         k.rect_filled(white, 0.0, key_color(sounding && !is_black(key), WHITE_KEY));
@@ -1834,6 +1839,24 @@ mod tests {
     use loopcraft_engine::{Session, View};
 
     use super::*;
+
+    #[test]
+    fn a_previewed_note_ends_on_its_channel_after_a_rack_move() {
+        let mut app = LoopcraftApp::new(Session::default());
+        app.exec("channel.add", json!({"kind": "triple-osc", "at": 0}));
+        app.exec("transport.play", json!({}));
+        app.preview(Some((0, 60)), None);
+        assert_eq!(app.session.with_renderer(|r| r.voice_count()), 1);
+        app.exec("channel.moveDown", json!({"channel": 0}));
+        app.preview(None, None);
+        let heard = app.session.with_renderer(|r| {
+            for _ in 0..20 {
+                r.render(&mut vec![0.0; 9600]);
+            }
+            (r.playing, r.voice_count())
+        });
+        assert_eq!(heard, (true, 0));
+    }
 
     /// The piano roll alone on the desk, on the first channel of a new project. Alone, so that all
     /// of it stays on screen when another test makes the interface larger (the preferences are

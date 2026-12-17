@@ -1449,6 +1449,7 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
 /// pattern as the patterns move: `now` gives a pattern's new place by its old one, or nothing when
 /// it is gone, and then the dialog closes rather than import into whatever took its place.
 pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usize>) {
+    s.live.follow_patterns(&now);
     let Some(dialog) = &mut s.view.midi_import else { return };
     let Some(was) = dialog.options.pattern else { return };
     match now(was) {

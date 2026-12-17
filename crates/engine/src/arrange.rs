@@ -1567,6 +1567,67 @@ mod tests {
     }
 
     #[test]
+    fn replace_pattern_keeps_the_second_bar_and_undo_restores_only_that_occurrence() {
+        let mut s = Session::default();
+        s.edit().patterns[0].bars = 2;
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "playlist.addClip", json!({"start": 768}));
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 1152, "offset": 384, "len": 384}));
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 16}));
+        let before = s.project.clone();
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "pattern": 1, "preserveTrim": true}));
+        let mut expected = before.clips.clone();
+        expected[1].source = ClipSource::Pattern { index: 1 };
+        assert_eq!(s.project.clips, expected);
+        let song = loopcraft_audio::render_offline(s.project.clone(), s.bank(), 8000, loopcraft_audio::PlayMode::Song, 0.0);
+        assert!(song.peak() > 0.1, "only the second bar of the replacement has a note");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
+
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "pattern": 1}));
+        let clip = &s.project.clips[1];
+        assert_eq!((clip.start, clip.offset, clip.len), (1152, 0, 768));
+    }
+
+    #[test]
+    fn replace_pattern_validates_the_source_and_can_keep_an_untrimmed_clip_length() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "pattern.add", json!({}));
+        s.edit().patterns[1].bars = 2;
+        // A clip index may come written as a whole float, as before; a placement edit takes it.
+        for (clip, start) in [(json!(0), 384), (json!(0.0), 768)] {
+            run(&mut s, "playlist.setClip", json!({"clip": clip, "start": start}));
+            assert_eq!(s.project.clips[0].start, start);
+        }
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "start": 0}));
+        for bad in [
+            json!({"clip": -1, "pattern": 1}),
+            json!({"clip": 0.5, "start": 96}),
+            json!({"clip": -0.5, "start": 96}),
+            json!({"clip": 1e30, "start": 96}),
+            json!({"clip": 0, "preserveTrim": true}),
+            json!({"clip": 0, "pattern": 2}),
+            json!({"clip": 0, "pattern": 1, "preserveTrim": 1}),
+        ] {
+            assert!(s.execute("playlist.setClip", &bad).is_err());
+        }
+        let swap = json!({"clip": 0, "pattern": 1, "preserveTrim": true});
+        s.edit().tracks[0].locked = true;
+        assert!(s.execute("playlist.setClip", &swap).is_err());
+        s.edit().tracks[0].locked = false;
+        s.edit().clips[0].audio.frozen = 1;
+        assert!(s.execute("playlist.setClip", &swap).is_err());
+        s.edit().clips[0].audio.frozen = 0;
+        run(&mut s, "playlist.setClip", swap.clone());
+        let clip = &s.project.clips[0];
+        assert_eq!((&clip.source, clip.offset, clip.len), (&ClipSource::Pattern { index: 1 }, 0, 384));
+        s.edit().clips[0].source = ClipSource::Automation { index: 0 };
+        assert!(s.execute("playlist.setClip", &swap).is_err());
+    }
+
+    #[test]
     fn a_clip_gets_its_own_pattern_and_a_track_solos() {
         let mut s = Session::default();
         run(&mut s, "channel.step", json!({"channel": 0, "step": 4}));
