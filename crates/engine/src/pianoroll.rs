@@ -367,15 +367,16 @@ fn quantize(s: &mut Session, p: &Value) -> Result<Value> {
     let (notes, indexes) = picked(s, p)?;
     Ok(change(notes, &indexes, |n| {
         let (start, stop, len) = (i64::from(n.start), end(n), i64::from(n.len));
+        // Closeness is to the nearest grid line, whatever line the start then goes to.
+        if (snap(start) - start).abs() > tolerance {
+            return;
+        }
         let to = match lengths {
             // A kept end needs a start before it: the last grid line before the end, when the
             // nearest one is not.
             Lengths::KeepEnd if snap(start) >= stop => (stop - 1) / grid * grid,
             _ => snap(start),
         };
-        if (to - start).abs() > tolerance {
-            return;
-        }
         n.start = to_tick(pull(start, to));
         // A snapped length or end aims at least one grid step past the snapped start.
         n.len = to_len(match lengths {
@@ -1118,6 +1119,11 @@ mod tests {
         // No tolerance leaves every note alone but those already on the grid.
         let mut s = session(&[(24, 10, 60), (25, 10, 62)]);
         assert_eq!(run(&mut s, "note.quantize", json!({"tolerance": 0}))["changed"], 0);
+        // A kept end that sends the start back to an earlier line still asks how close the
+        // nearest line is.
+        let mut s = session(&[(23, 1, 60)]);
+        run(&mut s, "note.quantize", json!({"tolerance": 3, "lengths": "keep-end"}));
+        assert_eq!(notes(&s), [(0, 24, 60)]);
     }
 
     #[test]
