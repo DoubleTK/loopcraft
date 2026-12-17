@@ -49,7 +49,7 @@ use crate::{Error, Result, Session, prefs};
 pub(crate) const IMPORT_PARAMS: &str = "path, mode? (appendChannels|newProject|intoPattern), split? (byTrack|byChannel|single; by track unless the file is format 0), \
      patterns? (one|perBars(N)|byMarkers; `bars` gives N too), tempo? (take the file's tempo map; false for intoPattern unless given), quantize? (a grid in ticks), \
      soundfont? (path of an .sf2: every channel plays its preset of the file's program), tick? (where it lands), track? (the playlist track of its clips), \
-     intoPattern: channel?, pattern?, part? (one track or channel of the file; all of them merged when omitted). Answers channels, patterns, notes, bpm, dropped, warnings";
+     intoPattern: channel?, pattern?, part? (one track or channel of the file; all of them merged when omitted), channels? (the MIDI channels 1 to 16 whose notes are taken; all when omitted). Answers channels, patterns, notes, bpm, dropped, warnings";
 
 pub(crate) const EXPORT_PARAMS: &str = "path, what? (song|pattern|channel; channel is the piano roll's score, one channel of the selected pattern; `mode` says the same), channel? (for channel: the selected one when omitted), split? (byChannel|single: one track for all), expand? (true writes what is heard: arpeggios, echoes, layers, swing)";
 
@@ -141,6 +141,9 @@ pub struct ImportOptions {
     pub channel: Option<usize>,
     pub pattern: Option<usize>,
     pub part: Option<usize>,
+    /// [`Mode::IntoPattern`]: the MIDI channels (1 to 16) of the file whose notes are taken, before
+    /// any are merged: all of them unless chosen.
+    pub channels: Vec<u8>,
     /// The channel by its id, over `channel`: it stays the channel a file was dropped on however
     /// the rack is reordered while the dialog is open, and the import fails once it is gone.
     pub channel_id: Option<u32>,
@@ -161,6 +164,7 @@ impl Default for ImportOptions {
             channel: None,
             pattern: None,
             part: None,
+            channels: (1..=16).collect(),
             channel_id: None,
         }
     }
@@ -196,12 +200,33 @@ impl ImportOptions {
         self.tick = tick(p, "tick").unwrap_or(self.tick);
         (self.track, self.channel, self.pattern, self.part) =
             (place("track", self.track)?, place("channel", self.channel)?, place("pattern", self.pattern)?, place("part", self.part)?);
+        match p.get("channels") {
+            None => {}
+            Some(Value::Null) => self.channels = ImportOptions::default().channels,
+            Some(list) => {
+                let bad = || Error::BadParam("'channels' must be a list of MIDI channels, 1 to 16".into());
+                let list = list.as_array().ok_or_else(bad)?;
+                let mut channels =
+                    list.iter().map(|c| c.as_u64().filter(|c| (1..=16).contains(c)).map(|c| c as u8).ok_or_else(bad)).collect::<Result<Vec<u8>>>()?;
+                channels.sort_unstable();
+                channels.dedup();
+                self.channels = channels;
+            }
+        }
         self.channel_id = match p.get("channel_id") {
             None => self.channel_id,
             Some(Value::Null) => None,
             Some(id) => Some(id.as_u64().and_then(|id| u32::try_from(id).ok()).ok_or_else(|| Error::BadParam("'channel_id' must be a channel's id".into()))?),
         };
         Ok(self)
+    }
+
+    /// The chosen MIDI channels as bits, the first channel lowest: every channel unless the notes go into a pattern.
+    fn chosen(&self) -> u16 {
+        match self.mode {
+            Mode::IntoPattern => self.channels.iter().fold(0, |bits, c| bits | 1u16.checked_shl(u32::from(c.saturating_sub(1))).unwrap_or(0)),
+            _ => u16::MAX,
+        }
     }
 }
 
@@ -835,6 +860,9 @@ struct Part {
     /// tracks that bring them in.
     sources: BTreeMap<Stream, usize>,
     own: BTreeMap<Stream, Vec<usize>>,
+    /// Whether notes of a MIDI channel that was not chosen were left out of it: kept, however
+    /// empty, so the parts keep the places the dialog lists them in.
+    unchosen: bool,
     /// Once settled: the controllers it follows and where it starts them, and every source whose
     /// changes it takes (that one, and others merged with it that are the same: one curve plays
     /// them all, and where it cannot, they are counted with it).
@@ -911,8 +939,10 @@ impl Part {
 /// The parts of the file under `split`, each with its notes in order. The sustain pedal has
 /// lengthened the notes held under it, and `grid` (ticks, above 1) has moved their starts. With
 /// `controllers`, the file's controllers too (what no part takes of them is counted); without,
-/// none (the dialog lists the parts by name).
-fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool, r: &mut Report) -> (Vec<Part>, Feeds) {
+/// none (the dialog lists the parts by name). Only the notes and controllers of the MIDI channels
+/// in `chosen` (bits, the first channel lowest) are taken.
+fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool, chosen: u16, r: &mut Report) -> (Vec<Part>, Feeds) {
+    let chose = |ch: usize| chosen & 1u16.checked_shl(ch as u32).unwrap_or(0) != 0;
     let mut parts: BTreeMap<usize, Part> = BTreeMap::new();
     let mut room = MAX_NOTES;
     // Each track's controllers of a channel; the first note of each channel.
@@ -933,7 +963,7 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
                 let at = first_notes.entry((sequence, ch)).or_insert(first);
                 *at = (*at).min(first);
             }
-            if !setup.controls.is_empty() {
+            if !setup.controls.is_empty() && chose(ch) {
                 raw.push(((sequence, ch), t, std::mem::take(&mut setup.controls)));
             }
         }
@@ -956,6 +986,10 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
                 Some(name) if name == *named => name,
                 _ => String::new(),
             });
+            if !chose(ch) {
+                part.unchosen = true;
+                continue;
+            }
             let drums = ch == usize::from(midi::DRUMS);
             // The note of each key that the pedal holds on, by its place among the part's notes.
             let mut ringing = [None::<usize>; 128];
@@ -1043,7 +1077,7 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
             r.lost("controller changes of a MIDI channel no notes are brought in for", all);
         }
     }
-    let mut parts: Vec<Part> = parts.into_values().filter(|part| !part.notes.is_empty()).collect();
+    let mut parts: Vec<Part> = parts.into_values().filter(|part| !part.notes.is_empty() || part.unchosen).collect();
     for part in &mut parts {
         if grid > 1 {
             part.notes.iter_mut().for_each(|n| n.start = ((n.start.saturating_add(grid / 2)) / grid).saturating_mul(grid).min(MAX_TICK));
@@ -1363,7 +1397,8 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     made
 }
 
-/// Notes for one channel of a pattern that is there: every part of the file merged, or the one asked for.
+/// Notes for one channel of a pattern that is there: every part of the file merged, or the one
+/// asked for, of the chosen MIDI channels.
 fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOptions, mut r: Report) -> Result<Value> {
     let at = match o.channel_id {
         Some(id) => s.project.channels.iter().position(|c| c.id == id).ok_or_else(|| Error::NotFound(format!("channel with id {id}")))?,
@@ -1377,6 +1412,10 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
         Some(part) => vec![parts.into_iter().nth(part).ok_or_else(|| missing("part", part))?],
         None => parts,
     };
+    // (Nothing to bring in leaves the project as it is.)
+    if parts.iter().all(|part| part.notes.is_empty()) {
+        return Err(Error::BadParam("no notes of the file are on the chosen MIDI channels".into()));
+    }
     // A pattern's notes have no place for the controllers the parts take, their settings or their
     // changes: each change is counted once, however many of the parts take it.
     let mut taken: BTreeMap<Stream, Vec<u8>> = BTreeMap::new();
@@ -1409,7 +1448,7 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     let name = stem(path);
     let mut r = Report { warnings: std::mem::take(&mut smf.warnings), ..Report::default() };
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
-    let (mut parts, feeds) = parts(&smf, split, &name, o.quantize, true, &mut r);
+    let (mut parts, feeds) = parts(&smf, split, &name, o.quantize, true, o.chosen(), &mut r);
     if parts.is_empty() {
         return Err(Error::Io(format!("{path}: the file holds no notes")));
     }
@@ -1490,7 +1529,7 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
     let o = shown.filter(|shown| shown.path == path).map_or_else(ImportOptions::default, |shown| shown.options).with(p)?;
     let smf = load(&path)?;
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
-    let parts: Vec<String> = parts(&smf, split, &stem(&path), 0, false, &mut Report::default()).0.iter().map(Part::name).collect();
+    let parts: Vec<String> = parts(&smf, split, &stem(&path), 0, false, u16::MAX, &mut Report::default()).0.iter().map(Part::name).collect();
     if parts.is_empty() {
         return Err(Error::Io(format!("{path}: the file holds no notes")));
     }

@@ -833,6 +833,56 @@ fn a_file_goes_into_the_pattern_of_one_channel_whole_or_one_part_of_it() {
 }
 
 #[test]
+fn chosen_midi_channels_of_one_track_go_into_a_pattern_and_no_others() {
+    let dir = folder("chosen");
+    // The first track plays on MIDI channels 1, 4 and 10, the second on 1 too.
+    let file = Smf {
+        tracks: vec![
+            Track { name: "Lead".into(), notes: vec![note(0, 96, 60, 100, 0), note(96, 96, 64, 100, 3), note(192, 96, 36, 100, DRUMS)], ..Track::default() },
+            Track { name: "Bass".into(), notes: vec![note(0, 96, 40, 100, 0)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "chosen.mid", &file);
+    let mut s = Session::default();
+    run(&mut s, "note.add", json!({"channel": 0, "start": 0, "key": 72}));
+    let before = s.project.clone();
+    // Nothing chosen, or only channels the part has no notes on: nothing changes, and there is nothing to undo.
+    for channels in [json!([]), json!([2, 16])] {
+        let p = json!({"path": path, "mode": "intoPattern", "channel": 0, "part": 0, "channels": channels});
+        assert!(s.execute("file.importMidi", &p).is_err(), "{channels}");
+    }
+    assert!(*s.project == *before);
+    for bad in [json!([0]), json!([17]), json!("1"), json!([1.5])] {
+        assert!(s.execute("file.importMidi", &json!({"path": path, "mode": "intoPattern", "channels": bad})).is_err(), "{bad}");
+    }
+
+    // Channels 1 and 4 of the first track, a bar in: at their offsets, after the note that was there.
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": 0, "part": 0, "channels": [4, 1], "tick": 384}));
+    let imported = vec![(0, 24, 72, 99), (384, 96, 60, 100), (480, 96, 64, 100)];
+    assert_eq!((notes_of(&s, 0, 0), &out["notes"]), (imported.clone(), &json!(2)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(*s.project == *before, "one undo takes the whole import back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(notes_of(&s, 0, 0), imported);
+    let saved = dir.join("chosen.loopproj").to_str().unwrap().to_string();
+    run(&mut s, "file.save", json!({"path": saved}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "file.open", json!({"path": saved}));
+    assert_eq!(notes_of(&reopened, 0, 0), imported);
+
+    // The dialog keeps the parts in their places whatever is chosen, and the choice in its options.
+    run(&mut s, "view.midiImport", json!({"path": path, "mode": "intoPattern", "channels": [10]}));
+    let dialog = s.view.midi_import.clone().unwrap();
+    assert_eq!((dialog.parts, dialog.options.channels), (vec!["Lead".to_string(), "Bass".to_string()], vec![10]));
+    // Every part merged: only channel 1 of each track, whatever else they play.
+    run(&mut s, "view.midiImport", json!({"open": false}));
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": 1, "channels": [1]}));
+    assert_eq!((notes_of(&s, 0, 1).iter().map(|n| n.2).collect::<Vec<_>>(), &out["notes"]), (vec![40, 60], &json!(2)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_soundfont_plays_the_file_on_the_presets_of_its_programs() {
     let dir = folder("font");
     let path = saved(&dir, "song.mid", &song());

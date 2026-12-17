@@ -12,7 +12,7 @@ use crate::export::Rows;
 use crate::theme as t;
 use crate::widgets;
 
-const SIZE: egui::Vec2 = vec2(500.0, 284.0);
+const SIZE: egui::Vec2 = vec2(500.0, 314.0);
 const PAD: f32 = 12.0;
 
 /// Opens the dialog on the MIDI file at `path`: set to make a project of it when the open one is
@@ -147,6 +147,21 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
             None => Some(0),
             Some(part) => Some(part + 1).filter(|next| *next < parts.len()),
         };
+    }
+
+    // Into a pattern: the MIDI channels of the file whose notes are taken, each one a light.
+    let row = rows.next(when(!arranged), "MIDI channels");
+    let pitch = (row.width() + 2.0) / 16.0;
+    for ch in 1..=16u8 {
+        let at = Rect::from_min_size(row.min + vec2(pitch * f32::from(ch - 1), 0.0), vec2(pitch - 2.0, row.height()));
+        let on = o.channels.contains(&ch);
+        let hint = "Click to take or leave out the notes on this MIDI channel of the file, whichever track they are on";
+        if widgets::text_button(app, when(!arranged), &format!("midiImport.channels.{ch}"), at, &ch.to_string(), on, hint) {
+            match o.channels.binary_search(&ch) {
+                Ok(at) => _ = o.channels.remove(at),
+                Err(at) => o.channels.insert(at, ch),
+            }
+        }
     }
 
     let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 24.0), inner.max);
@@ -287,6 +302,12 @@ mod tests {
         rig.click("midiImport.part");
         rig.click("midiImport.part");
         assert_eq!(rig.app().session.view.midi_import.as_ref().unwrap().options.part, Some(1));
+        // Every MIDI channel is taken until one is left out; a second click takes it again.
+        let channels = |rig: &Rig| rig.app().session.view.midi_import.as_ref().unwrap().options.channels.clone();
+        rig.click("midiImport.channels.3");
+        assert_eq!(channels(&rig), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        rig.click("midiImport.channels.3");
+        assert_eq!(channels(&rig), (1..=16).collect::<Vec<u8>>());
 
         // Import: the second part's notes land in the selected channel, and the dialog is gone.
         rig.click("midiImport.go");
