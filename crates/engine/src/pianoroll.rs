@@ -426,19 +426,35 @@ pub fn stretched(notes: &[Note], end: Tick, shortest: Tick) -> Vec<Note> {
     let span = (i64::from(end) - i64::from(anchor)).max(i64::from(shortest.max(1))).min(room);
     let ratio = span as f64 / f64::from(last.saturating_sub(anchor).max(1));
     let at = |tick: Tick| anchor.saturating_add((f64::from(tick.saturating_sub(anchor)) * ratio).round() as Tick).min(max);
+    // Every start and end the notes have, in order, and where each goes. Squeezed, boundaries that
+    // rounding brings together are kept a tick apart, from the end back: every note keeps a tick
+    // and the last still ends on the target, as long as the phrase has a tick for each.
+    let mut ticks: Vec<Tick> = notes.iter().flat_map(|n| [n.start, n.start.saturating_add(n.len)]).collect();
+    ticks.sort_unstable();
+    ticks.dedup();
+    let mut placed: Vec<Tick> = ticks.iter().map(|t| at(*t)).collect();
+    for i in (1..placed.len()).rev() {
+        let below = placed[i].saturating_sub(1).max(anchor);
+        placed[i - 1] = placed[i - 1].min(below);
+    }
+    let place = |tick: Tick| ticks.binary_search(&tick).ok().and_then(|i| placed.get(i).copied()).unwrap_or(anchor);
     notes
         .iter()
         .map(|n| {
-            let start = at(n.start);
-            let len = at(n.start.saturating_add(n.len)).saturating_sub(start).clamp(1, max.saturating_sub(start).max(1));
+            let start = place(n.start);
+            let len = place(n.start.saturating_add(n.len)).saturating_sub(start).clamp(1, max.saturating_sub(start).max(1));
             Note { start, len, ..n.clone() }
         })
         .collect()
 }
 
+/// The longest `shortest` a stretch takes: the longest bar a time signature makes (32/1), so the
+/// bar snap of every time signature is a floor it accepts.
+const MAX_SHORTEST: f64 = (PPQ * 4 * 32) as f64;
+
 fn stretch_phrase(s: &mut Session, p: &Value) -> Result<Value> {
     let end = ranged(p, "end", 0.0, MAX_TICK as f64, None)? as Tick;
-    let shortest = ranged(p, "shortest", 1.0, MAX_GRID, Some(1.0))? as Tick;
+    let shortest = ranged(p, "shortest", 1.0, MAX_SHORTEST, Some(1.0))? as Tick;
     let (notes, indexes) = picked(s, p)?;
     let held: Vec<Note> = indexes.iter().filter_map(|i| notes.get(*i).cloned()).collect();
     let mut now = stretched(&held, end, shortest).into_iter();
@@ -1232,6 +1248,27 @@ mod tests {
     }
 
     #[test]
+    fn a_squeezed_phrase_keeps_its_last_note_inside_the_target() {
+        // Rounding brings both ends of the last note to 24: the boundary they share moves back a tick.
+        let source = [(0, 95, 60), (95, 1, 64)];
+        let mut s = session(&source);
+        run(&mut s, "note.stretch", json!({"end": 24, "shortest": 24}));
+        assert_eq!(notes(&s), [(0, 23, 60), (23, 1, 64)], "still adjacent, ending on 24");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source);
+    }
+
+    #[test]
+    fn a_bar_of_the_longest_time_signature_is_a_floor_a_stretch_takes() {
+        let mut s = session(&[(0, 24, 60), (24, 24, 64)]);
+        run(&mut s, "pattern.timeSignature", json!({"name": "32/1"}));
+        let bar = s.project.bar_ticks();
+        run(&mut s, "note.stretch", json!({"end": 0, "shortest": bar}));
+        assert_eq!(notes(&s), [(0, bar / 2, 60), (bar / 2, bar / 2, 64)]);
+        assert!(s.execute("note.stretch", &json!({"end": 0, "shortest": bar + 1})).is_err(), "longer than the longest bar");
+    }
+
+    #[test]
     fn stretched_notes_that_met_still_meet_and_the_phrase_ends_on_the_target() {
         let note = |start, len| Note { start, len, ..Note::default() };
         let places = |notes: &[Note], end, shortest| stretched(notes, end, shortest).iter().map(|n| (n.start, n.len)).collect::<Vec<_>>();
@@ -1241,7 +1278,7 @@ mod tests {
         assert_eq!(places(&phrase, 168, 24), [(120, 48), (24, 24)]);
         assert_eq!(places(&phrase, 60, 24), [(48, 12), (24, 6)]);
         // No note is shorter than a tick; one note alone is resized from its start; nothing ends past the last tick.
-        assert_eq!(places(&[note(0, 96), note(95, 1)], 1, 1), [(0, 1), (1, 1)]);
+        assert_eq!(places(&[note(0, 96), note(95, 1)], 1, 1), [(0, 1), (0, 1)], "two notes in one tick share it");
         assert_eq!(places(&phrase[1..], 72, 24), [(24, 48)]);
         assert_eq!(places(&phrase[1..], u32::MAX, 24), [(24, loopcraft_project::MAX_TICK - 24)]);
         assert!(stretched(&[], 96, 24).is_empty());

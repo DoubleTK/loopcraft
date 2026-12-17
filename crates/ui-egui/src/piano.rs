@@ -1242,7 +1242,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         if handle.drag_started() && !selection.is_empty() {
             let at = origin.map_or(at.center().x, |o| o.x);
-            app.piano.stretching = Some(Stretch { within: (ch.id, pattern), list: notes.clone(), indexes: indexes.clone(), held: selection, at });
+            app.piano.stretching = Some(Stretch { within: (ch.id, pattern), list: notes.clone(), indexes: indexes.clone(), held: selection.clone(), at });
         }
         let live = channel_notes(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
         let focused = ui.input(|i| i.focused);
@@ -1285,7 +1285,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 commit_stretch(app, channel, &indexes, nearest_on(to.x, step), step);
             } else if let Some(by) = app.focus.nudge(ui, &handle).and_then(focus::Nudge::pixels) {
                 let step = if ctrl { bar } else { tool_grid };
-                commit_stretch(app, channel, &indexes, if by > 0.0 { end.saturating_add(step) } else { end.saturating_sub(step) }, tool_grid);
+                let to = if by > 0.0 { end.saturating_add(step) } else { end.saturating_sub(step) };
+                commit_stretch(app, channel, &indexes, to, tool_grid);
+                // The end it went to stays in sight, and with it the handle the next key acts on.
+                let tick = phrase_end(&stretched(&selection, to.min(MAX_TICK), tool_grid)).unwrap_or(end) as f32;
+                let margin = (tool_grid as f32).min(grid.width() / ppt / 4.0);
+                app.piano.scroll = app.piano.scroll.min(tick - margin).max(tick + margin - grid.width() / ppt).max(0.0);
             }
         }
         r.circle(pos2(x_of(shown_end as f32), ruler.center().y), 4.5, t::ACCENT(), Stroke::new(1.0, if handle.hovered() { t::TEXT() } else { t::TEXT_DARK() }));
@@ -3145,6 +3150,65 @@ mod tests {
         assert_eq!(notes(&h), [(24, 4, 60), (40, 8, 64), (192, 24, 67)]);
         h.state_mut().exec("edit.undo", json!({}));
         assert_eq!(notes(&h), STRETCHED, "one undo takes back one press");
+    }
+
+    fn focus_handle(h: &mut Harness<'_, LoopcraftApp>) {
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("piano.stretch")));
+        h.run_steps(2);
+    }
+
+    /// Where the selected notes' phrase ends.
+    fn phrase_end_of(h: &Harness<'_, LoopcraftApp>) -> u32 {
+        notes(h)[..2].iter().map(|(start, len, _)| start + len).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn with_bar_snap_in_the_longest_time_signature_a_stretch_lands_by_drag_and_by_key() {
+        let mut h = harness();
+        h.state_mut().exec("pattern.timeSignature", json!({"name": "32/1"}));
+        h.state_mut().exec("piano.snap", json!({"snap": "bar"}));
+        let bar = h.state().session.project.bar_ticks();
+        assert_eq!(bar, 12_288);
+        h.state_mut().piano.px_per_tick = 0.05;
+        for (start, len, key) in PHRASE {
+            h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": len}));
+        }
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![0, 1];
+        h.run_steps(2);
+        // Dragged out to the first bar line, the phrase (24..96) is a bar long from 24.
+        let (from, left) = (rect_of(&h, "piano.stretch").center(), rect_of(&h, "piano.grid").left());
+        let steps = h.state().session.history().0.len();
+        drag_through(&mut h, &[from, from + vec2(10.0, 0.0), pos2(left + bar as f32 * 0.05, from.y)], Modifiers::NONE);
+        assert_eq!(notes(&h)[..2], [(24, 2048, 60), (8216, 4096, 64)]);
+        assert_eq!(h.state().session.history().0.len() - steps, 1);
+        // A key takes the end a bar further: the phrase is twice as long.
+        focus_handle(&mut h);
+        h.key_press(Key::ArrowRight);
+        h.run_steps(2);
+        assert_eq!(notes(&h)[..2], [(24, 4096, 60), (16408, 8192, 64)]);
+        assert_eq!(h.state().session.history().0.len() - steps, 2);
+    }
+
+    #[test]
+    fn the_keyboard_takes_the_phrase_end_out_of_sight_and_back_with_the_handle_in_view() {
+        let mut h = harness();
+        phrase(&mut h);
+        focus_handle(&mut h);
+        let steps = h.state().session.history().0.len();
+        for end in [480, 864, 1248, 1632, 2016] {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowRight);
+            h.run_steps(2);
+            assert_eq!(phrase_end_of(&h), end);
+            assert!(rect_of(&h, "piano.stretch").intersects(rect_of(&h, "piano.ruler")), "the handle stays in sight");
+        }
+        assert!(h.state().piano.scroll > 0.0, "the roll followed the end");
+        for end in [1632, 1248, 864, 480, 96] {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowLeft);
+            h.run_steps(2);
+            assert_eq!(phrase_end_of(&h), end);
+        }
+        assert_eq!(h.state().session.history().0.len() - steps, 10, "a step each");
     }
 
     #[test]
