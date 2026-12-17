@@ -556,8 +556,8 @@ pub(crate) struct Voice {
     carried: bool,
     /// Frames until note-off; infinite for held notes.
     pub gate: f64,
-    /// The channel and key a player holds down for it; `None` for a note of the song.
-    pub played: Option<(usize, u8)>,
+    /// The originating channel ID and key a player holds down for it; `None` for a note of the song.
+    pub played: Option<(u32, u8)>,
     /// The performance lane (playlist track) whose launched clip started it, counted from 1; 0
     /// for every other note ([`crate::perform`]).
     pub lane: usize,
@@ -1049,7 +1049,7 @@ impl Voice {
     /// Mono legato: instead of a new note starting at block frame `at`, this one is held for the
     /// new note's `gate`. The glide to the new note's pitch and its filter wait in the renderer
     /// for its frame ([`Voice::glide`], [`Voice::hand_over`]).
-    pub fn legato(&mut self, at: usize, gate: f64, played: Option<(usize, u8)>) {
+    pub fn legato(&mut self, at: usize, gate: f64, played: Option<(u32, u8)>) {
         self.gate = at.saturating_sub(self.counted) as f64 + gate;
         self.played = played;
     }
