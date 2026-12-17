@@ -97,7 +97,7 @@ a frozen track keeps the master pitch it was frozen at.
 An audio clip starts a sampler voice on its channel and shapes it (`Voice::shape`): a gain, and a
 fade at each end along one of three curves (`FadeCurve`; the straight one is the ramp it always
 was, to the bit). A clip with a pitch of its own is resampled by its voice. One with a stretch of
-its own plays a stretched copy of the sample, which is slow to make, so the renderer never makes
+its own, or repitched with `keep_length`, plays a stretched copy of the sample, which is slow to make, so the renderer never makes
 it: `Stretched` (`crates/audio/src/stretch.rs`) holds the copies a project asks for, by sample,
 length, pitch and quality, so clips stretched alike share one; whoever owns the renderer builds
 them (the session on a worker, an offline render before its first block) and a block only looks

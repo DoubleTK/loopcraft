@@ -49,7 +49,7 @@ Any kind of clip can go on any track.
 
 With any tool:
 
-- Right-click a clip to delete it.
+- Right-click a clip to delete it; drag with the right button to delete every clip you pass over (only those: not the rest of their groups).
 - <kbd>Shift</kbd>+click adds a clip to the selection; <kbd>Shift</kbd>+drag drags a copy.
 - <kbd>Ctrl</kbd>+click slices a clip; <kbd>Ctrl</kbd>+drag on empty space selects.
 - <kbd>Alt</kbd> while dragging leaves the grid.
@@ -80,9 +80,22 @@ Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-c
 | Quantize start times | Moves the start of the clip, or of each selected clip, to the nearest snap line (<kbd>Shift</kbd>+<kbd>Q</kbd>) |
 | Split selected at the playhead | Cuts every selected clip the playhead lies inside (<kbd>Ctrl</kbd>+<kbd>E</kbd>) |
 | Make unique | Gives a pattern clip its own copy of the pattern, or an audio clip its own sampler channel. Both samplers use the original WAV, so you can retune one placement independently. Unfreeze a frozen track first. |
+| Replace with full pattern | Choose another pattern. This clip stays in place and plays the replacement from its beginning for its full length. |
+| Replace pattern and keep trim | Choose another pattern. This clip keeps its position, source offset and length. A clip trimmed to its second bar plays the replacement's second bar. |
 | Group, Ungroup | With two or more clips selected: they then move, mute and delete as one while **Options ▸ Enable groups** is on |
 | Consolidate selected clips to audio… | Bounces the clip, or the selected clips, in place: see below |
 | Select all of this source | Selects every clip of the same pattern or sound |
+| Select stacked clips | Selects every clip that lies exactly on top of another on its track (same start and length), leaving the lowest of each stack unselected |
+| Select overlapping clips | Selects every clip that overlaps a lower clip on its track, however much, leaving the lowest. Clips that only touch end to start do not overlap |
+
+To remove just the selected layers when clips are grouped, turn off **Options ▸ Enable groups**,
+press <kbd>Delete</kbd> over the Playlist, then turn groups back on. With groups enabled, Delete
+also removes other clips in the same groups.
+
+Automation can get the selected clip indices from the `clips` result of `playlist.selectStacked`
+or `playlist.selectOverlapping`. Both commands skip the hidden originals on frozen tracks.
+
+Undo after either replacement restores the clip's original pattern and trim.
 
 ### Consolidating clips to audio
 
@@ -127,7 +140,7 @@ Its menu adds:
 | Remove fades | |
 | Fade curve | Straight, equal power or S-curve, for both fades |
 | Crossfade | Fades the clip into its neighbours: see [Crossfades](#crossfades) |
-| Pitch and stretch… | The clip's own transpose (±24 semitones), fine pitch (±100 cents) and stretch (0.25 to 4 times as long) |
+| Pitch and stretch… | The clip's own transpose (±24 semitones), fine pitch (±100 cents), stretch (0.25 to 4 times as long) and Keep length (repitch at the same length) |
 | Fit to bars… | Stretches the clip to last that many bars |
 | Reset stretch | Back to the sample's own length |
 | Chop at transients… | Cuts the clip at the hits of its sample. Sensitivity sets how faint a hit still cuts |
@@ -166,7 +179,8 @@ in of the second to the length of the overlap. The two fades show as an X over t
   sampler's **Stretch quality** (Tonal or Rhythmic).
 - A clip's **pitch** on an unstretched clip plays the sample faster or slower, so what the clip
   plays gets shorter or longer. On a stretched clip the pitch changes and the length stays. To
-  repitch without changing the length, set the stretch to something other than 1 (1.01 will do).
+  repitch without changing the length at a stretch of 1, switch on **Keep length** in Pitch and
+  stretch…: the clip then plays a stretched copy at its pitch, as long as the sample.
 
 ## Tracks
 
@@ -236,7 +250,9 @@ Use it to save processor load on a finished track.
 
 ## The ruler
 
-- Click or drag to move the song position.
+- Click or drag to move the song position. With **Remember start position** on (Options menu, or
+  right-click the Stop button), Stop
+  goes back to the position you last set instead of the start, so every take starts there.
 - <kbd>Ctrl</kbd>+drag sets the **loop region**: in song mode, playback loops over it.
   <kbd>Ctrl</kbd>+click clears it.
 - <kbd>Shift</kbd>+drag makes a **time selection**. <kbd>Shift</kbd>+click clears it.
@@ -264,7 +280,7 @@ Right-click a marker to choose what it does in song mode, or to delete it.
 | End the song here | Red | The song ends here: playback wraps or stops, and an export is this long |
 | Jump to another marker | Blue | Playback goes on at the marker you pick in its submenu, or at the start of the song. Moving that marker takes the jump with it |
 | Pause here | Amber | Playback stops on the marker; Play goes on from it |
-| Stop here | Salmon | Playback stops and goes back to the start, as Stop does |
+| Stop here | Salmon | Playback stops and goes back to the start, as Stop does: with **Remember start position** on, to the position you last set instead |
 | Start recording | Pink | Record turns on as the song passes it |
 | Skip to the next marker | Teal | Playback passes over what lies between it and the next marker |
 

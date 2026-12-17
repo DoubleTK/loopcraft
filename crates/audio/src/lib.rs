@@ -140,7 +140,7 @@ struct Waiting {
     event: Event,
     /// The ticks a frame when it was made, for one that starts with the song stopped.
     tps: f64,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     seed: u32,
     /// The performance lane its note came from ([`Gate::lane`]).
     lane: usize,
@@ -318,7 +318,7 @@ struct Again {
     event: Event,
     channel: u32,
     gate: f64,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     seed: u32,
     cue: u64,
     cut: u64,
@@ -335,7 +335,7 @@ fn cut_taken(handoffs: &mut [Handoff], voice: u64, frame: u64) {
 
 /// Mono legato: held voice `v` plays the note of [`Gate::seq`] `cue` from block frame `at`, held
 /// for `gate` frames, with the step it plays; the note it played ends there.
-fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): (f64, Option<(usize, u8)>, u64)) {
+fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): (f64, Option<(u32, u8)>, u64)) {
     v.legato(at, gate, played);
     hand_gate(gates, v, at, cue);
 }
@@ -448,6 +448,14 @@ fn mix_into(bufs: &mut [[Vec<f32>; 2]], from: usize, to: usize, gain: f32, hold:
     }
 }
 
+/// A discontinuity in armed song playback, in song ticks.
+#[derive(Clone, Copy)]
+pub struct RecordingMove {
+    pub from: f64,
+    pub to: f64,
+    pub wrapped: bool,
+}
+
 pub struct Renderer {
     project: Arc<Project>,
     /// The bar map of `project`, made when it is staged: what the metronome and the effects that
@@ -530,6 +538,19 @@ pub struct Renderer {
     clicks: Vec<(usize, f32, f32)>,
     /// The lead-in [`Renderer::play`] starts with.
     pub lead_in: LeadIn,
+    /// The tick [`Renderer::stop`] goes back to outside a performance: 0 unless a start
+    /// position is remembered.
+    pub start: f64,
+    /// Record is armed: the song plays on past its end, for a take to grow it.
+    pub recording: bool,
+    /// Position where armed playback began, before the first UI frame or lead-in.
+    pub recording_start: Option<f64>,
+    /// Position at punch-out, before unarmed playback can wrap or stop.
+    pub recording_end: Option<f64>,
+    /// Last playing position before Stop rewound the transport.
+    pub stopped_at: Option<f64>,
+    /// First departure and latest landing since the recording frontend read the playhead.
+    recording_move: Option<RecordingMove>,
     /// The lead-in in progress: the ticks of the count bar still to come, infinite while waiting
     /// for [`Renderer::go`].
     lead: Option<f64>,
@@ -575,9 +596,9 @@ pub struct Renderer {
     clock: f64,
     /// What each channel last played, for portamento notes to glide in from ([`Struck`]).
     struck: Vec<Struck>,
-    /// Notes written where a key was struck live, which sound already ([`Renderer::struck_live`]):
-    /// the channel id, start and key of each, and the frame ([`Renderer::elapsed`]) it is kept to.
-    live_strikes: Vec<(u32, Tick, u8, u64)>,
+    /// Steps written where a key was struck live, which sound already and are still to come where
+    /// the playhead is going ([`Renderer::struck_live`]): the pattern, channel id, start and key of each.
+    live_strikes: Vec<(usize, u32, Tick, u8)>,
     /// Where the time of a tick of the song is read off (as staged with the project: [`TempoMap`]).
     tempos: Arc<TempoMap>,
     /// The song's clock as the hosted plugins are told it: the seconds from the start of the song
@@ -616,7 +637,7 @@ pub struct Renderer {
 #[derive(Clone, Copy)]
 struct Gate {
     id: u32,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     lane: usize,
     hosted: bool,
     seq: u64,
@@ -650,9 +671,9 @@ const MAX_BUILT_IN_GATES: usize = 2 * MAX_VOICES;
 /// its gate does.
 #[derive(Clone, Copy)]
 struct Pending {
-    channel: usize,
+    channel: u32,
     key: u8,
-    played: Option<(usize, u8)>,
+    played: Option<(u32, u8)>,
     lane: usize,
     vel: f32,
     on: f64,
@@ -740,6 +761,12 @@ impl Renderer {
             metronome: false,
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
+            start: 0.0,
+            recording: false,
+            recording_start: None,
+            recording_end: None,
+            stopped_at: None,
+            recording_move: None,
             lead: None,
             preview: None,
             load: Load::default(),
@@ -878,8 +905,8 @@ impl Renderer {
     /// many ticks as it was, as it does for a tempo change: [`Renderer::advance`].)
     fn rehost(&mut self, old: &Hosts) {
         let (channels, hosts) = (&self.project.channels, &self.hosts);
-        let replaced = |channel: usize| {
-            let uid = channels.get(channel).and_then(|ch| ch.plugin.hosted.as_deref()).map(|h| h.uid);
+        let replaced = |id: u32| {
+            let uid = channels.iter().find(|ch| ch.id == id).and_then(|ch| ch.plugin.hosted.as_deref()).map(|h| h.uid);
             uid.is_some_and(|uid| match (old.get(uid), hosts.get(uid)) {
                 (Some(was), Some(now)) => !Arc::ptr_eq(was, now),
                 (was, now) => was.is_none() && now.is_some(),
@@ -916,7 +943,7 @@ impl Renderer {
     }
 
     pub fn seek(&mut self, tick: f64) {
-        self.pos = tick.max(0.0);
+        self.move_playhead(self.pos, tick.max(0.0), false);
         self.seeked = true;
         self.jump = None;
         self.ended_tempo = None;
@@ -945,6 +972,9 @@ impl Renderer {
     }
 
     pub fn play(&mut self) {
+        self.recording_start = self.recording.then_some(self.pos);
+        self.stopped_at = None;
+        self.recording_move = None;
         self.playing = true;
         self.seeked = true;
         self.jumped = 0;
@@ -972,15 +1002,18 @@ impl Renderer {
         }
     }
 
-    /// Stops and rewinds: to the start, or while performing, to where the performance began
-    /// (every lane stops).
+    /// Stops and rewinds: to [`Renderer::start`], or while performing, to where the performance
+    /// began (every lane stops).
     pub fn stop(&mut self) {
+        if self.playing {
+            self.stopped_at = Some(self.pos);
+        }
         self.playing = false;
         let home = if self.perform.on {
             self.stop_lanes(self.pos);
             self.perform.home
         } else {
-            0.0
+            self.start
         };
         self.seek(home);
     }
@@ -1039,36 +1072,44 @@ impl Renderer {
         let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
         self.chord.clear();
         let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: f64::INFINITY, seed: u32::from(key), porta: false };
-        self.play_note(&project.channels, channel, &note, 0, tps, Some((channel, key)));
+        if let Some(ch) = project.channels.get(channel) {
+            self.play_note(&project.channels, channel, &note, 0, tps, Some((ch.id, key)));
+        }
     }
 
     pub fn note_off(&mut self, channel: usize, key: u8) {
-        let played = Some((channel, key));
+        let Some(ch) = self.project.channels.get(channel) else { return };
+        let played = Some((ch.id, key));
+        self.let_go(|held| held == played);
+    }
+
+    /// Ends the notes of the keys `held` picks (a player's channel ID and key).
+    fn let_go(&mut self, held: impl Fn(Option<(u32, u8)>) -> bool) {
         // Its notes still to start (an arpeggio's, an echo's) never do; those that sound, held or
         // an arpeggio's step that had longer to go, end here: on a hosted instrument as on the
         // built-in ones, and for the Envelope Controllers alike. A hosted instrument is let go of
         // only the notes it was handed: one it has not been (its time came while it was busy) is
         // never handed to it.
         self.pending.retain_mut(|p| {
-            if p.played != played {
+            if !held(p.played) {
                 return true;
             }
             p.gate = p.gate.min((-p.on).max(0.0));
             p.started
         });
         self.gates.retain_mut(|g| {
-            if g.played != played {
+            if !held(g.played) {
                 return true;
             }
             g.off = g.off.min(0.0);
             g.on < 0.0 && g.on < g.end()
         });
         // What its arpeggio and echoes had still to play goes with it.
-        self.retain_voices(|v| v.played != played || v.delay == 0);
-        self.waiting.retain(|w| w.played != played);
+        self.retain_voices(|v| !held(v.played) || v.delay == 0);
+        self.waiting.retain(|w| !held(w.played));
         // Cancel its pending legato notes before they can start a replacement voice.
-        self.handoffs.retain(|h| h.note.is_none_or(|again| again.played != played));
-        for v in self.voices.iter_mut().filter(|v| v.played == played && v.gate.is_infinite()) {
+        self.handoffs.retain(|h| h.note.is_none_or(|again| !held(again.played)));
+        for v in self.voices.iter_mut().filter(|v| held(v.played) && v.gate.is_infinite()) {
             v.release(false);
         }
     }
@@ -1101,13 +1142,17 @@ impl Renderer {
         }
     }
 
-    /// A note was just written where a key was struck live, and the key sounds it already: when
-    /// the playhead gets to it within the step after the strike, it does not start again.
-    pub fn struck_live(&mut self, channel_id: u32, start: Tick, key: u8) {
-        let (now, frames) = (self.elapsed, f64::from(STEP) / self.ticks_per_sample(self.block_tempo()));
-        self.live_strikes.retain(|s| s.3 > now);
-        if self.live_strikes.len() < MAX_LIVE_STRIKES {
-            self.live_strikes.push((channel_id, start, key, now.saturating_add(frames as u64)));
+    /// A step (a note no longer than [`STEP`]) was just written at `start` of `pattern` where a
+    /// key was struck live, at its tick `struck`, and the key sounds it already. When it plays
+    /// after that (swing and the channel's time offset included), the playhead's first arrival
+    /// there does not start it again; a seek or a wrap before then lets that go.
+    pub fn struck_live(&mut self, pattern: usize, channel_id: u32, start: Tick, key: u8, struck: f64) {
+        let Some(ch) = self.project.channels.iter().find(|c| c.id == channel_id) else { return };
+        // As [`Renderer::trigger`] places it.
+        let swing = f64::from(self.project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
+        let ms = self.ticks_per_sample(self.block_tempo()) * f64::from(self.sample_rate) / 1000.0;
+        if channel::start(ch, start, swing, ms) >= struck && self.live_strikes.len() < MAX_LIVE_STRIKES {
+            self.live_strikes.push((pattern, channel_id, start, key));
         }
     }
 
@@ -1138,10 +1183,11 @@ impl Renderer {
         f64::from(tempo) * f64::from(PPQ) / (60.0 * f64::from(self.sample_rate))
     }
 
-    /// Where playback wraps or ends; `None` plays on (an empty song).
+    /// Where playback wraps or ends; `None` plays on (an empty song, or one being recorded into).
     fn end_tick(&self) -> Option<f64> {
         match self.mode {
             PlayMode::Pattern(i) => Some(f64::from(self.project.pattern_len(i))),
+            PlayMode::Song if self.recording => self.song_end_marker().map(f64::from),
             PlayMode::Song => Some(f64::from(self.project.song_len())).filter(|&l| l > 0.0),
         }
     }
@@ -1157,6 +1203,18 @@ impl Renderer {
             Some((start, end)) => (start, Some(end)),
             None => (0.0, self.end_tick()),
         }
+    }
+
+    /// Exclusive song recording boundary, with a destination for notes snapped into the next loop lap.
+    pub fn song_recording_boundary(&self) -> Option<(Option<Tick>, Tick)> {
+        if self.mode != PlayMode::Song || self.performing() {
+            return None;
+        }
+        if let Some((from, to)) = self.loop_region() { Some((Some(from as Tick), to as Tick)) } else { self.song_end_marker().map(|end| (None, end)) }
+    }
+
+    fn song_end_marker(&self) -> Option<Tick> {
+        self.project.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min()
     }
 
     /// The loop region playback goes round at [`Renderer::wrap`], in ticks: set, looping, in song
@@ -1232,8 +1290,27 @@ impl Renderer {
 
     /// Playback goes on at `to`, the notes that sound playing on, as when it wraps.
     fn land(&mut self, to: f64) {
-        self.pos = to.max(0.0);
+        self.move_playhead(self.pos, to.max(0.0), false);
         self.seeked = true;
+    }
+
+    fn move_playhead(&mut self, from: f64, to: f64, wrapped: bool) {
+        // A live strike's step is only waited for where the playhead was going.
+        self.live_strikes.clear();
+        if self.playing && self.recording && self.lead.is_some() {
+            // Moved during the lead-in: the take begins where playback will.
+            self.recording_start = Some(to);
+        } else if self.playing && self.recording && self.mode == PlayMode::Song && from != to {
+            let movement = self.recording_move.get_or_insert(RecordingMove { from, to, wrapped });
+            movement.to = to;
+            movement.wrapped &= wrapped;
+        }
+        self.pos = to;
+    }
+
+    /// Takes the discontinuity observed alongside the current playhead position.
+    pub fn take_recording_move(&mut self) -> Option<RecordingMove> {
+        self.recording_move.take()
     }
 
     /// Starts a voice on one of `channels` (the project's, with any automation applied) and hands
@@ -1319,7 +1396,7 @@ impl Renderer {
     /// waiting for its time. `played` is the key a player holds for it.
     /// shortcut: the waiting voices keep their frame through a tempo change; schedule them in
     /// ticks if arpeggios drift audibly under tempo automation.
-    fn play_note(&mut self, channels: &[Channel], channel: usize, note: &Played, at: usize, tps: f64, played: Option<(usize, u8)>) {
+    fn play_note(&mut self, channels: &[Channel], channel: usize, note: &Played, at: usize, tps: f64, played: Option<(u32, u8)>) {
         let mut events = std::mem::take(&mut self.events);
         events.clear();
         channel::expand(channels, channel, note, &self.chord, &mut events);
@@ -1448,7 +1525,7 @@ impl Renderer {
         }
     }
 
-    fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(usize, u8)>, seed: u32) {
+    fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(u32, u8)>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
@@ -1469,7 +1546,7 @@ impl Renderer {
         if hosted {
             if self.pending.len() < MAX_VOICES {
                 self.pending.push(Pending {
-                    channel: e.channel,
+                    channel: ch.id,
                     key: e.key,
                     played,
                     lane: self.note_lane,
@@ -1548,7 +1625,7 @@ impl Renderer {
         channels: &[Channel],
         e: &Event,
         at: usize,
-        (gate, played, seed, cue): (f64, Option<(usize, u8)>, u32, u64),
+        (gate, played, seed, cue): (f64, Option<(u32, u8)>, u32, u64),
         cut: Option<usize>,
     ) -> bool {
         let Some(ch) = channels.get(e.channel) else { return false };
@@ -1701,8 +1778,6 @@ impl Renderer {
         let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(loopcraft_project::STEP) / 3.0;
         let ms = tps * f64::from(self.sample_rate) / 1000.0;
         let mut found = 0u32;
-        let now = self.elapsed;
-        self.live_strikes.retain(|s| s.3 > now);
         for &(pattern, a, b, shift, lane) in &spans {
             // Its notes ring as long as they are written, as in the arrangement; what an Envelope
             // Controller hears of them ends where their lane is cut.
@@ -1721,7 +1796,8 @@ impl Renderer {
                 let later = self.mix.defers.get(ch).is_some_and(|d| *d != NEVER);
                 for (index, n) in notes.iter().enumerate().filter(|(_, n)| due(n)) {
                     // The key struck live sounds it already.
-                    if let Some(at) = self.live_strikes.iter().position(|s| (s.0, s.1, s.2) == (id, n.start, n.key)) {
+                    let struck = |s: &(usize, u32, Tick, u8)| *s == (pattern, id, n.start, n.key) && n.len <= STEP;
+                    if let Some(at) = self.live_strikes.iter().position(struck) {
                         self.live_strikes.swap_remove(at);
                         continue;
                     }
@@ -1865,7 +1941,7 @@ impl Renderer {
                 && self.pos >= end
             {
                 if self.looping {
-                    self.pos = start;
+                    self.move_playhead(end, start, true);
                     self.seeked = true;
                 } else {
                     self.playing = false;
@@ -2002,7 +2078,7 @@ impl Renderer {
                 && let (start, Some(end)) = self.wrap()
                 && self.pos >= end
             {
-                self.pos = start;
+                self.move_playhead(end, start, true);
                 self.seeked = true;
             }
             let frames = rest.len() / 2;
@@ -2133,12 +2209,17 @@ impl Renderer {
     fn play_hosted(&mut self, channels: &[Channel], frames: usize, inserts: usize, tempo: f32) {
         let still = hosted::Transport { tempo: f64::from(tempo), ..hosted::Transport::default() };
         let span = frames as f64;
+        // A channel that left the rack ends its pending notes. Each hosted channel below
+        // keeps its own, even when its plugin is busy, until it receives their note-offs.
+        for p in &mut self.pending {
+            p.ended = true;
+        }
         for (index, ch) in channels.iter().enumerate().filter(|(_, ch)| ch.plugin.kind == PluginKind::HostedInstrument) {
             self.notes.clear();
             // A note that ended before it ever reached the instrument (it was busy, then the note
             // was cut) is never handed to it: its end would come before its start.
             let lapsed = |p: &Pending| !p.started && p.on + p.gate <= 0.0;
-            for p in self.pending.iter().filter(|p| p.channel == index && !lapsed(p)) {
+            for p in self.pending.iter().filter(|p| p.channel == ch.id && !lapsed(p)) {
                 if !p.started && p.on < span {
                     self.notes.push(Note { at: p.on.max(0.0) as u32, key: p.key, vel: p.vel.clamp(0.0, 1.0), touch: Touch::Key });
                 }
@@ -2184,11 +2265,11 @@ impl Renderer {
                 Some(Err(_)) => false,
                 None => true,
             };
+            for p in self.pending.iter_mut().filter(|p| p.channel == ch.id) {
+                p.started |= played && p.on < span;
+                p.ended = played && p.started && p.on + p.gate < span;
+            }
             if played {
-                for p in self.pending.iter_mut().filter(|p| p.channel == index) {
-                    p.started |= p.on < span;
-                    p.ended = p.started && p.on + p.gate < span;
-                }
                 let (pl, pr) = pan_gains(ch.pan);
                 let gain = ch.volume.clamp(0.0, 2.0);
                 if shared.is_some()
@@ -2204,11 +2285,9 @@ impl Renderer {
         }
         // Ended notes are let go (and those of a channel that is no longer a hosted instrument);
         // the rest move on to the next block.
-        let hosted = |channel: usize| channels.get(channel).is_some_and(|ch| ch.plugin.kind == PluginKind::HostedInstrument);
         self.pending.retain_mut(|p| {
-            let keep = hosted(p.channel) && !p.ended;
             p.on -= span;
-            keep
+            !p.ended
         });
         // shortcut: a touch for a copy the interface holds this block is dropped, not kept for the next.
         self.touches.clear();
@@ -2975,6 +3054,8 @@ mod tests_follow;
 mod tests_fuzz;
 #[cfg(test)]
 mod tests_hosted;
+#[cfg(test)]
+mod tests_live_strikes;
 #[cfg(test)]
 mod tests_markers;
 #[cfg(test)]

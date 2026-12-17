@@ -591,6 +591,9 @@ pub(crate) mod tests {
         assert_eq!(run(&mut s, "playlist.ungroup", json!({"clips": [4]})), json!({"group": 0, "clips": [4, 5]}));
         assert_eq!(of(&s), [4, 4, 4, 4, 0, 0, 4]);
 
+        assert_eq!(run(&mut s, "playlist.removeClips", json!({"clips": [3], "alone": true}))["removed"], 1, "alone: only the clip named");
+        assert_eq!(of(&s), [4, 4, 4, 0, 0, 4]);
+        run(&mut s, "edit.undo", json!({}));
         assert_eq!(run(&mut s, "playlist.removeClips", json!({"clips": [3]}))["removed"], 5);
         assert_eq!(of(&s), [0, 0]);
         run(&mut s, "edit.undo", json!({}));

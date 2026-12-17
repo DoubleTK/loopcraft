@@ -111,7 +111,7 @@ pub const COMMANDS: &[Command] = &[
         "clips (indexes; each start goes to the playlist snap's nearest line by itself, keeping its length, offset and track)",
         quantize_clips,
     ),
-    cmd("playlist.removeClips", "Delete clips", "", "", "clips (indexes)", remove_clips),
+    cmd("playlist.removeClips", "Delete clips", "", "", "clips (indexes); alone? (only these, not the rest of their clip groups)", remove_clips),
     cmd(
         "playlist.duplicateClips",
         "Duplicate clips",
@@ -153,6 +153,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("playlist.loopSelection", "Loop the time selection", "", "", TIME, |s, p| {
         time_range(s, p).and_then(|(start, end)| set_loop(s, &json!({"start": start, "end": end})))
     }),
+    cmd("playlist.selectStacked", "Select stacked clips", "", "", "", |s, _| Ok(select_excess(s, true))),
+    cmd("playlist.selectOverlapping", "Select overlapping clips", "", "", "", |s, _| Ok(select_excess(s, false))),
     cmd("playlist.selectClipsInTime", "Select clips in the time selection", "", "", TIME, select_clips_in_time),
     cmd("playlist.copyClips", "Copy clips", "", "", "clips (indexes)", |s, p| copy_clips(s, p, false)),
     cmd("playlist.cutClips", "Cut clips", "", "", "clips (indexes)", |s, p| copy_clips(s, p, true)),
@@ -444,8 +446,25 @@ fn select_clips_in_time(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, to) = time_range(s, p)?;
     let inside = s.project.clips.iter().enumerate().filter(|(_, c)| c.start < to && c.end() > from).map(|(i, _)| i).collect();
     let clips = crate::workspace::grouped(&s.project, inside, in_sight(p));
+    Ok(select_clips(s, clips))
+}
+
+/// Later clips are drawn above earlier clips on their track. Hidden freeze originals occupy no layer.
+fn select_excess(s: &mut Session, exact: bool) -> Value {
+    let clips = &s.project.clips;
+    let mut selected = Vec::new();
+    for (i, clip) in clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
+        let mut lower = clips[..i].iter().filter(|lower| lower.track == clip.track && !lower.frozen_original());
+        if lower.any(|lower| if exact { (lower.start, lower.len) == (clip.start, clip.len) } else { lower.start < clip.end() && clip.start < lower.end() }) {
+            selected.push(i);
+        }
+    }
+    select_clips(s, selected)
+}
+
+fn select_clips(s: &mut Session, clips: Vec<usize>) -> Value {
     s.view.composer.select = Some(clips.clone());
-    Ok(json!({"clips": clips}))
+    json!({"clips": clips})
 }
 
 fn copy_clips(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
@@ -630,6 +649,7 @@ pub(crate) fn clip_list(s: &Session, p: &Value) -> Result<Vec<usize>> {
     Ok(crate::workspace::grouped(&s.project, named_clips(s, p)?, in_sight(p)))
 }
 
+/// The clips `clips` names, in order, without the rest of their groups.
 fn named_clips(s: &Session, p: &Value) -> Result<Vec<usize>> {
     let list = p.get("clips").and_then(Value::as_array).filter(|l| !l.is_empty());
     let list = list.ok_or_else(|| Error::BadParam("'clips' (a list of clip indexes, at least one) is required".into()))?;
@@ -719,7 +739,7 @@ fn quantize_clips(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn remove_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = clip_list(s, p)?;
+    let list = if flag(p, "alone") == Some(true) { named_clips(s, p)? } else { clip_list(s, p)? };
     let mut at = 0;
     s.edit().clips.retain(|_| {
         at += 1;
@@ -937,6 +957,8 @@ fn to_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let ticks = s.project.markers.iter().map(|m| f64::from(m.tick));
     let target = if forward { ticks.filter(|t| *t > pos + 0.5).reduce(f64::min) } else { ticks.filter(|t| *t < pos - 0.5).reduce(f64::max) };
     let Some(target) = target else { return Err(Error::NotFound(format!("no marker {} the playhead", if forward { "after" } else { "before" }))) };
+    // A jump to a marker sets the song position as a click on it does (`transport.seek`).
+    s.live.start = target;
     s.with_renderer(|r| r.jump(target));
     Ok(json!({"tick": target}))
 }
@@ -1064,6 +1086,18 @@ mod tests {
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    #[test]
+    fn excess_clip_commands_report_the_upper_layers_on_each_track() {
+        let mut s = Session::default();
+        for (track, start) in [(0, 0), (0, 0), (1, 0), (1, 192), (2, 0), (2, 384)] {
+            run(&mut s, "playlist.addClip", json!({"track": track, "start": start, "len": 384}));
+        }
+        for (id, expected) in [("playlist.selectOverlapping", vec![1, 3]), ("playlist.selectStacked", vec![1])] {
+            assert_eq!(run(&mut s, id, json!({}))["clips"], json!(expected));
+            assert_eq!(s.view.composer.select.take(), Some(expected));
+        }
     }
 
     #[test]
@@ -1530,6 +1564,67 @@ mod tests {
         assert!(s.execute("playlist.zoomSelection", &json!({"clips": [99]})).is_err());
         run(&mut Session::default(), "playlist.zoomFit", json!({}));
         assert!(!s.can_undo(), "the view is not a project edit");
+    }
+
+    #[test]
+    fn replace_pattern_keeps_the_second_bar_and_undo_restores_only_that_occurrence() {
+        let mut s = Session::default();
+        s.edit().patterns[0].bars = 2;
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "playlist.addClip", json!({"start": 768}));
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 1152, "offset": 384, "len": 384}));
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 16}));
+        let before = s.project.clone();
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "pattern": 1, "preserveTrim": true}));
+        let mut expected = before.clips.clone();
+        expected[1].source = ClipSource::Pattern { index: 1 };
+        assert_eq!(s.project.clips, expected);
+        let song = loopcraft_audio::render_offline(s.project.clone(), s.bank(), 8000, loopcraft_audio::PlayMode::Song, 0.0);
+        assert!(song.peak() > 0.1, "only the second bar of the replacement has a note");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
+
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "pattern": 1}));
+        let clip = &s.project.clips[1];
+        assert_eq!((clip.start, clip.offset, clip.len), (1152, 0, 768));
+    }
+
+    #[test]
+    fn replace_pattern_validates_the_source_and_can_keep_an_untrimmed_clip_length() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "pattern.add", json!({}));
+        s.edit().patterns[1].bars = 2;
+        // A clip index may come written as a whole float, as before; a placement edit takes it.
+        for (clip, start) in [(json!(0), 384), (json!(0.0), 768)] {
+            run(&mut s, "playlist.setClip", json!({"clip": clip, "start": start}));
+            assert_eq!(s.project.clips[0].start, start);
+        }
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "start": 0}));
+        for bad in [
+            json!({"clip": -1, "pattern": 1}),
+            json!({"clip": 0.5, "start": 96}),
+            json!({"clip": -0.5, "start": 96}),
+            json!({"clip": 1e30, "start": 96}),
+            json!({"clip": 0, "preserveTrim": true}),
+            json!({"clip": 0, "pattern": 2}),
+            json!({"clip": 0, "pattern": 1, "preserveTrim": 1}),
+        ] {
+            assert!(s.execute("playlist.setClip", &bad).is_err());
+        }
+        let swap = json!({"clip": 0, "pattern": 1, "preserveTrim": true});
+        s.edit().tracks[0].locked = true;
+        assert!(s.execute("playlist.setClip", &swap).is_err());
+        s.edit().tracks[0].locked = false;
+        s.edit().clips[0].audio.frozen = 1;
+        assert!(s.execute("playlist.setClip", &swap).is_err());
+        s.edit().clips[0].audio.frozen = 0;
+        run(&mut s, "playlist.setClip", swap.clone());
+        let clip = &s.project.clips[0];
+        assert_eq!((&clip.source, clip.offset, clip.len), (&ClipSource::Pattern { index: 1 }, 0, 384));
+        s.edit().clips[0].source = ClipSource::Automation { index: 0 };
+        assert!(s.execute("playlist.setClip", &swap).is_err());
     }
 
     #[test]
