@@ -175,6 +175,8 @@ enum Pick {
     Props,
     ExportMidi,
     SelectAll,
+    /// The extra notes of exact stacks: see [`stacked`].
+    Stacked,
     Invert,
 }
 
@@ -486,6 +488,13 @@ fn in_range(notes: &[Note], (from, to): (u32, u32)) -> Vec<usize> {
     notes.iter().enumerate().filter(|(_, n)| (from..to).contains(&n.start)).map(|(i, _)| i).collect()
 }
 
+/// The extra notes of exact stacks, by index: every note with the key, start and length of an
+/// earlier one, so the first of each stack stays out.
+fn stacked(notes: &[Note]) -> Vec<usize> {
+    let place = |n: &Note| (n.key, n.start, n.len);
+    notes.iter().enumerate().filter(|(i, n)| notes.iter().take(*i).any(|m| place(m) == place(n))).map(|(i, _)| i).collect()
+}
+
 /// How much longer a resize makes the notes `held` (by index) when it makes note `index` end at
 /// the tick `end`, and the length each gets: they all change by as much as it does, and none is
 /// shorter than `shortest` (a grid cell) or longer than [`MAX_TICK`], as `note.edit` has it.
@@ -664,7 +673,11 @@ fn tool_items(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
         pick = Some(Pick::Props);
     }
     ui.separator();
-    for (id, label, picked) in [("selectAll", "Select all (Ctrl+A)", Pick::SelectAll), ("invertSelection", "Invert selection (Ctrl+I)", Pick::Invert)] {
+    for (id, label, picked) in [
+        ("selectAll", "Select all (Ctrl+A)", Pick::SelectAll),
+        ("selectStacked", "Select stacked duplicates", Pick::Stacked),
+        ("invertSelection", "Invert selection (Ctrl+I)", Pick::Invert),
+    ] {
         if menu_item(app, ui, id, label) {
             pick = Some(picked);
         }
@@ -1808,6 +1821,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         Some(Pick::Props) => open_props(app, notes),
         // With a time selection, all is all of it.
         Some(Pick::SelectAll) => app.piano.selected = set.range.map_or_else(|| (0..notes.len()).collect(), |range| in_range(notes, range)),
+        Some(Pick::Stacked) => app.piano.selected = stacked(notes),
         Some(Pick::Invert) => app.piano.selected = (0..notes.len()).filter(|i| !app.piano.selected.contains(i)).collect(),
         None => {}
     }
@@ -2688,6 +2702,23 @@ mod tests {
         assert!(h.state().piano.selected.is_empty());
         press(&mut h, Modifiers::NONE, Key::Delete);
         assert_eq!(notes(&h), [(96, 24, 72)]);
+    }
+
+    #[test]
+    fn stacked_duplicates_select_all_but_one_of_each_exact_stack() {
+        let mut h = harness();
+        for (len, key) in [(96, 60), (96, 60), (48, 60), (96, 64), (96, 60)] {
+            h.state_mut().exec("note.add", json!({"start": 96, "len": len, "key": key}));
+        }
+        let before = notes(&h);
+        h.run_steps(2);
+        click(&mut h, "piano.tools");
+        click_tool(&mut h, "Select stacked duplicates");
+        assert_eq!(h.state().piano.selected, [1, 4]);
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!(notes(&h), [(96, 96, 60), (96, 48, 60), (96, 96, 64)]);
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(notes(&h), before);
     }
 
     #[test]
