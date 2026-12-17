@@ -369,6 +369,7 @@ Right-click the selected stretch of the ruler.
 | Insert silence | Opens a gap as long as the selection; clips across its start are cut there |
 | Insert time | Opens the same gap, but only the clips from its start on move later; a clip across its start stays whole |
 | Loop | Makes the selection the loop region |
+| Add markers | Adds a time marker at its start and one at its end, in one step to undo |
 | Select clips | Selects the clips inside it |
 | Zoom | Zooms to it |
 | Deselect | |

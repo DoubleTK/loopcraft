@@ -153,6 +153,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("playlist.loopSelection", "Loop the time selection", "", "", TIME, |s, p| {
         time_range(s, p).and_then(|(start, end)| set_loop(s, &json!({"start": start, "end": end})))
     }),
+    cmd("playlist.markTime", "Add markers at the time selection's ends", "", "", TIME, mark_time),
     cmd("playlist.selectStacked", "Select stacked clips", "", "", "", |s, _| Ok(select_excess(s, true))),
     cmd("playlist.selectOverlapping", "Select overlapping clips", "", "", "", |s, _| Ok(select_excess(s, false))),
     cmd("playlist.selectClipsInTime", "Select clips in the time selection", "", "", TIME, select_clips_in_time),
@@ -899,6 +900,14 @@ fn marker_add(s: &mut Session, p: &Value) -> Result<Value> {
     let signature = json!({"numerator": p.get("numerator"), "denominator": p.get("denominator")});
     let to = tick(p, "to").unwrap_or(0);
     Ok(json!({"marker": place_marker(project, Marker { tick: at, name, kind, to, ..Marker::default() }, &signature)?}))
+}
+
+/// A plain marker at each end of the range, in one step to undo.
+fn mark_time(s: &mut Session, p: &Value) -> Result<Value> {
+    let (start, end) = time_range(s, p)?;
+    marker_add(s, &json!({"tick": start}))?;
+    marker_add(s, &json!({"tick": end}))?;
+    Ok(json!({"start": start, "end": end}))
 }
 
 fn marker_signature(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2081,6 +2090,50 @@ mod tests {
         assert_eq!((s.loop_range, &s.inspect()["transport"]["loop"]), (None, &Value::Null));
         assert!(!s.can_undo(), "the loop is not a project edit");
         run(&mut s, "transport.clearLoop", json!({}));
+    }
+
+    #[test]
+    fn the_ends_of_the_time_selection_are_marked_in_one_step() {
+        const BAR: u32 = 384;
+        let mut s = Session::default();
+        run(&mut s, "file.openDemo", json!({}));
+        run(&mut s, "arrangement.clone", json!({}));
+        run(&mut s, "marker.add", json!({"tick": 4 * BAR, "name": "Middle"}));
+        run(&mut s, "transport.loop", json!({"start": 0, "end": BAR}));
+        let (before, looped) = (s.project.clone(), s.loop_range);
+        let plain = |s: &Session| s.project.markers.iter().map(|m| (m.tick, m.kind)).collect::<Vec<_>>();
+        let marked = [(2 * BAR, MarkerKind::Plain), (4 * BAR, MarkerKind::Plain), (6 * BAR, MarkerKind::Plain)];
+
+        // Nothing selected, or a range that is not one, changes nothing.
+        for bad in [json!({}), json!({"start": 5}), json!({"start": 9, "end": 9}), json!({"start": 9, "end": 3})] {
+            assert!(matches!(s.execute("playlist.markTime", &bad), Err(Error::BadParam(_))), "{bad}");
+        }
+        assert_eq!(s.project, before);
+
+        // Bars 3 to 7, as the ruler counts.
+        run(&mut s, "playlist.selectTime", json!({"start": 2 * BAR, "end": 6 * BAR}));
+        assert_eq!(run(&mut s, "playlist.markTime", json!({})), json!({"start": 2 * BAR, "end": 6 * BAR}));
+        assert_eq!(plain(&s), marked);
+        assert_eq!((&s.project.clips, s.loop_range, s.view.arrange.time), (&before.clips, looped, Some((2 * BAR, 6 * BAR))));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before, "one step to undo");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(plain(&s), marked);
+
+        // Saved and opened again, the arrangement in front keeps them.
+        let dir = std::env::temp_dir().join(format!("loopcraft-mark-time-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.loopproj");
+        run(&mut s, "file.saveAs", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "file.open", json!({"path": path}));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((opened.project.arrangement, plain(&opened)), (1, marked.to_vec()));
+
+        // Explicit ticks need no selection.
+        run(&mut s, "playlist.selectTime", json!({}));
+        run(&mut s, "playlist.markTime", json!({"start": 100, "end": 200}));
+        assert_eq!(plain(&s)[..2], [(100, MarkerKind::Plain), (200, MarkerKind::Plain)]);
     }
 
     #[test]
