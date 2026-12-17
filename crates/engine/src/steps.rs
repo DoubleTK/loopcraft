@@ -166,7 +166,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("step.pasteRow", "Paste steps", "", "", "channel?, pattern? (replaces the row's steps)", paste_row),
 ];
 
-fn is_step(n: &Note) -> bool {
+pub(crate) fn is_step(n: &Note) -> bool {
     n.len <= STEP
 }
 

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, index, no_history, notes_mut, num, pattern_mut, tick};
 use crate::recording::core;
+use crate::steps::is_step;
 use crate::{Error, Result, Session};
 
 const ON: &str = "on? (toggles when omitted)";
@@ -35,6 +36,7 @@ pub const COMMANDS: &[Command] = &[
         step_edit,
     ),
     cmd("options.loopRecord", "Loop record", "Options/Loop record", "", ON, |s, p| option(s, p, |o| &mut o.loop_record)),
+    cmd("options.recordSteps", "Record as steps", "Options/Record as steps", "", ON, |s, p| option(s, p, |o| &mut o.record_steps)),
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
@@ -92,6 +94,9 @@ pub struct RecordOptions {
     pub blend_notes: bool,
     /// Recording goes on when the pattern wraps; off, it ends there.
     pub loop_record: bool,
+    /// A note recorded into the playing pattern is written as a step of the channel rack: on the
+    /// step nearest where its key went down, a step long however long it was held.
+    pub record_steps: bool,
     /// With Record armed and the song stopped, played notes are written at the step cursor.
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
@@ -110,6 +115,7 @@ impl Default for RecordOptions {
             start_on_input: false,
             blend_notes: true,
             loop_record: true,
+            record_steps: false,
             step_edit: false,
             auto_scroll: true,
             record_automation: false,
@@ -282,7 +288,8 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         (None, Some(_)) => {}
     }
     if p.get("key").is_some() {
-        core(s, "note.add", p)?;
+        let note = if s.record.record_steps { as_step(s, p)? } else { p.clone() };
+        core(s, "note.add", &note)?;
         if let (Some(pass), Some(note)) = (open.as_mut(), notes_of(s, p).last()) {
             pass.kept.push(note.clone());
         }
@@ -291,6 +298,19 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         pass.before.get_or_insert(before);
     }
     Ok(json!({"recording": open.is_some()}))
+}
+
+/// A played note as Record as steps writes it: moved to the step nearest where it began (the
+/// pattern's first step when that is past its end) and a step long, in place of the step that cell
+/// had, so the rack shows one trigger there with the played key and velocity.
+fn as_step(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut note = p.clone();
+    let Some(start) = tick(p, "start") else { return Ok(note) };
+    let len = s.project.pattern_len(index(p, "pattern", s.pattern)?);
+    let at = Some(start.saturating_add(STEP / 2) / STEP * STEP).filter(|at| *at < len).unwrap_or(0);
+    notes_mut(s, p)?.retain(|n| !(is_step(n) && n.start / STEP == at / STEP));
+    (note["start"], note["len"]) = (json!(at), json!(STEP));
+    Ok(note)
 }
 
 /// Stops, and takes back what the take in progress recorded: its notes by undoing its one step
@@ -366,6 +386,7 @@ impl Session {
             "options.blendNotes" => o.blend_notes,
             "options.stepEdit" => o.step_edit,
             "options.loopRecord" => o.loop_record,
+            "options.recordSteps" => o.record_steps,
             "options.autoScroll" => o.auto_scroll,
             "options.recordAutomation" => o.record_automation,
             "options.punch" => o.punch,
@@ -540,6 +561,40 @@ mod tests {
         }
         take(&mut s, json!({"from": 0}));
         take(&mut s, json!({"to": 384}));
+    }
+
+    #[test]
+    fn record_as_steps_writes_a_held_key_as_one_editable_step() {
+        let mut s = armed(&[]);
+        assert_eq!(run(&mut s, "options.recordSteps", json!({}))["on"], true);
+        assert_eq!((s.checked("options.recordSteps"), &s.inspect()["options"]["record_steps"]), (Some(true), &json!(true)));
+        // A key struck just before the third step and held through the sixth.
+        take(&mut s, json!({"from": 0}));
+        take(&mut s, json!({"key": 40, "start": 2 * STEP - 3, "len": 6 * STEP - (2 * STEP - 3), "vel": 0.4}));
+        // Struck again on that step, it takes the place of the step; just before the pattern ends, it is the first step.
+        take(&mut s, json!({"key": 41, "start": 3 * STEP + 11, "len": STEP * 3, "vel": 0.6}));
+        take(&mut s, json!({"key": 42, "start": 3 * STEP + 2, "len": STEP * 3, "vel": 0.9}));
+        take(&mut s, json!({"key": 43, "start": 384 - 5, "len": 48}));
+        take(&mut s, json!({"to": 384}));
+        assert_eq!(notes(&s), [(0, 43, STEP), (2 * STEP, 40, STEP), (3 * STEP, 42, STEP)]);
+        let note = notes_of(&s, &json!({})).iter().find(|n| n.key == 40).cloned().unwrap();
+        assert_eq!(note.vel, 0.4);
+
+        // A step like any other: the graph editor edits it, and the edit is in the saved file.
+        run(&mut s, "step.set", json!({"step": 2, "velocity": 0.25, "pitch": -12}));
+        let dir = std::env::temp_dir().join(format!("loopcraft-record-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = run(&mut s, "file.save", json!({"path": dir.join("steps").to_str().unwrap()}))["path"].as_str().unwrap().to_string();
+        run(&mut s, "file.new", json!({}));
+        run(&mut s, "file.open", json!({"path": path}));
+        let note = notes_of(&s, &json!({})).iter().find(|n| n.start == 2 * STEP).cloned().unwrap();
+        assert_eq!((note.key, note.vel, note.len), (ROOT_KEY - 12, 0.25, STEP));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Off, a held key is as long as it was held.
+        run(&mut s, "options.recordSteps", json!({"on": false}));
+        take(&mut s, json!({"key": 50, "start": 300, "len": 72}));
+        assert!(notes(&s).contains(&(300, 50, 72)));
     }
 
     #[test]

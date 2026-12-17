@@ -3424,6 +3424,23 @@ mod tests {
     }
 
     #[test]
+    fn record_as_steps_turns_a_held_key_into_one_step() {
+        let (mut app, _) = app("record-steps");
+        app.exec("options.recordSteps", json!({"on": true}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        // 250 frames a tick: struck two ticks before the third step, let go at the seventh.
+        advance(&mut app, 0);
+        advance(&mut app, 250 * (2 * STEP as usize - 2));
+        app.play(38, true, Some(0.5));
+        advance(&mut app, 250 * (4 * STEP as usize + 2));
+        app.play(38, false, None);
+        assert_eq!(notes(&app), [(2 * STEP, 38, STEP)]);
+        let id = app.session.project.channels[0].id;
+        assert_eq!(app.session.project.patterns[0].notes[&id][0].vel, 0.5);
+    }
+
+    #[test]
     fn a_recording_pass_follows_blend_and_loop_record_and_can_be_cancelled() {
         let (mut app, dir) = app("pass");
         app.exec("note.add", json!({"start": 0, "key": 59}));
