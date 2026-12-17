@@ -830,9 +830,11 @@ mod tests {
     fn stereo_width_narrows_to_mono_and_widens_only_the_side_after_reopening() {
         use loopcraft_audio::{PlayMode, render_offline};
         use loopcraft_audiofile::{WavFormat, encode_wav};
+        use loopcraft_dsp::pan_gains;
         let dir = std::env::temp_dir().join(format!("loopcraft-mixer-width-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let pulse: Vec<f32> = (0..8000).map(|i| if i % 400 < 40 { 0.1 } else { 0.0 }).collect();
+        // Each pulse starts after silence, clear of the de-click at the start of the sample.
+        let pulse: Vec<f32> = (0..8000).map(|i| if (8..48).contains(&(i % 400)) { 0.1 } else { 0.0 }).collect();
         // A session playing a stereo file through insert 1.
         let session = |name: &str, right: Vec<f32>| {
             let sample = dir.join(name);
@@ -849,8 +851,18 @@ mod tests {
         let peak = |ch: &[f32]| ch.iter().fold(0.0f32, |m, x| m.max(x.abs()));
 
         let mut s = session("left.wav", vec![0.0; 8000]);
+        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.8})).unwrap();
         let neutral = render(&s);
-        assert!(peak(&neutral[0]) > 0.05 && peak(&neutral[1]) < 1e-6, "the pulse is on the left only");
+        // Neutral width reproduces the input at the channel's, the track's and the master's pan and level.
+        let (ch, ins, master) = (&s.project.channels[0], &s.project.mixer[1], &s.project.mixer[0]);
+        let left = ch.volume * ins.volume * master.volume * pan_gains(ch.pan).0 * pan_gains(ins.pan).0 * pan_gains(master.pan).0;
+        assert!(left > 0.05 && left < 0.7, "{left}");
+        let expected = [pulse.iter().map(|x| x * left).collect::<Vec<f32>>(), vec![0.0; pulse.len()]];
+        assert_eq!(neutral.len(), 2);
+        for (out, want) in neutral.iter().zip(&expected) {
+            assert!(out.len() >= want.len() && out[want.len()..].iter().all(|x| x.abs() < 1e-6));
+            assert!(out.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-6), "the pulse passes through unchanged");
+        }
         s.execute("mixer.set", &json!({"insert": 1, "width": 0.0})).unwrap();
         let assert_mono = |s: &Session| {
             let mono = render(s);

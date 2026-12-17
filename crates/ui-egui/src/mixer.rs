@@ -317,8 +317,9 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         let width_control = egui::Id::unique(width_id.as_str());
         let reading = format!("{:.1}%", ins.width * 100.0);
         let hint = format!("Stereo width: {reading} (double-click for 100%)");
-        if let Some(v) = widgets::knob(app, ui, &width_id, knob, ins.width / 2.0, 0.5, &hint) {
-            let mut params = json!({"insert": i, "width": v * 2.0});
+        // Clockwise narrows toward mono, counterclockwise widens toward 200%.
+        if let Some(v) = widgets::knob(app, ui, &width_id, knob, 1.0 - ins.width / 2.0, 0.5, &hint) {
+            let mut params = json!({"insert": i, "width": (1.0 - v) * 2.0});
             if ui.ctx().is_being_dragged(width_control) {
                 params["drag"] = json!(app.drag_key(&width_id));
             }
@@ -842,9 +843,10 @@ mod tests {
         let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
         let id = "mixer.1.width";
         let knob = rig.rect(id).center();
+        // Turning it up (clockwise) narrows toward mono.
         rig.drag(knob, knob - vec2(0.0, 20.0));
         let width = rig.app().session.project.mixer[1].width;
-        assert!(width > 1.0 && width < 1.5, "{width}");
+        assert!(width > 0.5 && width < 1.0, "{width}");
         rig.double_click(id);
         assert_eq!(rig.app().session.project.mixer[1].width, 1.0);
         rig.run("edit.undo", json!({}));
