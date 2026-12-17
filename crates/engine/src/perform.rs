@@ -183,6 +183,8 @@ fn go(s: &mut Session, clips: &[(usize, usize)]) -> Option<f64> {
         if !r.playing {
             r.play();
         }
+        // The launch is the input a song that waits for input waits for.
+        r.go();
         at
     })
 }
@@ -332,6 +334,7 @@ pub(crate) fn inspect(s: &Session, lanes: &[Lane]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use loopcraft_audio::LeadIn;
     use loopcraft_project::{Note, PPQ};
 
     use super::*;
@@ -408,6 +411,10 @@ mod tests {
         let mut s = session();
         assert!(s.execute("perform.launch", &json!({"clip": 0})).is_err(), "not while performance mode is off");
         run(&mut s, "tools.performanceMode", json!({}));
+        // A launch does not wait for input: it is the input, also to a Play that already waits.
+        run(&mut s, "options.startOnInput", json!({}));
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(s.with_renderer(|r| r.leading()), LeadIn::Input);
         let home = f64::from(2 * BAR);
         // The grid: tracks 0 and 1, columns at bars 1 and 2.
         let grid = Grid::of(&s.project);

@@ -1634,8 +1634,8 @@ mod tests {
         let id = |s: &Session| s.project.channels[s.channel].id;
         let velocity = |s: &Session| s.project.patterns[s.pattern].notes[&id(s)].iter().map(|n| n.vel).collect::<Vec<_>>();
         let mut s = session(&[(10, 60, 60)]);
-        let channel = id(&s);
-        if let Some(n) = s.project.patterns[s.pattern].notes.get_mut(&channel).and_then(|ns| ns.first_mut()) {
+        let (channel, pattern) = (id(&s), s.pattern);
+        if let Some(n) = s.edit().patterns[pattern].notes.get_mut(&channel).and_then(|ns| ns.first_mut()) {
             n.vel = 0.5;
         }
         run(&mut s, "note.chop", json!({"align": "score"}));

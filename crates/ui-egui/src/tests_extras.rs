@@ -1,5 +1,5 @@
 //! The playlist's track heights by Alt+wheel, its right-button sweep, marker lane and overview; the browser's
-//! favourites, tags, Back and Collapse all; and the shared menu row.
+//! favourites, tags, Back and Collapse all; the shared menu row; and the Stop button's menu.
 
 use egui::{Rect, pos2, vec2};
 use loopcraft_engine::{Session, library};
@@ -854,4 +854,14 @@ fn a_folded_groups_clips_are_out_of_reach_of_the_selection_and_of_what_is_put_do
     rig.h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     rig.frames(2);
     assert_eq!(rig.app().playlist.selected, [1]);
+}
+
+#[test]
+fn the_stop_buttons_menu_switches_remembering_the_start_position() {
+    let mut rig = Rig::with(Session::default(), STEP);
+    for on in [true, false] {
+        rig.send("ui.click", json!({"id": "transport.stop", "button": "secondary"}));
+        rig.click("transport.stop.menu.rememberStart");
+        assert_eq!(rig.app().session.checked("options.rememberStart"), Some(on));
+    }
 }
