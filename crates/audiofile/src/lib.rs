@@ -62,26 +62,27 @@ impl From<CraftAudioError> for Error {
 
 /// Decode audio from `bytes`. If `ext` is provided, it overrides format detection.
 pub fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<AudioBuffer, Error> {
-    let (_info, craft_buf) = match ext {
-        Some(e) => craft_audio::decode_with(&bytes, Some(e), &craft_audio::DecodeOptions::default())?,
-        None => craft_audio::decode(&bytes, None)?,
-    };
+    decode_capped(&bytes, ext, MAX_FRAMES)
+}
 
-    // Convert craft-libs AudioBuffer to loopcraft_dsp::AudioBuffer.
-    // Both have the same structure: sample_rate and planar channels.
-    let channels = craft_buf.channels.clone();
+/// [`decode`] with a frame limit of `max_frames`.
+fn decode_capped(bytes: &[u8], ext: Option<&str>, max_frames: usize) -> Result<AudioBuffer, Error> {
+    // The decoder counts samples over all channels: bound its allocation at `max_frames` of stereo,
+    // so an oversized file is refused before it is fully decoded.
+    let mut options = craft_audio::DecodeOptions::default();
+    options.max_samples = (max_frames as u64).saturating_mul(2);
+    let (_info, craft_buf) = craft_audio::decode_with(bytes, ext, &options)?;
 
-    let sample_rate = craft_buf.sample_rate;
     let frame_count = craft_buf.frames();
-
-    if frame_count > MAX_FRAMES {
-        return Err(Error::TooLarge(format!("{} frames exceeds limit of {}", frame_count, MAX_FRAMES)));
+    if frame_count > max_frames {
+        return Err(Error::TooLarge(format!("{} frames exceeds limit of {}", frame_count, max_frames)));
     }
-
-    if frame_count == 0 || sample_rate == 0 {
+    if frame_count == 0 || craft_buf.sample_rate == 0 {
         return Err(Error::Empty);
     }
 
+    // Both buffers are a sample rate and planar channels: move the samples, never copy them.
+    let CraftAudioBuffer { sample_rate, channels } = craft_buf;
     Ok(AudioBuffer { sample_rate, channels })
 }
 
@@ -275,6 +276,17 @@ mod tests {
             let worst = src.channels.iter().flatten().zip(back.channels.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(worst <= tolerance, "{format:?}: {worst}");
         }
+    }
+
+    #[test]
+    fn audio_over_the_frame_limit_is_too_large() {
+        let stereo = encode_wav(&tone(), WavFormat::Pcm16);
+        let mono = encode_wav(&AudioBuffer { sample_rate: 22050, channels: vec![tone().channels[0].clone()] }, WavFormat::Pcm16);
+        // Refused by the decoder's own sample limit, and by the frame check after it.
+        assert!(matches!(decode_capped(&stereo, Some("wav"), 1999), Err(Error::TooLarge(_))));
+        assert!(matches!(decode_capped(&mono, None, 1500), Err(Error::TooLarge(_))));
+        assert_eq!(decode_capped(&stereo, Some("wav"), 2000).map(|b| (b.channels.len(), b.frames())).ok(), Some((2, 2000)));
+        assert_eq!(decode_capped(&mono, None, 2000).map(|b| (b.channels.len(), b.frames())).ok(), Some((1, 2000)));
     }
 
     #[test]
