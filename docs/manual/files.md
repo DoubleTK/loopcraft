@@ -141,13 +141,15 @@ a preview tone.)
 | Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does. A file with no tempo at all leaves a project it is added to at its own tempo; a new project for it is at 120 BPM, as the file plays on its own |
 | Quantize | Off, 1/64, 1/32, 1/16, 1/8 | Moves the start of every note to the nearest line of that grid |
 | Take | All parts, or one of them | Into pattern only, for a file of more than one import part (tracks or channels, as Channels splits it): click to go round them |
+| MIDI channels | 1 to 16, each on or off | Into pattern only: only the notes on the lit MIDI channels of the file are taken, whichever track they are on and whatever Take is set to. All are lit when the dialog opens; with none lit, or none of the taken part's channels, Import brings in nothing and says so |
 
 From the browser a MIDI file can also be dragged: onto the **channel rack** or the **playlist** it
 is added to the project at once (on the playlist its clips start on the track and at the bar under
 the pointer), and the project keeps its tempo; onto the **piano roll** its notes go into the pattern
 shown, for the channel shown, the file's start on the snap line at or before the pointer. A file
 that splits into more than one import part (by default one part per MIDI channel for a format 0
-file, one per track for the other formats) opens the dialog set to Into pattern and to that place,
+file, one per track for the other formats), or into one part that plays on more than one MIDI
+channel, opens the dialog set to Into pattern and to that place,
 to choose one or all. While it is open it keeps to the pattern and the channel it was dropped on,
 wherever they are moved in their lists; deleting either of them, an undo or a redo closes the dialog.
 

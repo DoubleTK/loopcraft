@@ -190,8 +190,9 @@ pattern shown, for the channel shown, starting there:
 
 - **A MIDI file:** its notes. A file that splits into more than one import part (by default one
   part per MIDI channel for a format 0 file, one per track for the other formats) opens the
-  [import dialog](files.md) set to **Into pattern**, to take one part or all of them; a file of
-  one part goes straight in.
+  [import dialog](files.md) set to **Into pattern**, to take one part or all of them and to choose
+  its MIDI channels, as does a file of one part that plays on more than one MIDI channel; a file
+  of one part on one MIDI channel goes straight in.
 - **A pattern:** the notes that pattern holds for the channel shown, its start on the line. A
   pattern with no notes for the channel cannot be dropped.
 
