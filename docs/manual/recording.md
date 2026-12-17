@@ -32,9 +32,10 @@ recording was checked against a scripted clock; what needs a device was not.
     the percentage is how far the curve bends (or that one velocity). **Custom** follows points you
     place: its **Edit** button opens a graph under the ports, with how hard a key is struck running
     to the right and how hard it plays upwards. Click to add a point (up to 16), drag one to move
-    it, right-click one to take it away, and **Straight** takes them all away. The last key struck
-    on that port shows where it lands. It comes before the channel's own **Vel > vol** and
-    **Fixed vel**.
+    it, right-click one to take it away, and **Straight** takes them all away. Beside the graph the
+    same works from the keyboard: pick a point, set its **Struck** and **Plays** velocities with the
+    arrow keys, or **Add** and **Remove** points. The last key struck on that port shows where it
+    lands. It comes before the channel's own **Vel > vol** and **Fixed vel**.
   - **Sustain pedal**: while it is down, keys you let go keep sounding (keys of the typing keyboard
     and the Touch controller too) until it lifts. A recorded note lasts until then.
   - **Pitch wheel**: bends the selected channel by up to its **Bend range** (a channel setting, two
