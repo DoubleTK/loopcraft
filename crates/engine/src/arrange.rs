@@ -1180,6 +1180,29 @@ mod tests {
     }
 
     #[test]
+    fn a_sliced_copy_on_another_track_starts_its_own_note() {
+        use loopcraft_audio::{PlayMode, render_span};
+        use loopcraft_project::PPQ;
+        let mut s = Session::default();
+        let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+        run(&mut s, "note.add", json!({"channel": ch, "key": 60, "start": 0, "len": 2 * PPQ}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        let render = |s: &Session| render_span(s.project.clone(), s.bank(), 8000, PlayMode::Song, Some((0, 2 * PPQ)), 0.0).0.channels;
+        let single = render(&s);
+        // An aligned copy on the next track, sliced at the first beat, with only its left piece muted.
+        let mut copy = s.project.clips[0].clone();
+        copy.track = 1;
+        s.edit().clips.push(copy);
+        run(&mut s, "playlist.sliceClip", json!({"clip": 1, "tick": PPQ}));
+        run(&mut s, "playlist.muteClips", json!({"clips": [1], "muted": true}));
+        let muted_left = render(&s);
+        run(&mut s, "playlist.removeClip", json!({"clip": 1}));
+        assert!(muted_left == render(&s), "a muted left piece is no left piece: the right one starts the rest of the note");
+        assert!(muted_left != single, "the first track's voice is not taken over");
+    }
+
+    #[test]
     fn dense_layered_clip_notes_use_preallocated_continuations() {
         use loopcraft_audio::{PlayMode, Renderer};
         use loopcraft_project::{Note, PPQ};

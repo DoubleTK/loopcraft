@@ -1465,5 +1465,43 @@ fn an_as_heard_song_plays_the_rest_of_a_note_its_clip_cuts_once() {
     assert_eq!(export(&mut s), [(PPQ, PPQ, 60)], "the piece alone plays the beat that is left");
     run(&mut s, "options.playCutNotes", json!({"on": false}));
     assert!(export(&mut s).is_empty());
+
+    // Three beats over three slices, the first removed: the second resumes it, the third carries it on.
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 3 * PPQ}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 3 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 2 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+    run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    assert_eq!(export(&mut s), [(PPQ, 2 * PPQ, 60)], "one note from the second slice on");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_as_heard_cut_arpeggio_leads_each_layer_with_the_keys_it_still_holds() {
+    let dir = folder("cut-arp");
+    let path = dir.join("song.mid");
+    let mut s = Session::default();
+    let synth = |s: &mut Session| run(s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+    let (parent, child) = (synth(&mut s), synth(&mut s));
+    run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+    run(&mut s, "channel.settings", json!({"channel": parent, "arp": "up", "arp_rate": 4}));
+    // The child's short gate has ended the first key at the slice, but not the second.
+    run(&mut s, "channel.settings", json!({"channel": child, "gate": 0.4}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 2 * PPQ}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 64, "len": 4 * PPQ}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
+    run(&mut s, "playlist.removeClip", json!({"clip": 0}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    // One track a channel with notes, in rack order: the parent's, then the child's.
+    let keys = |t: &Track| t.notes.iter().map(|n| (n.start >= PPQ, n.key)).collect::<BTreeSet<_>>();
+    assert_eq!(smf.tracks.len(), 2, "the child has notes too");
+    assert_eq!(keys(&smf.tracks[0]), BTreeSet::from([(true, 60), (true, 64)]));
+    assert_eq!(keys(&smf.tracks[1]), BTreeSet::from([(true, 64)]), "the child plays the key it still holds");
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -259,19 +259,21 @@ impl Placement {
     /// Whether `clip` is what is left of this placement from a boundary inside it: the placement
     /// was sliced there, its left edge trimmed to it, or its left piece removed. A copy stacked
     /// over a placement that still plays on past the boundary starts notes of its own.
-    fn meets(&self, clip: &Clip, clips: &[Clip]) -> bool {
-        if self.start >= clip.start || self.end < clip.start {
+    ///
+    /// `moved` looks for a placement whose track has been renumbered (a track moved): it is
+    /// taken only where the piece before `clip` on `clip`'s track still sounds and ends at it.
+    fn meets(&self, clip: &Clip, project: &Project, moved: bool) -> bool {
+        if self.start >= clip.start || self.end < clip.start || moved == (clip.track == self.track) {
             return false;
         }
         // Compared on the clip's track as it is now: moving the track renumbers both pieces.
         let same = |c: &Clip| {
             c.track == clip.track && c.start == self.start && c.source == clip.source && c.offset.checked_add(clip.start - self.start) == Some(clip.offset)
         };
-        if clips.iter().any(|c| same(c) && c.end() > clip.start) {
+        if project.clips.iter().any(|c| same(c) && c.end() > clip.start) {
             return false;
         }
-        // On another track index, the left piece beside it shows the track moved with both.
-        clip.track == self.track || clips.iter().any(|c| same(c) && c.end() == clip.start)
+        !moved || project.clips.iter().any(|c| same(c) && c.end() == clip.start && !c.muted && project.track_audible(c.track))
     }
 }
 
@@ -1380,6 +1382,7 @@ impl Renderer {
         let channel = written.channel as usize;
         let (Some(n), Some(ch)) = (notes.get(written.index as usize), channels.get(channel)) else { return };
         let grouped = ch.settings.arp() != 0;
+        let tone = |m: &loopcraft_project::Note| Tone { key: m.key, cutoff: m.cutoff, resonance: m.resonance, release: m.release, porta: m.porta };
         // The seed of a random arpeggio is where the note is written.
         let note = Played {
             key: n.key,
@@ -1395,31 +1398,12 @@ impl Renderer {
         };
         let clip = written.clip.and_then(|(i, onset)| Some((self.project.clips.get(i)?, onset)));
         self.events.clear();
-        channel::layers(channels, channel, |index, instrument| {
-            let gate = f64::from(instrument.settings.gate());
-            let duration = note.len * gate;
-            let remaining = duration - written.into;
-            if remaining <= 0.0 {
-                return;
-            }
-            self.chord.clear();
-            if grouped {
-                let mut chord = notes.iter().filter(|m| !m.muted && !m.slide && m.start == n.start && f64::from(m.len.max(1)) * gate > written.into);
-                if chord.next().is_some_and(|first| !std::ptr::eq(first, n)) {
-                    return;
-                }
-                self.chord.extend(std::iter::once(n).chain(chord).take(MAX_CHORD).map(|m| Tone {
-                    key: m.key,
-                    cutoff: m.cutoff,
-                    resonance: m.resonance,
-                    release: m.release,
-                    porta: m.porta,
-                }));
-                Tone::order(&mut self.chord);
-            }
+        let mut chord = std::mem::take(&mut self.chord);
+        channel::written(channels, channel, (notes, n), written.into, &mut chord, tone, |index, instrument, chord, remaining| {
+            let duration = remaining + written.into;
             let mut emit = || {
                 let before = self.events.len();
-                channel::own(instrument, index, &note, &self.chord, remaining, &mut self.events);
+                channel::own(instrument, index, &note, chord, remaining, &mut self.events);
                 self.events.len() > before
             };
             let Some((clip, onset)) = clip else {
@@ -1435,10 +1419,12 @@ impl Renderer {
                 origin: i64::from(clip.start) - i64::from(clip.offset),
             };
             // Each scheduled note can continue into one matching piece. Keep its note-off
-            // through further cuts, including several boundaries in the same block.
+            // through further cuts, including several boundaries in the same block. A note from
+            // its own track comes first; another track's only when that track has moved here.
+            let find =
+                |moved| self.carried.iter().position(|(old, span, off)| *old == key && *off > f64::from(clip.offset) && span.meets(clip, &self.project, moved));
             let off = if written.into > 0.0
-                && let Some(i) =
-                    self.carried.iter().position(|(old, span, off)| *old == key && *off > f64::from(clip.offset) && span.meets(clip, &self.project.clips))
+                && let Some(i) = find(false).or_else(|| find(true))
             {
                 self.carried.swap_remove(i).2
             } else if emit() {
@@ -1450,6 +1436,7 @@ impl Renderer {
                 self.carried.push((key, Placement { track: clip.track, start: clip.start, end: clip.end() }, off));
             }
         });
+        self.chord = chord;
         self.play_events(channels, note.seed, written.at, tps, None);
     }
 

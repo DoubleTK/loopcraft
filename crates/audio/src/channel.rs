@@ -4,7 +4,7 @@
 //! (mono, cut groups, the polyphony limit) is decided
 //! as its voice starts ([`cuts`]).
 
-use loopcraft_project::{Channel, STEP, Tick, division};
+use loopcraft_project::{Channel, Note, STEP, Tick, division};
 
 /// The most notes one note becomes: steps of an arpeggio times echoes, over all layered channels.
 pub const MAX_EVENTS: usize = 128;
@@ -114,17 +114,41 @@ pub fn cuts(channels: &[Channel], by: usize, of: usize) -> bool {
 /// shifts of the note written on it; empty for the note alone) and echoed as the channel's settings say, and the same again on every channel layered
 /// under it. Nothing is allocated while `out` has room for [`MAX_EVENTS`].
 pub fn expand(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>) {
-    rest(channels, channel, note, chord, 0.0, out);
+    layers(channels, channel, |index, ch| own(ch, index, note, chord, note.len * f64::from(ch.settings.gate()), out));
 }
 
-/// [`expand`] for a note that started `into` ticks ago: each instrument plays what it has left
-/// of its own gate-scaled length, and nothing where that has already ended.
-pub fn rest(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], into: f64, out: &mut Vec<Event>) {
-    layers(channels, channel, |index, ch| {
-        let len = note.len * f64::from(ch.settings.gate()) - into;
-        if into <= 0.0 || len > 0.0 {
-            own(ch, index, note, chord, len, out);
+/// Visits each instrument on `channel` (itself and its layers) that still plays the written note
+/// `n` of `notes` `into` ticks after it starts, with the chord it arpeggiates and the ticks of its
+/// own gate-scaled length it has left. On an arpeggiating channel the chord (built in `chord`,
+/// each key as `tone` has it) is the keys written with `n` that the instrument still holds, led by
+/// the first of them: an instrument for which `n` does not lead it is not visited. Nothing is
+/// allocated while `chord` has room for the 16 tones a chord is cut to.
+pub fn written(
+    channels: &[Channel],
+    channel: usize,
+    (notes, n): (&[Note], &Note),
+    into: f64,
+    chord: &mut Vec<Tone>,
+    tone: impl Fn(&Note) -> Tone,
+    mut visit: impl FnMut(usize, &Channel, &[Tone], f64),
+) {
+    let grouped = channels.get(channel).is_some_and(|ch| ch.settings.arp() != 0);
+    layers(channels, channel, |index, instrument| {
+        let gate = f64::from(instrument.settings.gate());
+        let remaining = f64::from(n.len.max(1)) * gate - into;
+        if remaining <= 0.0 {
+            return;
         }
+        chord.clear();
+        if grouped {
+            let mut held = notes.iter().filter(|m| !m.muted && !m.slide && m.start == n.start && f64::from(m.len.max(1)) * gate > into);
+            if held.next().is_some_and(|first| !std::ptr::eq(first, n)) {
+                return;
+            }
+            chord.extend(std::iter::once(n).chain(held).take(crate::MAX_CHORD).map(&tone));
+            Tone::order(chord);
+        }
+        visit(index, instrument, chord, remaining);
     });
 }
 
@@ -160,7 +184,7 @@ fn hash(mut x: u32) -> u32 {
 }
 
 /// What the channel's own instrument plays of `note` for the given effective length in ticks.
-pub(super) fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], len: f64, out: &mut Vec<Event>) {
+pub fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], len: f64, out: &mut Vec<Event>) {
     let s = &ch.settings;
     if note.key < s.key_low() || note.key > s.key_high() {
         return;
