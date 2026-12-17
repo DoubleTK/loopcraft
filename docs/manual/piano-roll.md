@@ -41,6 +41,12 @@ or shorter by as much, and no note gets shorter than one grid cell (<kbd>Alt</kb
 go on the grid line you began on, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one
 undo step.
 
+With notes selected, a round handle sits on the ruler where the selection ends. Drag it to stretch
+or squeeze the selection as a phrase: from the earliest selected start, the gaps between the notes
+and their lengths scale together, so the rhythm keeps its shape. The handle ends on the grid line
+nearest the pointer (<kbd>Alt</kbd> ignores snap) and the phrase is never shorter than one grid cell.
+Let go where you began, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one undo step.
+
 Click a key at the left to hear it.
 
 ## Selection and clipboard

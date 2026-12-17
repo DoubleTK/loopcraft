@@ -5,7 +5,8 @@
 //! be grabbed), the chord or scale run the draw tool stamps, the view and the note tools. With the
 //! draw tool, click to add a note, drag to move, drag the right edge to resize; double-click or
 //! Alt+click a note for its properties. Right-click deletes a note, or opens the note tools on empty space;
-//! drag on the ruler selects a stretch of time for them. The lane at the bottom edits velocity,
+//! drag on the ruler selects a stretch of time for them, and the handle on it where the selection
+//! ends stretches the selected notes as a phrase. The lane at the bottom edits velocity,
 //! pan or fine pitch. Muted notes are hollow, slide notes carry a ramp, portamento notes a tab
 //! in the corner they start at.
 //!
@@ -164,6 +165,18 @@ struct EdgePress {
     notes: (u32, Vec<Note>),
 }
 
+/// A drag of the stretch handle at the end of the selection, as the press found the notes.
+struct Stretch {
+    /// The channel (by id) and pattern, and all the channel's notes there: the indexes of `held`
+    /// name the same notes only while these are so.
+    within: (u32, usize),
+    list: Vec<Note>,
+    /// The selected notes, by index.
+    held: Vec<(usize, Note)>,
+    /// Where the press landed, along the ruler: a release on the grid line it snaps to changes nothing.
+    at: f32,
+}
+
 /// What was picked from the note tools, by menu or by key.
 enum Pick {
     /// A command to run on the notes the tools act on.
@@ -198,6 +211,8 @@ pub(crate) struct View {
     resize_dropped: bool,
     /// A press on a note's right edge that has not become a resize yet, kept until the press ends.
     edge_press: Option<EdgePress>,
+    /// The selection's stretch under way; let go of (Escape, a lost keyboard) until the press ends.
+    stretching: Option<Stretch>,
     /// The note sounding while the pointer is held (channel, key).
     previewing: Option<(usize, u8)>,
     /// Whether the last press on the grid landed on a note.
@@ -267,6 +282,7 @@ impl Default for View {
             resize_list: (0, Vec::new()),
             resize_dropped: false,
             edge_press: None,
+            stretching: None,
             previewing: None,
             on_note: false,
             selected: Vec::new(),
@@ -508,6 +524,29 @@ fn commit_resize(app: &mut LoopcraftApp, channel: usize, held: &[(usize, Note)],
         let indexes: Vec<usize> = held.iter().map(|(j, _)| *j).collect();
         app.exec("note.edit", json!({"channel": channel, "indexes": indexes, "dlen": dlen, "shortest": step}));
     }
+}
+
+/// The tick where the phrase the notes `held` make ends: the last end among them.
+fn phrase_end(held: &[(usize, Note)]) -> Option<u32> {
+    held.iter().map(|(_, n)| n.start.saturating_add(n.len)).max()
+}
+
+/// Where each of the notes `held` (by index) starts and how long it lasts when the phrase they
+/// make is stretched to end at the tick `end`: from the earliest start, every gap and every length
+/// is scaled alike. The phrase is never shorter than `shortest` (a grid cell), no note shorter than
+/// a tick, and nothing ends past [`MAX_TICK`].
+fn stretched(held: &[(usize, Note)], end: u32, shortest: u32) -> Vec<(usize, Note)> {
+    let (Some(anchor), Some(last)) = (held.iter().map(|(_, n)| n.start).min(), phrase_end(held)) else { return Vec::new() };
+    let room = i64::from(MAX_TICK.saturating_sub(anchor)).max(1);
+    let span = (i64::from(end) - i64::from(anchor)).max(i64::from(shortest.max(1))).min(room);
+    let ratio = span as f64 / f64::from(last.saturating_sub(anchor).max(1));
+    let scale = |ticks: u32| (f64::from(ticks) * ratio).round() as u32;
+    held.iter()
+        .map(|(j, n)| {
+            let start = anchor.saturating_add(scale(n.start - anchor)).min(MAX_TICK);
+            (*j, Note { start, len: scale(n.len).clamp(1, MAX_TICK.saturating_sub(start).max(1)), ..n.clone() })
+        })
+        .collect()
 }
 
 /// A note that is not there yet (a stamp under the pointer, a resize being dragged): see-through.
@@ -1098,10 +1137,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if kind.bipolar() {
         v.line_segment([pos2(lane.left(), rest), pos2(lane.right(), rest)], line(t::GRID_LINE()));
     }
-    // Notes under a resize drag are only outlined where they are: their preview at the length
-    // being dragged to is drawn over them below. They keep their automation ids all the while.
-    let resize_group: Vec<usize> = match app.piano.drag {
-        Some(Drag::Resize { .. }) => app.piano.resizing.iter().map(|(j, _)| *j).collect(),
+    // Notes under a resize or a stretch drag are only outlined where they are: their preview at
+    // the length being dragged to is drawn over them below. They keep their automation ids all the while.
+    let resize_group: Vec<usize> = match (app.piano.drag, &app.piano.stretching) {
+        (Some(Drag::Resize { .. }), _) => app.piano.resizing.iter().map(|(j, _)| *j).collect(),
+        (_, Some(stretch)) if stretch.within == (ch.id, pattern) => stretch.held.iter().map(|(j, _)| *j).collect(),
         _ => Vec::new(),
     };
     for (i, n) in notes.iter().enumerate().filter(|(_, n)| in_sight(n)) {
@@ -1178,6 +1218,47 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let step_x = x_of(app.session.live.step as f32);
     if app.session.record.step_edit && step_x >= grid.left() {
         p.line_segment([pos2(step_x, ruler.top()), pos2(step_x, grid.bottom())], Stroke::new(2.0, t::RECORD()));
+    }
+    // The stretch handle, on the ruler where the selection ends: dragged, it scales the selected
+    // notes' places and lengths alike from the earliest start, previewed see-through until it is
+    // let go, as one undo step. Escape, a lost keyboard or the notes changing under it lets go.
+    let selection: Vec<(usize, Note)> = app.piano.selected.iter().filter_map(|&j| Some((j, notes.get(j)?.clone()))).collect();
+    let handle_end = app.piano.stretching.as_ref().and_then(|s| phrase_end(&s.held)).or_else(|| phrase_end(&selection));
+    if let Some(end) = handle_end.filter(|end| app.piano.stretching.is_some() || ruler.x_range().contains(x_of(*end as f32))) {
+        let hint =
+            "Stretch handle: drag to stretch or squeeze the selected notes, their places and lengths alike, from the first one's start. Alt ignores snap";
+        let at = Rect::from_center_size(pos2(x_of(end as f32), ruler.center().y), vec2(12.0, RULER_H));
+        let handle = widgets::hit(app, ui, "piano.stretch", at, Sense::drag(), hint);
+        if handle.hovered() || handle.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if handle.drag_started() && !selection.is_empty() {
+            let at = origin.map_or(at.center().x, |o| o.x);
+            app.piano.stretching = Some(Stretch { within: (ch.id, pattern), list: notes.clone(), held: selection, at });
+        }
+        let live = channel_notes(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
+        let lost = ui.input(|i| i.key_pressed(Key::Escape) || !i.focused) || !(handle.dragged() || handle.drag_stopped());
+        let mut shown_end = end;
+        if let Some(stretch) = app.piano.stretching.take().filter(|s| !lost && s.within == (ch.id, pattern) && s.list == live) {
+            let pos = handle.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()));
+            let to = pos.map(|pos| nearest(pos.x)).filter(|to| *to != nearest(stretch.at));
+            let now = to.map_or_else(|| stretch.held.clone(), |to| stretched(&stretch.held, to, snap_to));
+            for (_, n) in &now {
+                preview(&g, note_rect(n), color);
+            }
+            shown_end = phrase_end(&now).unwrap_or(end);
+            let x = x_of(shown_end as f32);
+            g.line_segment([pos2(x, grid.top()), pos2(x, grid.bottom())], Stroke::new(2.0, t::ACCENT()));
+            if handle.drag_stopped() {
+                let key = app.drag_key("stretch");
+                for ((j, n), _) in now.iter().zip(&stretch.held).filter(|((_, n), (_, was))| n != was) {
+                    app.exec("note.set", json!({"channel": channel, "index": j, "start": n.start, "len": n.len, "drag": key}));
+                }
+            } else {
+                app.piano.stretching = Some(stretch);
+            }
+        }
+        r.circle(pos2(x_of(shown_end as f32), ruler.center().y), 4.5, t::ACCENT(), Stroke::new(1.0, if handle.hovered() { t::TEXT() } else { t::TEXT_DARK() }));
     }
 
     // Keyboard: press to audition.
@@ -2952,6 +3033,68 @@ mod tests {
         // Growing stops at the longest note there is.
         assert_eq!(resized(&[held[0].clone(), held[2].clone()], 0, u32::MAX, 24).1, [(0, MAX_TICK), (2, MAX_TICK)]);
         assert!(resized(&held, 7, 96, 24).1.is_empty(), "a note that is not held has no length");
+    }
+
+    #[test]
+    fn a_stretched_phrase_scales_its_gaps_and_lengths_from_the_earliest_start() {
+        let note = |start, len| Note { start, len, ..Note::default() };
+        let places = |held: &[(usize, Note)], end, shortest| stretched(held, end, shortest).into_iter().map(|(j, n)| (j, n.start, n.len)).collect::<Vec<_>>();
+        let held = [(3, note(72, 24)), (1, note(24, 12))];
+        // 24..96 made 24..168: twice as long, from 24.
+        assert_eq!(places(&held, 168, 24), [(3, 120, 48), (1, 24, 24)]);
+        // Squeezed to half, and never below a grid cell for the whole phrase, nor a tick for a note.
+        assert_eq!(places(&held, 60, 24), [(3, 48, 12), (1, 24, 6)]);
+        assert_eq!(places(&held, 0, 24), [(3, 40, 8), (1, 24, 4)]);
+        assert_eq!(places(&[(0, note(0, 96)), (1, note(95, 1))], 1, 1), [(0, 0, 1), (1, 1, 1)]);
+        // One note alone is resized from its start; nothing ends past the last tick.
+        assert_eq!(places(&held[1..], 72, 24), [(1, 24, 48)]);
+        assert_eq!(places(&held[1..], u32::MAX, 24), [(1, 24, MAX_TICK - 24)]);
+        assert!(stretched(&[], 96, 24).is_empty());
+    }
+
+    /// Notes at ticks 24 and 72, 12 and 24 long, selected, with a third left out; and the stretch
+    /// handle held at the selection's end (tick 96) and dragged to `to`.
+    fn stretching_phrase(h: &mut Harness<'_, LoopcraftApp>, to: f32) {
+        for (start, len, key) in [(24, 12, 60), (72, 24, 64), (192, 24, 67)] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": len}));
+        }
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![0, 1];
+        h.run_steps(2);
+        let from = rect_of(h, "piano.stretch").center();
+        assert_eq!(from.x, cell(h, 96.0, 60).x, "the handle sits where the selection ends");
+        hold_through(h, &[from, from + vec2(10.0, 0.0), pos2(cell(h, to, 60).x, from.y)], Modifiers::NONE);
+    }
+
+    #[test]
+    fn the_stretch_handle_scales_the_selected_phrase_in_one_undo_step() {
+        let mut h = harness();
+        stretching_phrase(&mut h, 168.0);
+        let before = h.state().session.history().0.len();
+        assert_eq!(notes(&h), [(24, 12, 60), (72, 24, 64), (192, 24, 67)], "held, it only previews");
+        let at = pos2(cell(&h, 168.0, 60).x, rect_of(&h, "piano.stretch").center().y);
+        release(&mut h, at, Modifiers::NONE);
+        assert_eq!(notes(&h), [(24, 24, 60), (120, 48, 64), (192, 24, 67)], "spacing and lengths doubled; the note left out stays");
+        assert_eq!(h.state().session.history().0.len() - before, 1, "one undo step");
+        assert_eq!(h.state().piano.selected, [0, 1], "the phrase stays selected");
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(notes(&h), [(24, 12, 60), (72, 24, 64), (192, 24, 67)]);
+    }
+
+    #[test]
+    fn escape_or_a_release_where_it_began_lets_go_of_a_stretch() {
+        let mut h = harness();
+        stretching_phrase(&mut h, 168.0);
+        key(&mut h, Key::Escape);
+        let at = pos2(cell(&h, 168.0, 60).x, rect_of(&h, "piano.stretch").center().y);
+        release(&mut h, at, Modifiers::NONE);
+        assert_eq!(notes(&h), [(24, 12, 60), (72, 24, 64), (192, 24, 67)]);
+        assert!(h.state().piano.stretching.is_none());
+        h.state_mut().exec("note.clear", json!({}));
+        stretching_phrase(&mut h, 96.0);
+        let at = rect_of(&h, "piano.stretch").center();
+        release(&mut h, at, Modifiers::NONE);
+        assert_eq!(notes(&h), [(24, 12, 60), (72, 24, 64), (192, 24, 67)], "let go where it began");
     }
 
     /// Two notes a bar apart, both selected (and the notes `also` after them, not), and the pointer
