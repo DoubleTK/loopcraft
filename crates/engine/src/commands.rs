@@ -476,6 +476,7 @@ fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
         }
         r.playing
     });
+    s.live.armed &= playing || !s.record.disarm_on_stop;
     Ok(json!({"playing": playing}))
 }
 
