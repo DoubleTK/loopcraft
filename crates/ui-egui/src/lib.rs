@@ -1872,7 +1872,8 @@ impl LoopcraftApp {
         });
         // The song passed a record marker: recording starts there.
         if record && !self.session.live.armed {
-            self.exec("transport.record", json!({"on": true}));
+            // Only arms: a stop marker may have stopped the song since, and it stays stopped.
+            self.exec("transport.record", json!({"on": true, "play": false}));
         }
         let playing = self.heard.playing;
         self.transport = Transport { playing, tick: self.heard.tick };
@@ -3431,6 +3432,41 @@ mod tests {
         // The ramp reaches the threshold at its 25th frame.
         assert_eq!(app.session.sample(&take.plugin.sample).unwrap().frames(), 480 - 25);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_can_start_a_take_and_stop_can_disarm_it() {
+        let (mut app, _) = app("record-plays");
+        app.exec("options.playOnRecord", json!({"on": true}));
+        for (disarms, key) in [(true, 60), (false, 64)] {
+            app.exec("options.disarmOnStop", json!({"on": disarms}));
+            app.exec("transport.record", json!({}));
+            advance(&mut app, 0);
+            assert!(app.rolling() && !app.session.song_mode, "Record started the pattern");
+            app.play(key, true, None);
+            advance(&mut app, 12000);
+            app.play(key, false, None);
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            assert_eq!((app.session.live.armed, app.recording), (!disarms, !disarms), "disarm on stop: {disarms}");
+            app.exec("transport.record", json!({"on": false}));
+        }
+        assert_eq!(notes(&app), [(0, 60, 48), (0, 64, 48)], "both phrases are in the selected pattern");
+    }
+
+    #[test]
+    fn a_record_marker_passed_before_a_stop_marker_leaves_the_song_stopped() {
+        let (mut app, _) = app("record-marker");
+        app.exec("options.playOnRecord", json!({"on": true}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("playlist.addClip", json!({"start": 0}));
+        app.exec("marker.add", json!({"tick": 96, "kind": "record"}));
+        app.exec("marker.add", json!({"tick": 192, "kind": "stop"}));
+        app.exec("transport.play", json!({}));
+        // Both markers pass before the interface's next frame: one bar is 96000 frames.
+        app.session.with_renderer(|r| r.render(&mut vec![0.0; 96000 * 2]));
+        app.begin_frame(&egui::Context::default());
+        assert!(app.session.live.armed && !app.session.with_renderer(|r| r.playing), "the marker armed Record and the song stayed stopped");
     }
 
     #[test]

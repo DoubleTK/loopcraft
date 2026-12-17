@@ -40,7 +40,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
     cmd("options.playOnRecord", "Record starts playback", "Options/Record starts playback", "", ON, |s, p| option(s, p, |o| &mut o.play_on_record)),
     cmd("options.disarmOnStop", "Stop disarms Record", "Options/Stop disarms Record", "", ON, |s, p| option(s, p, |o| &mut o.disarm_on_stop)),
-    cmd("transport.record", "Record", "", "Shift+R", ON, arm),
+    cmd("transport.record", "Record", "", "Shift+R", "on? (toggles when omitted), play? (false: arming never starts the song)", arm),
     no_history(cmd("transport.cancelRecording", "Cancel recording", "Tools/Macros/Cancel recording", "", "", cancel)),
     cmd("tools.recordAudio", "One-click audio recording", "Tools/One-click audio recording", "", "", one_click),
     cmd(
@@ -187,11 +187,13 @@ impl Live {
     }
 }
 
-/// Arms or disarms Record. Arming it with the song stopped starts the song when Record starts playback.
+/// Arms or disarms Record. Arming it with the song stopped starts the song when Record starts
+/// playback, unless `play` is false (a record marker arms Record and must not restart a stopped song).
 fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.live.armed;
     s.live.armed = flag(p, "on").unwrap_or(!was);
-    if s.live.armed && !was && s.record.play_on_record && !s.with_renderer(|r| r.playing) {
+    let play = s.record.play_on_record && flag(p, "play").unwrap_or(true);
+    if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
         s.sync();
         core(s, "transport.play", &json!({}))?;
@@ -691,6 +693,10 @@ mod tests {
         assert!(!playing(&s) && s.live.armed);
         run(&mut s, "options.playOnRecord", json!({"on": true}));
         run(&mut s, "transport.record", json!({"on": true}));
+        assert!(!playing(&s) && s.live.armed);
+        // A record marker only arms.
+        run(&mut s, "transport.record", json!({"on": false}));
+        run(&mut s, "transport.record", json!({"on": true, "play": false}));
         assert!(!playing(&s) && s.live.armed);
     }
 
