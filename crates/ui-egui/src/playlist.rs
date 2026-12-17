@@ -856,7 +856,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             view.scroll = from as f32;
         }
         if app.session.record.auto_scroll && app.session.song_mode && app.transport.playing && !pinned {
-            crate::follow(&mut view.scroll, app.transport.tick as f32, grid.width() / view.px_per_tick, bar);
+            crate::follow(&mut view.scroll, app.transport.tick as f32, grid.width() / view.px_per_tick, bar, app.session.record.smooth_scroll);
         }
     }
     let (ppt, scroll, scroll_y) = (app.playlist.px_per_tick, app.playlist.scroll, app.playlist.scroll_y);
@@ -1924,6 +1924,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             }
             if item(ui, "properties", "Properties and LFO…", true) {
                 action = Some(("automation.props", json!({"automation": index})));
+            }
+            if item(ui, "mergeAutomation", "Merge selected clips", group.len() > 1) {
+                action = Some(("playlist.mergeAutomation", json!({"clips": group, "inSight": true})));
             }
         }
         ui.separator();

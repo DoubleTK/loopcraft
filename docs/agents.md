@@ -32,6 +32,18 @@ A first session usually goes: `commands` → a few `execute` calls → `inspect`
 
 ## Command line
 
+`loopcraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
+(command-line conventions), and `loopcraft-cli --help` and `<subcommand> --help` are the reference for every flag; this page
+shows what they are for. Exit status: 0 success, 1 a command failed, 2 a usage error (an unknown or repeated flag, a bad
+value, flags that conflict or that the mode doesn't use, all checked before any file is touched), and 128 plus the signal
+number when a signal ends the process. Errors are `error: <message>` on stderr. `--version`/`-V` work on every subcommand.
+`--json` is on `commands`, the one text listing a program would read. The CLI reads no environment variables. A `run --save`
+or `convert` that would replace the file it read needs `--in-place`; `render` never replaces its project.
+
+The Linux packages (deb, rpm and tar.gz) and the FreeBSD package install `loopcraft-cli`'s man pages and its bash,
+zsh and fish completions. The macOS and Windows downloads do not carry them (RFC-0018 leaves those platforms out of scope).
+The ast-grep scan of RFC-0018 section 3 is not switched on yet.
+
 ```bash
 loopcraft-cli run -c 'channel.step {"channel": 0, "step": 0}' -c 'transport.tempo {"bpm": 140}' --save beat
 ```
@@ -205,8 +217,8 @@ them: `jobs.<id>` and `jobs.<id>.cancel` while one runs, then `jobs.done.<id>`,
 `jobs.done.<id>.dismiss`. The question asked when a project is closed under a render has
 `confirm.wait`, `confirm.canceljob` and `confirm.keepworking`.
 
-`loopcraft-cli` with no arguments prints every subcommand: `commands`, `info`, `run`, `render`,
-`convert`, `mcp`, `control`.
+`loopcraft-cli --help` lists every subcommand: `commands`, `info`, `run`, `render`, `convert`, `mcp`, `control`.
+With no arguments it prints that help on stderr and exits 2.
 
 ### Time signature and tempo along the song
 
