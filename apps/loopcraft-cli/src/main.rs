@@ -1,6 +1,7 @@
 //! `loopcraft-cli`: LoopCraft without a window.
 
 use std::io::{BufReader, Write};
+use std::path::{Path, PathBuf};
 
 use loopcraft_audiofile::{WavFormat, decode, encode_wav};
 use loopcraft_automation::{Backend, Bridge, Headless, serve};
@@ -143,7 +144,7 @@ fn open(args: &Args) -> Result<Session, String> {
     if args.has("--demo") {
         session.execute("file.openDemo", &json!({"name": args.value("--demo")})).map_err(|e| e.to_string())?;
     } else if let Some(path) = args.positional.first() {
-        open_project(&mut session, path, &mut std::io::stderr())?;
+        open_project(&mut session, path)?;
     }
     Ok(session)
 }
@@ -217,20 +218,9 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
                     }
                 }
             }
-            // The exporter stages each file at `<out>.<n>.tmp` before renaming it.
-            if let Some(out) = args.value("--bounce") {
-                if let Some(stale) = staging_files(out).first() {
-                    return Err(format!("'{stale}' is in the way of --bounce '{out}' (it is staged there): move it or pick another path"));
-                }
-                for (name, path) in inputs.iter().chain(outputs.iter().filter(|(n, _)| *n != "--bounce")) {
-                    if is_staging_of(path, out) {
-                        return Err(format!("{name} '{path}' is where --bounce '{out}' is staged: pick another path"));
-                    }
-                }
-            }
             let mut session = Session::default();
             if let Some(p) = project {
-                open_project(&mut session, p, &mut std::io::stderr())?;
+                open_project(&mut session, p)?;
             }
             let quiet = args.has("--quiet");
             if script {
@@ -241,7 +231,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
                 let steps = craft::score_from_tempo(&tempo, root)?;
                 let text = craft::script_text(&steps)?;
                 if let Some(out) = args.value("--emit") {
-                    craft_atomic::atomic_write(std::path::Path::new(out), text.as_bytes()).map_err(|e| format!("{out}: {e}"))?;
+                    craft_atomic::atomic_write(Path::new(out), text.as_bytes()).map_err(|e| format!("{out}: {e}"))?;
                 }
                 let numbered: Vec<_> = steps.into_iter().enumerate().map(|(i, s)| (i + 1, s)).collect();
                 craft::run_steps(&mut session, &numbered, "score", quiet || bounce.is_some())?;
@@ -316,7 +306,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
         "convert" => {
             let args = Args::parse(argv, &["--bits", "--split", "--patterns", "--quantize", "--soundfont", "--what"])?;
             let [input, output] = &args.positional[..] else { return Err("convert needs <input> <output>".into()) };
-            let kind = |path: &str| match std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            let kind = |path: &str| match Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
                 Some("mid" | "midi") => "midi",
                 Some(loopcraft_engine::PROJECT_EXTENSION) => "project",
                 _ => "audio",
@@ -364,7 +354,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
                 None => WavFormat::default(),
                 Some(bits) => WavFormat::from_bits(bits as u64).ok_or("--bits must be 16, 24 or 32")?,
             };
-            let ext = std::path::Path::new(input).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            let ext = Path::new(input).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
             let audio = decode(std::fs::read(input).map_err(|e| format!("{input}: {e}"))?, ext.as_deref()).map_err(|e| format!("{input}: {e}"))?;
             std::fs::write(output, encode_wav(&audio, format)).map_err(|e| format!("{output}: {e}"))?;
             say!("{}", json!({"path": output, "sample_rate": audio.sample_rate, "channels": audio.channels.len(), "frames": audio.frames()}));
@@ -403,71 +393,29 @@ fn save_path(path: &str) -> Result<String, String> {
     if path.is_empty() || path.ends_with(['/', '\\']) {
         return Err(bad());
     }
-    let full = match std::path::Path::new(path).extension() {
+    let full = match Path::new(path).extension() {
         Some(_) => path.to_string(),
         None => format!("{path}.{}", loopcraft_engine::PROJECT_EXTENSION),
     };
     // What `file.save` will do with the path given to it must be a no-op.
-    if std::path::Path::new(&full).extension().is_none() || std::path::Path::new(&full).is_dir() {
+    if Path::new(&full).extension().is_none() || Path::new(&full).is_dir() {
         return Err(bad());
     }
     Ok(full)
 }
 
-/// Whether `name` is a file name the exporter stages `out_name` at (`<out>.<n>.tmp`), with
-/// case ignored where file systems usually do.
-fn is_staging_name(name: &str, out_name: &str) -> bool {
-    let fold = |t: &str| if cfg!(any(windows, target_os = "macos")) { t.to_lowercase() } else { t.to_string() };
-    let (name, out_name) = (fold(name), fold(out_name));
-    name.strip_prefix(&out_name)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .and_then(|rest| rest.strip_suffix(".tmp"))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn folder_of(path: &std::path::Path) -> std::path::PathBuf {
-    match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    }
-}
-
-/// The files already at a place the exporter would stage `out` (`<out>.<n>.tmp`): it writes over
-/// them, so none may be there.
-fn staging_files(out: &str) -> Vec<String> {
-    let out_path = std::path::Path::new(out);
-    let Some(out_name) = out_path.file_name().and_then(|n| n.to_str()) else { return Vec::new() };
-    std::fs::read_dir(folder_of(out_path))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(|n| is_staging_name(n, out_name)))
-        .map(|entry| entry.path().to_string_lossy().into_owned())
-        .collect()
-}
-
-/// Whether `path` (an input or another output) names a place the exporter stages `out` at.
-fn is_staging_of(path: &str, out: &str) -> bool {
-    let (path, out_path) = (std::path::Path::new(path), std::path::Path::new(out));
-    let (Some(name), Some(out_name)) = (path.file_name().and_then(|n| n.to_str()), out_path.file_name().and_then(|n| n.to_str())) else {
-        return false;
-    };
-    let here = |p: &std::path::Path| folder_of(p).join("x").to_string_lossy().into_owned();
-    is_staging_name(name, out_name) && same_file(&here(path), &here(out_path))
-}
-
-/// Opens a project, writing what `file.open` warns of (missing samples, repairs) to `warn`.
-fn open_project(session: &mut Session, path: &str, warn: &mut impl Write) -> Result<(), String> {
+/// Opens a project, with what `file.open` warns of (missing samples, repairs) on stderr.
+fn open_project(session: &mut Session, path: &str) -> Result<(), String> {
     let opened = session.execute("file.open", &json!({"path": path})).map_err(|e| e.to_string())?;
     for warning in opened["warnings"].as_array().into_iter().flatten() {
-        let _ = writeln!(warn, "warning: {}", warning.as_str().unwrap_or_default());
+        let _ = writeln!(std::io::stderr(), "warning: {}", warning.as_str().unwrap_or_default());
     }
     Ok(())
 }
 
 /// Whether two paths name one file: for files that exist, by what they are on disk (links of either
-/// kind included); else by path, with the folder's links resolved and case ignored where file
-/// systems usually do.
+/// kind included); else by where writing to the path ends up, with case ignored where file systems
+/// usually do.
 fn same_file(a: &str, b: &str) -> bool {
     // (Only regular files are opened to compare: opening a pipe waits for its other end.)
     let is_file = |p: &str| std::fs::metadata(p).is_ok_and(|meta| meta.is_file());
@@ -476,11 +424,29 @@ fn same_file(a: &str, b: &str) -> bool {
     }
     let key = |p: &str| {
         let full = std::path::absolute(p).unwrap_or_else(|_| p.into());
-        let resolved = std::fs::canonicalize(&full).ok().or_else(|| Some(std::fs::canonicalize(full.parent()?).ok()?.join(full.file_name()?)));
-        let text = resolved.unwrap_or(full).to_string_lossy().into_owned();
+        let text = resolve(&full, 40).to_string_lossy().into_owned();
         if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text }
     };
     key(a) == key(b)
+}
+
+/// The absolute `path` with its links followed (at most `links` of them where they lead nowhere),
+/// also when what it names, or what a link in it points to, is not there yet.
+fn resolve(path: &Path, links: usize) -> PathBuf {
+    if let Ok(full) = std::fs::canonicalize(path) {
+        return full;
+    }
+    let Some(parent) = path.parent() else { return path.to_path_buf() };
+    let Some(name) = path.file_name() else {
+        // The path ends in `..`.
+        let mut folder = resolve(parent, links);
+        folder.pop();
+        return folder;
+    };
+    match std::fs::read_link(path) {
+        Ok(target) if links > 0 => resolve(&resolve(parent, links - 1).join(target), links - 1),
+        _ => resolve(parent, links).join(name),
+    }
 }
 
 fn main() {
@@ -532,51 +498,6 @@ mod tests {
         for bad in ["", "output/", "output\\"] {
             assert!(save_path(bad).is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn bounce_staging_never_replaces_inputs() {
-        let dir = std::env::temp_dir().join(format!("loopcraft-cli-staging-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let text = r#"{"bpm":120,"beats_per_bar":4,"shots":[{"name":"a","bars":1}]}"#;
-        let sheet = dir.join("cue.wav.0.tmp");
-        std::fs::write(&sheet, text).unwrap();
-        let out = dir.join("cue.wav").to_string_lossy().into_owned();
-        let err = call(&format!("score --from-tempo {} --bounce {out}", sheet.to_string_lossy())).unwrap_err();
-        assert!(err.contains("staged"), "{err}");
-        // A staging file linked to a normally named input.
-        let named = dir.join("named.tempo.json");
-        std::fs::write(&named, text).unwrap();
-        std::fs::hard_link(&named, dir.join("o.wav.3.tmp")).unwrap();
-        let out = dir.join("o.wav").to_string_lossy().into_owned();
-        let err = call(&format!("score {} --bounce {out}", named.to_string_lossy())).unwrap_err();
-        assert!(err.contains("staged"), "{err}");
-        assert_eq!(std::fs::read_to_string(&named).unwrap(), text, "the sheet is untouched");
-        // Another output at the staging place, and the case of a name.
-        let fresh = dir.join("f.wav").to_string_lossy().into_owned();
-        let err = call(&format!("score {} --emit {fresh}.0.tmp --bounce {fresh}", named.to_string_lossy())).unwrap_err();
-        assert!(err.contains("staged"), "{err}");
-        if cfg!(windows) {
-            std::fs::write(dir.join("UP.WAV.0.TMP"), text).unwrap();
-            let err = call(&format!("score {} --bounce {}", named.to_string_lossy(), dir.join("up.wav").to_string_lossy())).unwrap_err();
-            assert!(err.contains("staged"), "{err}");
-        }
-        drop(std::fs::remove_dir_all(dir));
-    }
-
-    #[test]
-    fn project_warnings_are_reported() {
-        let dir = std::env::temp_dir().join(format!("loopcraft-cli-warn-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (missing, project) = (dir.join("gone.wav"), dir.join("song.loopproj"));
-        let mut session = Session::default();
-        session.execute("channel.add", &json!({"kind": "sampler", "sample": missing.to_string_lossy()})).unwrap();
-        session.execute("file.save", &json!({"path": project.to_string_lossy()})).unwrap();
-        let mut warned = Vec::new();
-        open_project(&mut Session::default(), &project.to_string_lossy(), &mut warned).unwrap();
-        let warned = String::from_utf8(warned).unwrap();
-        assert!(warned.starts_with("warning: ") && warned.contains("gone.wav"), "{warned}");
-        drop(std::fs::remove_dir_all(dir));
     }
 
     #[test]

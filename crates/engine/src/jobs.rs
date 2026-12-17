@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -155,6 +156,21 @@ fn io(path: &str) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| Error::Io(format!("{path}: {e}"))
 }
 
+/// Makes the file that `file` is written to before it gets its name, `<file>.<n>.tmp`. It is always a
+/// new one: what is there already, whoever made it and whenever, is left alone and the next `n` taken.
+fn staging_file(file: &str) -> std::io::Result<(std::fs::File, String)> {
+    // A name of its own: two jobs may be writing to one place.
+    static TEMPS: AtomicU64 = AtomicU64::new(0);
+    let mut tries = 0;
+    loop {
+        let temp = format!("{file}.{}.tmp", TEMPS.fetch_add(1, Ordering::Relaxed));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 10_000 => tries += 1,
+            made => return made.map(|made| (made, temp)),
+        }
+    }
+}
+
 impl RenderJob {
     /// A job that writes each of `parts` as `write` says (into `folder`, when they are the files of a split export).
     pub(crate) fn export(source: Source, write: RenderOptions, parts: Vec<Part>, folder: Option<String>) -> Self {
@@ -220,12 +236,11 @@ impl RenderJob {
     pub fn step(&mut self, frames: usize) -> Result<Option<Output>> {
         if let Some(((audio, file), o)) = self.rendered.take().zip(self.write) {
             self.make_folder()?;
-            // A name of its own: two jobs may be writing to one place.
-            static TEMPS: AtomicU64 = AtomicU64::new(0);
-            let temp = format!("{file}.{}.tmp", TEMPS.fetch_add(1, Ordering::Relaxed));
-            self.temps.push((temp.clone(), file.clone()));
             let bytes = o.encode(audio)?;
-            std::fs::write(&temp, bytes).map_err(io(&file))?;
+            let (mut staged, temp) = staging_file(&file).map_err(io(&file))?;
+            self.temps.push((temp, file.clone()));
+            staged.write_all(&bytes).map_err(io(&file))?;
+            drop(staged);
             self.files.push(file);
             return Ok(None);
         }
