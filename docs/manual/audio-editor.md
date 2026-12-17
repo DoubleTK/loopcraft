@@ -69,6 +69,7 @@ needs a selection says so in the hint bar. The boxes along the bottom set what t
 | To mono | Mixes the channels into one |
 | Tempo | Finds the tempo from the hits; **Use as stretch tempo** then makes it the Sampler's own |
 | To pads | Makes a Drum Pads channel with a pad for each stretch between the markers (16 at most) |
+| To playlist | Puts the selection, or the whole sample with nothing selected, in the [playlist](playlist.md) as a new audio clip at the song position, on the first track with no clips. <kbd>Shift</kbd>+<kbd>C</kbd> over the window does the same. What you hear (the edits and the gain envelope) is written as a new file, `<name> clip <n>.wav`, played by a Sampler channel of its own; the editor's sample and its edits stay as they are. One step of the project's undo takes the clip and its channel away |
 
 The **pencil** draws the samples themselves: light it, zoom in until the samples show, and drag.
 **Envelope** draws a gain envelope over the sample: click to add a point, drag one to move it,
@@ -78,7 +79,8 @@ right-click it to remove it. It is heard when you play and written when you appl
 
 The editor keeps its edits to itself until you apply them. The undo and redo keys at the top, or
 <kbd>Ctrl</kbd>+<kbd>Z</kbd> and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> over the window, step
-through them; <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd> and <kbd>V</kbd> cut, copy and paste.
+through them; <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd> and <kbd>V</kbd> cut, copy and paste, and
+<kbd>Shift</kbd>+<kbd>C</kbd> sends the selection to the playlist.
 **Revert** drops them all.
 
 **Apply** (or closing the editor, or opening it on another sample) writes them, under the envelope,

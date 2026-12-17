@@ -7,7 +7,8 @@
 //! editor's own chain of edits has left it (`Session::editor_audio`). It edits nothing itself: a
 //! key runs `audio.op`, which adds to that chain, and Apply runs `audio.commit`, which writes it
 //! as one new file and points the channel at it, one step to undo. Over the window, Ctrl+Z and
-//! Ctrl+Shift+Z step through the editor's own edits, and Ctrl+X, C and V cut, copy and paste audio.
+//! Ctrl+Shift+Z step through the editor's own edits, Ctrl+X, C and V cut, copy and paste audio,
+//! and Shift+C sends the selection to the playlist (`audio.toPlaylist`).
 //!
 //! The spectrogram is made a column at a time, a few dozen a frame, into textures of
 //! [`CHUNK`] columns cached by sample, column width and place: a long file fills in over a few
@@ -268,6 +269,8 @@ fn body(
         } else if let Some(op) = [(Key::X, "cut"), (Key::C, "copy"), (Key::V, "paste")].into_iter().find(|(key, _)| pressed(M::COMMAND, *key)).map(|(_, op)| op)
         {
             asked = Some(("audio.op", here(edit_params(state, op))));
+        } else if pressed(M::SHIFT, Key::C) {
+            asked = Some(("audio.toPlaylist", here(json!({}))));
         }
     }
 
@@ -626,6 +629,11 @@ fn body(
         ("tempo", "Tempo", "Find the tempo of the selection, or of the whole sample, from its hits"),
         ("pads", "To pads", "Make a Drum Pads channel with a pad for each stretch between the markers"),
         ("slicer", "To slicer", "Make a Slicer channel that starts a slice at each marker"),
+        (
+            "playlist",
+            "To playlist",
+            "Put the selection, or the whole sample, in the playlist as a new audio clip at the song position, as it is heard here (Shift+C)",
+        ),
     ];
     let first = EDITS.to_vec();
     let second: Vec<_> = PROCESSES.iter().copied().chain(extra).collect();
@@ -648,6 +656,7 @@ fn body(
                 "tempo" => ("audio.tempo", params),
                 "pads" => ("audio.markersToPads", json!({})),
                 "slicer" => ("audio.markersToSlicer", json!({})),
+                "playlist" => ("audio.toPlaylist", params),
                 _ => ("audio.op", params),
             });
         }
@@ -1155,6 +1164,45 @@ mod tests {
         h.state_mut().exec("audio.edit", json!({"open": false}));
         h.run_steps(2);
         assert!(!h.state().widgets.iter().any(|w| w.0 == "audioedit.wave"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shift_c_over_the_editor_or_its_key_sends_the_selection_to_the_playlist() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-audioedit-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut h, index) = harness(&dir);
+        h.state_mut().exec("audio.edit", json!({"channel": index})).unwrap();
+        h.run_steps(3);
+        let wave = rect_of(&h, "audioedit.wave");
+        let at = |fraction: f32| pos2(wave.left() + wave.width() * fraction, wave.center().y);
+        drag(&mut h, at(0.25), at(0.75));
+        let (from, to) = editor(&h).selection.expect("a selection");
+        let sent = |h: &Harness<'_, LoopcraftApp>| {
+            h.state().session.project.clips.iter().filter(|c| matches!(c.source, loopcraft_project::ClipSource::Audio { .. })).count()
+        };
+
+        // Shift+C is the editor's only while the pointer is over it.
+        h.event(egui::Event::PointerMoved(pos2(5.0, 890.0)));
+        h.run_steps(2);
+        key(&mut h, egui::Key::C, egui::Modifiers::SHIFT);
+        assert_eq!(sent(&h), 0);
+        h.event(egui::Event::PointerMoved(at(0.5)));
+        h.run_steps(2);
+        key(&mut h, egui::Key::C, egui::Modifiers::SHIFT);
+        let session = &h.state().session;
+        let made = &session.project.channels[session.channel];
+        assert_eq!((sent(&h), session.sample(&made.plugin.sample).map(|b| b.frames())), (1, Some(to - from)), "{}", h.state().status);
+        assert_eq!((session.project.channels[index].plugin.sample.as_str(), session.history().0.last()), ("pad.wav", Some(&"Send to playlist")));
+
+        // The key, with nothing selected: the whole sample.
+        press(&mut h, at(0.5), true);
+        press(&mut h, at(0.5), false);
+        assert_eq!(editor(&h).selection, None);
+        click(&mut h, "audioedit.op.playlist");
+        let session = &h.state().session;
+        let made = &session.project.channels[session.channel];
+        assert_eq!((sent(&h), session.sample(&made.plugin.sample).map(|b| b.frames())), (2, Some(8000)), "{}", h.state().status);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
