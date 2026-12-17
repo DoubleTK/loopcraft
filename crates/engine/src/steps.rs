@@ -104,7 +104,8 @@ fn select_many(s: &mut Session, p: &Value) -> Result<Value> {
 fn group(s: &mut Session, p: &Value) -> Result<Value> {
     // `name` is what the menu's prompt hands over.
     let name = text(p, "group").or_else(|| text(p, "name")).ok_or_else(|| Error::BadParam("'group' (a name; empty is unsorted) is required".into()))?;
-    let name: String = name.trim().chars().take(32).collect();
+    // Cut to 32 characters, then trim again so a cut never leaves a trailing space.
+    let name = name.trim().chars().take(32).collect::<String>().trim_end().to_string();
     let list = targets(s, p)?;
     for &i in &list {
         s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?.group.clone_from(&name);
@@ -141,7 +142,14 @@ pub const COMMANDS: &[Command] = &[
         "channels (indexes; [] leaves only the focused one), channel? (the one to focus)",
         select_many,
     )),
-    cmd("channel.group", "Move channels to group", "", "", "channel?, channels?, group (a name; empty is unsorted; a new name makes the group)", group),
+    cmd(
+        "channel.group",
+        "Move channels to group",
+        "",
+        "",
+        "channel?, channels?, group (a name, cut to 32 characters; empty is unsorted; a new name makes the group)",
+        group,
+    ),
     no_history(cmd(
         "channel.filter",
         "Show channel group",
@@ -432,6 +440,15 @@ mod tests {
         assert_eq!((names(&s), s.channel), (vec!["Kick", "Harp", "Clap", "Hat", "Snare"], 1));
         assert_eq!(run(&mut s, "channel.add", json!({"name": "End", "at": 99}))["channel"], 5);
         assert!(s.execute("channel.add", &json!({"at": -1})).is_err());
+    }
+
+    #[test]
+    fn a_long_group_name_is_cut_without_a_trailing_space() {
+        let mut s = Session::default();
+        // 32 characters end on the space after "never": the cut must not keep it.
+        let got = run(&mut s, "channel.group", json!({"channel": 0, "group": "warm pads and plucks that never quite sit"}));
+        assert_eq!(got["group"], "warm pads and plucks that never");
+        assert_eq!(s.project.channels[0].group, "warm pads and plucks that never");
     }
 
     #[test]
