@@ -41,7 +41,7 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
         ui.separator();
         let mut lines = Vec::with_capacity(project.patterns.len());
         let (mut dragged, mut dropped) = (None, false);
-        widgets::menu_scroll(ui, "pattern.picker", |ui| {
+        let view = widgets::menu_scroll(ui, "pattern.picker", |ui| {
             for (i, pattern) in project.patterns.iter().enumerate() {
                 // (The colour sits at the right end, where the row cuts its lettering off.)
                 let row = widgets::MenuRow::new(pattern.name.as_str()).mark(widgets::Mark::Radio(i == app.session.pattern));
@@ -60,12 +60,14 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
                 }
                 lines.push(item.rect);
             }
+            ui.clip_rect()
         });
-        // A dragged line lands in the place of the one it is let go over: a bar shows where.
-        let Some((from, at)) = dragged.zip(ui.input(|i| i.pointer.interact_pos())) else { return };
+        // A dragged line lands in the place of the one it is let go over: a bar shows where. Only
+        // over the lines in sight: lines scrolled away sit under the finds and past the list's end.
+        let Some((from, at)) = dragged.zip(ui.input(|i| i.pointer.interact_pos())).filter(|(_, at)| view.contains(*at)) else { return };
         let to = lines.iter().position(|line| at.y < line.bottom()).unwrap_or(lines.len().saturating_sub(1));
         if let Some(line) = lines.get(to).filter(|_| to != from) {
-            ui.painter().hline(line.x_range(), if to > from { line.bottom() } else { line.top() }, Stroke::new(2.0, t::ACCENT()));
+            ui.painter().with_clip_rect(view).hline(line.x_range(), if to > from { line.bottom() } else { line.top() }, Stroke::new(2.0, t::ACCENT()));
             if dropped {
                 act = Some(("pattern.move", json!({"pattern": from, "to": to})));
             }

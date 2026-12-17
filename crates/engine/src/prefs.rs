@@ -87,8 +87,8 @@ pub const COMMANDS: &[Command] = &[
 /// motion could not follow the system, and every file written named them: one from then that has
 /// them as they came (100%, off, off) follows the system for each, since nothing in it tells a
 /// value chosen from one left alone; one set otherwise holds. After that the user's choice holds
-/// again. Before 5 Find next empty had no keys of its own (F4 and Ctrl+F4 since): a script bound to
-/// one of them keeps it, and the command goes without.
+/// again. Before 5 Find next empty had no keys of its own (F4 and Ctrl+F4 since): a command or
+/// script the user bound to one of them keeps it, and Find next empty goes without.
 pub const PREFS_VERSION: u32 = 5;
 
 /// A page of the settings window.
@@ -567,7 +567,8 @@ impl Prefs {
         }
         if self.version < 5 {
             for id in ["pattern.nextEmpty", "pattern.nextEmptyNoName"] {
-                if self.script_shortcuts.values().any(|keys| spelled(keys).as_deref() == own_shortcut(id)) {
+                let mut saved = self.shortcuts.values().chain(self.script_shortcuts.values());
+                if saved.any(|keys| spelled(keys).as_deref() == own_shortcut(id)) {
                     self.shortcuts.entry(id.to_string()).or_default();
                 }
             }
@@ -1127,6 +1128,11 @@ pub(crate) mod tests {
             assert_eq!((stored().script_shortcut("Slower"), stored().shortcut_of("pattern.nextEmptyNoName")), (script, command), "{version}");
             assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
         }
+        // So does a command the user gave one of them.
+        std::fs::write(&path, json!({"version": 4, "shortcuts": {"view.mixer": "Ctrl+F4"}}).to_string()).unwrap();
+        store(None);
+        assert_eq!((stored().shortcut_of("view.mixer"), stored().shortcut_of("pattern.nextEmptyNoName")), ("Ctrl+F4", ""));
+        assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
         std::fs::write(&path, kept).unwrap();
         store(None);
 

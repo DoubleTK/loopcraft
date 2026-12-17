@@ -965,6 +965,24 @@ fn journey_6_the_keyboard_alone() {
     assert_eq!(state(&rig), (false, full + 1, count + 3));
     chord(&mut rig, "ctrl", "F4");
     assert_eq!(state(&rig), (false, full + 2, count + 4));
+    // In the scrolled list a line let go over the finds stays where it is (the lines scrolled away
+    // under them are out of reach); let go over a line in sight, it moves there.
+    let filled = |rig: &Rig| rig.app().session.project.patterns.iter().rposition(|p| !p.notes.values().all(Vec::is_empty));
+    let in_sight = |rig: &Rig, n: usize| {
+        let (line, find) = (rig.rect(&format!("pattern.picker.{n}")), rig.rect("pattern.picker.findNextEmptyNoNaming"));
+        assert!(line.top() > find.bottom() && line.bottom() < 900.0, "line {n} at {line:?} is in sight");
+        line.center()
+    };
+    rig.click("pattern.picker");
+    let (line, find) = (in_sight(&rig, full), rig.rect("pattern.picker.findNextEmpty").center());
+    rig.drag(line, find);
+    assert_eq!(filled(&rig), Some(full));
+    rig.key("Escape");
+    rig.click("pattern.picker");
+    let (line, to) = (in_sight(&rig, full), in_sight(&rig, full - 1));
+    rig.drag(line, to);
+    assert_eq!(filled(&rig), Some(full - 1));
+    rig.key("Escape");
 
     // Save by Ctrl+S (the host's dialog names the file), New by Ctrl+N; the question about
     // unsaved work is answered by Escape (cancel).
