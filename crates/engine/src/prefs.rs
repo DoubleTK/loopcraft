@@ -25,7 +25,7 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         "any of: theme (charcoal|dark|light), layout (tiled|windows), metronome, typing_keyboard, record_audio, precount, start_on_input, blend_notes, loop_record, step_edit, \
-         auto_scroll, smooth_scroll, record_automation, punch, output_device, input_device ('' = system default), \
+         auto_scroll, smooth_scroll, record_automation, punch, remember_start, output_device, input_device ('' = system default), \
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
@@ -87,8 +87,9 @@ pub const COMMANDS: &[Command] = &[
 /// motion could not follow the system, and every file written named them: one from then that has
 /// them as they came (100%, off, off) follows the system for each, since nothing in it tells a
 /// value chosen from one left alone; one set otherwise holds. After that the user's choice holds
-/// again.
-pub const PREFS_VERSION: u32 = 4;
+/// again. Before 5 Find next empty had no keys of its own (F4 and Ctrl+F4 since): a command or
+/// script the user bound to one of them keeps it, and Find next empty goes without.
+pub const PREFS_VERSION: u32 = 5;
 
 /// A page of the settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,6 +564,14 @@ impl Prefs {
             self.ui_scale = self.ui_scale.filter(|scale| *scale != 1.0);
             self.high_contrast = self.high_contrast.filter(|on| *on);
             self.reduce_motion = self.reduce_motion.filter(|on| *on);
+        }
+        if self.version < 5 {
+            for id in ["pattern.nextEmpty", "pattern.nextEmptyNoName"] {
+                let mut saved = self.shortcuts.values().chain(self.script_shortcuts.values());
+                if saved.any(|keys| spelled(keys).as_deref() == own_shortcut(id)) {
+                    self.shortcuts.entry(id.to_string()).or_default();
+                }
+            }
         }
         self.version = self.version.max(PREFS_VERSION);
         self.buffer_size = or_default(self.buffer_size, 16, 8192);
@@ -1110,6 +1119,22 @@ pub(crate) mod tests {
         s.execute("script.save", &json!({"name": "Faster", "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
         store(None);
         assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("", "Ctrl+Shift+Y"));
+        // Find next empty took F4 and Ctrl+F4 in version 5: a script that had one before keeps it,
+        // and the command goes without; from version 5 on the command's own key wins as ever.
+        let kept = std::fs::read(&path).unwrap();
+        for (version, script, command) in [(4, "Ctrl+F4", ""), (5, "", "Ctrl+F4")] {
+            std::fs::write(&path, json!({"version": version, "script_shortcuts": {"Slower": "Ctrl+F4"}}).to_string()).unwrap();
+            store(None);
+            assert_eq!((stored().script_shortcut("Slower"), stored().shortcut_of("pattern.nextEmptyNoName")), (script, command), "{version}");
+            assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
+        }
+        // So does a command the user gave one of them.
+        std::fs::write(&path, json!({"version": 4, "shortcuts": {"view.mixer": "Ctrl+F4"}}).to_string()).unwrap();
+        store(None);
+        assert_eq!((stored().shortcut_of("view.mixer"), stored().shortcut_of("pattern.nextEmptyNoName")), ("Ctrl+F4", ""));
+        assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
+        std::fs::write(&path, kept).unwrap();
+        store(None);
 
         // A combination is never shared: set directly, a command keeps its own, and of two
         // scripts the first by name keeps it; so does a later run.
@@ -1343,7 +1368,7 @@ pub(crate) mod tests {
             "high_contrast": true, "reduce_motion": true, "version": PREFS_VERSION,
         });
         // (More than one `json!` takes at once.)
-        let recording = json!({"punch": true, "smooth_scroll": true, "input_channel": 2, "input_stereo": false, "mono_files": false, "record_offset_ms": 3.5, "monitor_track": 4});
+        let recording = json!({"punch": true, "smooth_scroll": true, "remember_start": true, "input_channel": 2, "input_stereo": false, "mono_files": false, "record_offset_ms": 3.5, "monitor_track": 4});
         let sync = json!({"midi_clock_in": true, "midi_timecode": true, "timecode_fps": 30});
         let installed = json!({"plugin_folders": [], "favorite_installed": ["clap:c:/p/keys.clap:keys"], "hidden_installed": []});
         for more in [recording, sync, installed, json!({"always_piano_roll": true})] {
@@ -1352,7 +1377,7 @@ pub(crate) mod tests {
         assert_eq!(s.execute("options.set", &wanted).unwrap(), wanted);
         assert_eq!(s.execute("options.get", &json!({})).unwrap(), wanted);
         assert!(s.metronome && !s.typing_keyboard && s.record_audio && s.view.theme == Theme::Light && s.with_renderer(|r| r.metronome));
-        assert!(s.record.precount && s.record.step_edit && !s.record.blend_notes && !s.record.auto_scroll && s.record.smooth_scroll);
+        assert!(s.record.precount && s.record.step_edit && !s.record.blend_notes && !s.record.auto_scroll && s.record.smooth_scroll && s.record.remember_start);
         assert!(!s.can_undo() && !s.dirty, "preferences are not project edits");
         store(None);
         let mut next = Session::default();

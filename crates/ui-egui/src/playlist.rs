@@ -1925,6 +1925,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             if item(ui, "properties", "Properties and LFO…", true) {
                 action = Some(("automation.props", json!({"automation": index})));
             }
+            if item(ui, "mergeAutomation", "Merge selected clips", group.len() > 1) {
+                action = Some(("playlist.mergeAutomation", json!({"clips": group, "inSight": true})));
+            }
         }
         ui.separator();
         if item(ui, "selectSource", "Select all of this source", true) {

@@ -84,7 +84,7 @@ fn journey_9_a_drum_kit_from_samples() {
         let sound = listen(rig, seconds);
         rig.frames(24);
         assert!(done.try_recv().unwrap()["ok"] == true && rig.app().held.is_empty());
-        assert!(held.len() == 1 && (held[0].0, held[0].1) == (dp::key_of(pad), kit), "{held:?}");
+        assert!(held.len() == 1 && (held[0].0, held[0].1.index(&rig.app().session.project)) == (dp::key_of(pad), Some(kit)), "{held:?}");
         (held[0].3.unwrap(), sound)
     };
     let (hard, loud) = strike(&mut rig, 1, 0.95, 0.3);
