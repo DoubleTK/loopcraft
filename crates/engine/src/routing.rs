@@ -1073,6 +1073,58 @@ mod tests {
     }
 
     #[test]
+    fn a_track_holds_25_effects_that_save_reopen_and_all_play() {
+        use loopcraft_audio::{PlayMode, render_offline};
+        assert_eq!(MAX_EFFECTS, 25);
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let at = s.project.channels[0].insert;
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 0}));
+        run(&mut s, "playlist.addClip", json!({"track": 2, "start": 0}));
+        let peak = |s: &Session| render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Song, 0.2).peak();
+        let dry = peak(&s);
+        // Ten, an eleventh past the old limit, then pasted copies up to the last slot.
+        for kind in ["reverb", "delay", "filter", "chorus", "eq", "compressor", "distortion", "phaser", "flanger", "tremolo", "bitcrusher"] {
+            run(&mut s, "mixer.addEffect", json!({"insert": at, "kind": kind}));
+        }
+        for slot in 0..11 {
+            run(&mut s, "mixer.effect", json!({"insert": at, "slot": slot, "enabled": false}));
+        }
+        run(&mut s, "mixer.copyEffect", json!({"insert": at, "slot": 10}));
+        for _ in 11..MAX_EFFECTS - 1 {
+            run(&mut s, "mixer.pasteEffect", json!({"insert": at}));
+        }
+        run(&mut s, "mixer.addEffect", json!({"insert": at, "kind": "widener"}));
+        let last = MAX_EFFECTS - 1;
+        run(&mut s, "mixer.effect", json!({"insert": at, "slot": last, "param": "gain", "value": -24.0, "mix": 0.9}));
+        // The last effect plays: it takes the track down by its gain.
+        let wet = peak(&s);
+        assert!(wet > 0.0 && wet < dry * 0.25, "{wet} of {dry}");
+        // A 26th is refused, by any way in, and the chain stays as it was.
+        let full = s.project.mixer[at].effects.clone();
+        assert_eq!((full.len(), full[last].plugin.kind.id(), full[last].mix), (MAX_EFFECTS, "widener", 0.9));
+        for (id, p) in [("mixer.addEffect", json!({"insert": at, "kind": "reverb"})), ("mixer.pasteEffect", json!({"insert": at}))] {
+            assert!(s.execute(id, &p).is_err(), "{id}");
+            assert_eq!(s.project.mixer[at].effects, full);
+        }
+
+        // The project and a saved track state both bring all 25 back, in order and as they were set.
+        let dir = std::env::temp_dir().join(format!("loopcraft-full-rack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = run(&mut s, "file.save", json!({"path": dir.join("full").to_str().unwrap()}))["path"].clone();
+        let state = run(&mut s, "mixer.saveState", json!({"insert": at, "path": dir.join("full").to_str().unwrap()}))["path"].clone();
+        let mut opened = Session::default();
+        run(&mut opened, "file.open", json!({"path": project}));
+        assert_eq!(opened.project.mixer[at].effects, full);
+        assert!(peak(&opened) < dry * 0.25);
+        opened.insert = 5;
+        assert_eq!(run(&mut opened, "mixer.loadState", json!({"path": state}))["effects"], json!(MAX_EFFECTS));
+        let kinds = |effects: &[EffectSlot]| effects.iter().map(|fx| (fx.plugin.clone(), fx.mix, fx.enabled)).collect::<Vec<_>>();
+        assert_eq!(kinds(&opened.project.mixer[5].effects), kinds(&full));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_curve_on_an_installed_plugins_parameter_follows_its_plugin_and_goes_with_it() {
         use loopcraft_project::Hosted;
         let mut s = Session::default();
