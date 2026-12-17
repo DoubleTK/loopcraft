@@ -105,7 +105,7 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         addressed!(
-            ", grid? (ticks, default 24; notes longer than it become repeated notes this far apart), gate? (0–1 of each piece that sounds, default 1), align? (note: cuts a grid step apart from each note's start, the default; score: cuts on the score's grid lines)"
+            ", grid? (ticks, default 24: how far apart the cuts are; a note the cuts cross becomes repeated notes), gate? (0–1 of each piece that sounds, default 1), align? (note: cuts a grid step apart from each note's start, the default; score: cuts on the score's grid lines)"
         ),
         chop,
     ),
@@ -671,16 +671,22 @@ fn chop(s: &mut Session, p: &Value) -> Result<Value> {
         let end = whole.start.saturating_add(whole.len);
         // The first cut: a grid line of the score, or a grid step past the note's own start.
         let first = if score { (whole.start / grid).saturating_add(1).saturating_mul(grid) } else { whole.start.saturating_add(grid) };
-        if first >= end {
+        // Only cuts a note may start at count; past the last one the final piece keeps the rest.
+        let cuts_end = end.min(TICK_END + 1);
+        if first >= cuts_end {
             continue;
         }
-        let pieces = (end - first).div_ceil(grid) + 1;
+        let pieces = (cuts_end - first).div_ceil(grid) + 1;
         if (notes.len() - from).saturating_add(pieces as usize) > MAX_NEW {
             return Err(bad(format!("'grid' {grid} would make more than {MAX_NEW} notes; use a coarser grid")));
         }
-        let bound = |nth: u32| if nth == 0 { whole.start } else { first.saturating_add((nth - 1) * grid).min(end) };
+        let bound = |nth: u32| match nth {
+            0 => whole.start,
+            _ if nth == pieces => end,
+            _ => first + (nth - 1) * grid,
+        };
         // The first piece is the note itself, so it keeps its place among the others.
-        let piece = |nth: u32| Note { start: bound(nth).min(loopcraft_project::MAX_TICK), len: sounding(bound(nth + 1) - bound(nth)), ..whole.clone() };
+        let piece = |nth: u32| Note { start: bound(nth), len: sounding(bound(nth + 1) - bound(nth)), ..whole.clone() };
         if let Some(n) = notes.get_mut(i) {
             *n = piece(0);
         }
@@ -1644,6 +1650,16 @@ mod tests {
         assert_eq!(run(&mut s, "note.chop", json!({"align": "score"}))["indexes"], json!([2]));
         assert_eq!(notes(&s), [(20, 4, 60), (0, 24, 62), (24, 6, 60)]);
         assert!(matches!(s.execute("note.chop", &json!({"align": "bar"})), Err(Error::BadParam(_))));
+        // Cuts past the last tick a note may start at are left out; the last piece keeps the rest.
+        let last = loopcraft_project::MAX_TICK;
+        for align in ["score", "note"] {
+            let mut s = session(&[(last - 1, 20, 60)]);
+            run(&mut s, "note.chop", json!({"align": align}));
+            assert_eq!(notes(&s), [(last - 1, 20, 60)], "{align}");
+        }
+        let mut s = session(&[(last - 30, 60, 60)]);
+        run(&mut s, "note.chop", json!({"align": "score"}));
+        assert_eq!(notes(&s), [(last - 30, 23, 60), (last - 7, 37, 60)]);
     }
 
     #[test]
