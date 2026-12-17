@@ -10,9 +10,11 @@
 //! bends the fade), one on its gain line, Shift+drag on its end to stretch it and Ctrl+Alt+drag
 //! inside it to slide what it plays under it. Two that are crossed over show an X where they overlap.
 
+use std::collections::BTreeMap;
+
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use loopcraft_engine::{Held, PLAYLIST_GRID, prefs};
-use loopcraft_project::{CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track, TrackGroup};
+use loopcraft_project::{Bars, CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track, TrackGroup};
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
@@ -57,6 +59,8 @@ const BEND: f32 = 6.0;
 const FADE_STEPS: usize = 12;
 /// The most clips the paint tool lays down in one frame, however far the pointer jumped.
 const PAINT_BURST: usize = 64;
+/// The most grid lines step drawing crosses in one frame, however far the pointer jumped.
+const STEP_BURST: usize = 512;
 
 pub(crate) use crate::widgets::Tool;
 
@@ -83,6 +87,9 @@ enum Drag {
     Slip { clip: usize, grab: f32, offset: u32 },
     /// Dragging a point of an automation clip, or the handle that bends the stretch after one.
     Curve { clip: usize, automation: usize, hit: autocurve::Hit },
+    /// Step drawing through an automation clip's curve: where the pointer was last (a song tick
+    /// and a level), and whether each level holds until the next point (Shift as it went down).
+    Step { clip: usize, automation: usize, hold: bool, tick: f32, level: f32 },
     /// Rubber-band selection from this corner.
     Band { origin: Pos2 },
     /// Clips `step` ticks apart from the tick `origin`, laid wherever the pointer goes; `last` is
@@ -96,6 +103,8 @@ pub(crate) struct View {
     pub scroll: f32,
     pub scroll_y: f32,
     drag: Option<Drag>,
+    /// The levels a step drawing has written so far, by the curve's own ticks.
+    stroke: BTreeMap<u32, f32>,
     /// A drag deleting the clips it crosses: the delete tool's, or the right button's with any tool.
     sweep: widgets::Sweep,
     /// The automation clip a click on the grid places, instead of the selected pattern.
@@ -136,6 +145,7 @@ impl Default for View {
             scroll: 0.0,
             scroll_y: 0.0,
             drag: None,
+            stroke: BTreeMap::new(),
             sweep: widgets::Sweep::default(),
             source: None,
             selected: Vec::new(),
@@ -310,6 +320,49 @@ fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve) ->
     let steps = if shape == FadeCurve::Linear { 1 } else { FADE_STEPS };
     let at = |step: usize| step as f32 / steps as f32;
     (0..=steps).map(|step| pos2(corner + reach * at(step), floor + (top - floor) * shape.level(f64::from(at(step))) as f32)).collect()
+}
+
+/// The grid lines a pointer going from song tick `from` to `to` crosses, in the order it meets
+/// them: past `from`, as far as `to` and that one too.
+fn crossed(bars: &Bars, cell: impl Fn(&Section) -> u32, from: f32, to: f32) -> Vec<u32> {
+    let mut lines = Vec::new();
+    if to > from {
+        let mut line = bars.grid_lines(from as u32, &cell).1;
+        while line as f32 <= to && lines.len() < STEP_BURST {
+            lines.push(line);
+            let next = bars.grid_lines(line, &cell).1;
+            if next <= line {
+                break;
+            }
+            line = next;
+        }
+    } else {
+        let mut at = from.ceil() as u32;
+        while at > 0 && lines.len() < STEP_BURST {
+            let line = bars.grid_lines(at - 1, &cell).0;
+            if (line as f32) < to {
+                break;
+            }
+            lines.push(line);
+            at = line;
+        }
+    }
+    lines
+}
+
+/// What a step drawing writes: a point at each level, or with `hold`, each level held until the
+/// next point and jumped from there (two points on the tick).
+fn stroke_points(stroke: &BTreeMap<u32, f32>, hold: bool) -> Vec<[f64; 2]> {
+    let mut held = None;
+    let mut points = Vec::new();
+    for (tick, level) in stroke {
+        if let Some(was) = held.filter(|_| hold) {
+            points.push([f64::from(*tick), f64::from(was)]);
+        }
+        points.push([f64::from(*tick), f64::from(*level)]);
+        held = Some(*level);
+    }
+    points
 }
 
 /// What `playlist.crossfade` is asked to cross over: one clip with its neighbours, or several with each other.
@@ -719,15 +772,24 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             lane_on,
         ),
     ];
-    let keys = captioned.len() as f32;
-    for (n, (id, caption, label, command, on)) in captioned.into_iter().enumerate() {
-        let key = Rect::from_min_size(key_at(TOOLS.len() as f32 + 1.6).min + vec2(33.0 * n as f32, 0.0), vec2(31.0, 21.0));
-        let key = place(key);
-        let resp = widgets::strip_button(app, ui, &p, id, key, None, on, &widgets::shortcut_hint(label, command));
+    // The captioned keys, then the switch of step drawing (view state, as the tool is).
+    let keys = captioned.len() as f32 + 1.0;
+    let mut captioned_key = |app: &mut LoopcraftApp, ui: &mut Ui, n: usize, id: &str, caption: &str, on: bool, hint: &str| {
+        let key = place(Rect::from_min_size(key_at(TOOLS.len() as f32 + 1.6).min + vec2(33.0 * n as f32, 0.0), vec2(31.0, 21.0)));
+        let resp = widgets::strip_button(app, ui, &p, id, key, None, on, hint);
         p.text(key.center(), Align2::CENTER_CENTER, caption, font(10.5), if on { t::TEXT_DARK() } else { t::TEXT_DIM() });
-        if resp.clicked() {
+        resp.clicked()
+    };
+    for (n, (id, caption, label, command, on)) in captioned.into_iter().enumerate() {
+        if captioned_key(app, ui, n, id, caption, on, &widgets::shortcut_hint(label, command)) {
             app.exec(command, json!({"clips": app.playlist.selected, "inSight": true}));
         }
+    }
+    let step_draw = app.session.view.arrange.step_draw;
+    let hint =
+        "Step drawing: the pencil's drag through an automation clip writes a point on each grid line it crosses; with Shift, levels that hold until the next";
+    if captioned_key(app, ui, keys as usize - 1, "playlist.stepDraw", "STEP", step_draw, hint) {
+        app.session.view.arrange.step_draw = !step_draw;
     }
     let arrangement = Rect::from_min_size(key_at(TOOLS.len() as f32 + 1.6).min + vec2(33.0 * keys + 6.0, 0.0), vec2(44.0, 21.0));
     let key = Rect::from_min_size(arrangement.right_top() + vec2(6.0, 0.0), vec2(84.0, 21.0));
@@ -1468,7 +1530,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let clip_at = |pos: Pos2| project.clips.iter().enumerate().rev().find(|(_, c)| shown(c) && clip_rect(c).contains(pos)).map(|(i, c)| (i, clip_rect(c), c));
     // An automation clip is drawn in, not moved about: under the pencil the hint says how.
     if tool == Tool::Draw && resp.hover_pos().and_then(clip_at).is_some_and(|(.., clip)| matches!(clip.source, ClipSource::Automation { .. })) {
-        app.hint = "Automation clip: click to add a point, drag a point, drag the middle of a stretch to bend it. Right-click a point for its menu; double-click opens the curve's editor".into();
+        app.hint = if app.session.view.arrange.step_draw {
+            "Automation clip: drag across the curve to write a point on each grid line (Shift: levels that hold), drag a point or the middle of a stretch to bend it. Double-click opens the curve's editor"
+        } else {
+            "Automation clip: click to add a point, drag a point, drag the middle of a stretch to bend it. Right-click a point for its menu; double-click opens the curve's editor"
+        }
+        .into();
     }
     // Picking a clip picks the group it is in.
     let with_group = |clips: Vec<usize>| loopcraft_engine::workspace::grouped(&project, clips, true);
@@ -1482,8 +1549,19 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let pressed_at = ui.input(|i| i.pointer.press_origin()).filter(|_| !menu_open && resp.drag_started_by(PointerButton::Primary));
     if let Some(origin) = pressed_at {
         let point = point_at(origin).filter(|_| tool == Tool::Draw && !ctrl);
+        // Step drawing takes a drag that starts on an automation clip's curve, not its title bar or edges.
+        let step = clip_at(origin).filter(|_| tool == Tool::Draw && !ctrl && app.session.view.arrange.step_draw).and_then(|(clip, cr, c)| match c.source {
+            ClipSource::Automation { index } if edge_at(origin.x, cr).is_none() && origin.y > cr.top() + CLIP_TITLE => {
+                Some(Drag::Step { clip, automation: index, hold: shift, tick: tick_of(origin.x).max(0.0), level: curve_of(c, cr).level(origin.y) })
+            }
+            _ => None,
+        });
         app.playlist.drag = match (tool, clip_at(origin)) {
             _ if point.is_some() => point.map(|(clip, automation, hit)| Drag::Curve { clip, automation, hit }),
+            _ if step.is_some() => {
+                app.playlist.stroke.clear();
+                step
+            }
             (Tool::Paint, _) if !ctrl => {
                 // The whole run is one undo step.
                 app.playlist.selected.clear();
@@ -1531,6 +1609,22 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             Drag::Curve { clip, automation, hit } => {
                 if let Some(c) = project.clips.get(clip) {
                     autocurve::drag(app, &curve_of(c, clip_rect(c)), automation, hit, pos, 1, &key);
+                }
+            }
+            Drag::Step { clip, automation, hold, tick, level } => {
+                if let Some(c) = project.clips.get(clip) {
+                    // A point on each grid line crossed inside the clip, at the level the pointer's path had there.
+                    let (to, now) = (tick_of(pos.x).max(0.0), curve_of(c, clip_rect(c)).level(pos.y));
+                    let along = |line: u32| if to == tick { now } else { level + (now - level) * (line as f32 - tick) / (to - tick) };
+                    let inside: Vec<u32> = crossed(&bars, cell, tick, to).into_iter().filter(|line| (c.start..=c.end()).contains(line)).collect();
+                    for line in &inside {
+                        app.playlist.stroke.insert(line - c.start + c.offset, along(*line));
+                    }
+                    if !inside.is_empty() {
+                        // The whole stroke each time, under one key: it replaces what it spans, and is one undo step.
+                        app.exec("automation.draw", json!({"automation": automation, "points": stroke_points(&app.playlist.stroke, hold), "drag": key}));
+                    }
+                    app.playlist.drag = Some(Drag::Step { clip, automation, hold, tick: to, level: now });
                 }
             }
             Drag::Move { clip, grab } => {
@@ -2347,6 +2441,78 @@ mod tests {
         // No further than the curve's end, nor before its start.
         assert_eq!(slip(&mut rig, -4.0 * beat)[0], (0, 192, 192));
         assert_eq!(slip(&mut rig, 4.0 * beat), [(0, 192, 0), (768, 192, 0)]);
+    }
+
+    #[test]
+    fn step_drawing_crosses_the_grid_lines_either_way() {
+        let bars = Project::default().bars();
+        let beat = |_: &Section| 96;
+        assert_eq!(crossed(&bars, beat, 10.0, 300.0), [96, 192, 288]);
+        assert_eq!(crossed(&bars, beat, 300.0, 10.0), [288, 192, 96]);
+        // The line it starts on is behind it; the one it stops on is crossed.
+        assert_eq!(crossed(&bars, beat, 96.0, 192.0), [192]);
+        assert!(crossed(&bars, beat, 150.0, 150.0).is_empty());
+        let stroke = BTreeMap::from([(96, 0.25), (192, 0.5)]);
+        assert_eq!(stroke_points(&stroke, false), [[96.0, 0.25], [192.0, 0.5]]);
+        assert_eq!(stroke_points(&stroke, true), [[96.0, 0.25], [192.0, 0.25], [192.0, 0.5]]);
+    }
+
+    /// With step drawing on, the pencil dragged up through a trimmed automation clip writes a point
+    /// on each beat it crosses, where the curve has it; Shift makes them holds. Each stroke is one
+    /// undo step, and survives a save.
+    #[test]
+    fn step_drawing_writes_a_point_on_each_crossed_grid_line() {
+        use crate::rig::Rig;
+        use loopcraft_engine::views::Snap;
+        let dir = crate::rig::sandbox("playlist-step-draw");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("steps.loopproj");
+        let mut session = Session::default();
+        session.view.browser = false;
+        session.view.arrange.snap = Some(Snap::Beat);
+        // A flat two-bar curve, and the same curve again later with its first beat trimmed off.
+        let curve = json!({"target": {"type": "insert-volume", "insert": 1}, "place": true, "points": [[0, 0.0], [768, 0.0]]});
+        session.execute("automation.add", &curve).unwrap();
+        let track = session.project.clips[0].track;
+        session.execute("playlist.addClip", &json!({"automation": 0, "track": track, "start": 1632, "len": 672})).unwrap();
+        session.execute("playlist.setClip", &json!({"clip": 1, "offset": 96})).unwrap();
+        let mut rig = Rig::with(session, 0.1);
+        let clips = |rig: &Rig| rig.app().session.project.clips.iter().map(|c| (c.start, c.len, c.offset)).collect::<Vec<_>>();
+        let points = |rig: &Rig| rig.app().session.project.automation[0].points.iter().map(|p| (p.tick, p.value)).collect::<Vec<_>>();
+        let (placed, flat) = (clips(&rig), points(&rig));
+        assert_eq!(placed[1], (1632, 672, 96));
+        rig.click("playlist.stepDraw");
+        assert!(rig.app().session.view.arrange.step_draw);
+        // From half a beat in, at the foot, up to three and a half beats in, near the top.
+        let (clip, beat) = (rig.rect("playlist.clip1"), rig.app().playlist.px_per_tick * 96.0);
+        let stroke = |rig: &mut Rig, shift: bool| {
+            let (from, to) = ((clip.left() + 0.6 * beat, clip.bottom() - 5.0), (clip.left() + 3.6 * beat, clip.top() + CLIP_TITLE + 5.0));
+            rig.send("ui.drag", json!({"from": [from.0, from.1], "to": [to.0, to.1], "shift": shift}));
+            points(rig)
+        };
+        // Song beats 1728, 1824 and 1920 are the curve's 192, 288 and 384, rising.
+        let drawn = stroke(&mut rig, false);
+        assert_eq!(drawn.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 192, 288, 384, 768], "{drawn:?}");
+        assert!(0.0 < drawn[1].1 && drawn[1].1 < drawn[2].1 && drawn[2].1 < drawn[3].1, "{drawn:?}");
+        assert_eq!(clips(&rig), placed, "the clips stay where they were");
+        rig.run("edit.undo", json!({}));
+        assert_eq!(points(&rig), flat);
+        // With Shift each level holds until the next point, and jumps there.
+        let held = stroke(&mut rig, true);
+        assert_eq!(held.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 192, 288, 288, 384, 384, 768], "{held:?}");
+        assert!(held[1].1 == held[2].1 && held[3].1 == held[4].1 && held[2].1 < held[3].1 && held[4].1 < held[5].1, "{held:?}");
+        let level = |rig: &Rig, tick: f64| rig.app().session.project.automation[0].value_at(tick, 120.0);
+        assert_eq!((level(&rig, 240.0), level(&rig, 336.0)), (Some(held[1].1), Some(held[3].1)));
+        assert_eq!(clips(&rig), placed);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(points(&rig), flat);
+        rig.run("edit.redo", json!({}));
+        assert_eq!(points(&rig), held);
+        rig.run("file.save", json!({"path": path}));
+        rig.run("edit.undo", json!({}));
+        rig.run("file.open", json!({"path": path}));
+        assert_eq!(points(&rig), held);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An audio clip's own handles and drags, its keys, and the dialog its menu opens.
