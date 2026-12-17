@@ -1778,7 +1778,13 @@ impl LoopcraftApp {
                 let Some(ch) = self.session.project.channels.get(channel) else { return };
                 let held = self.session.live.hold_channel(ch.id);
                 self.exec("record.key", key(channel));
-                let start = (self.recording && (rolling || self.lead == LeadIn::Input)).then_some(tick);
+                // A key that started a song waiting for input opens the take now: it may come up
+                // before the next frame.
+                if self.lead == LeadIn::Input && self.session.with_renderer(|r| r.leading()) == LeadIn::None {
+                    self.lead = LeadIn::None;
+                    self.record_pass();
+                }
+                let start = (self.recording && (self.rolling() || self.lead == LeadIn::Input)).then_some(tick);
                 self.held.push((note, held, start, vel));
             }
             (false, Some(at)) => {
@@ -3856,24 +3862,82 @@ mod tests {
 
     #[test]
     fn recording_audio_alone_leaves_the_notes_under_the_playhead() {
-        for opens in [true, false] {
+        // An input that opens, one that does not, and none at all (the web) after a count-in.
+        for (input, precount) in [(Some(true), false), (Some(false), false), (None, true)] {
             let (app, dir) = app("audio-only");
-            let mut app = app.with_audio_recorder(Box::new(Input(opens, Default::default(), None)));
+            let mut app = match input {
+                Some(opens) => app.with_audio_recorder(Box::new(Input(opens, Default::default(), None))),
+                None => app,
+            };
             app.exec("note.add", json!({"key": 60, "start": 0}));
             app.exec("playlist.addClip", json!({"start": 0}));
             app.exec("options.blendNotes", json!({"on": false}));
+            app.exec("options.precount", json!({"on": precount}));
             app.exec("tools.recordAudio", json!({}));
-            advance(&mut app, 0);
-            app.record_audio();
-            assert_eq!(app.take.is_some(), opens);
-            advance(&mut app, 12000);
-            app.record_audio();
+            // Frame by frame, through any count-in bar and half a bar into the song.
+            for frames in [0, 48000, 48000, 48000] {
+                advance(&mut app, frames);
+                app.record_audio();
+            }
+            assert!(app.rolling() && app.session.live.recording_pass() && app.take.is_some() == (input == Some(true)), "{input:?}");
             app.exec("transport.stop", json!({}));
             advance(&mut app, 0);
             app.record_audio();
-            assert_eq!(notes(&app), [(0, 60, STEP)], "input opened: {opens}");
+            assert_eq!(notes(&app), [(0, 60, STEP)], "input: {input:?}");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn recording_automation_alone_leaves_the_notes_under_the_playhead() {
+        let (mut app, _) = app("automation-only");
+        app.exec("note.add", json!({"key": 60, "start": 0}));
+        app.exec("playlist.addClip", json!({"start": 0}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        for volume in [0.3, 0.9] {
+            advance(&mut app, 12000);
+            app.exec("channel.set", json!({"channel": 0, "volume": volume, "drag": "fader"}));
+        }
+        advance(&mut app, 12000);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert!(app.session.project.automation.first().is_some_and(|a| a.points.len() > 1), "the fader's moves are written");
+        assert_eq!(notes(&app), [(0, 60, STEP)]);
+    }
+
+    #[test]
+    fn a_short_note_that_starts_a_waiting_song_is_recorded_where_it_began() {
+        let (mut app, _) = app("start-on-input-short");
+        let bar = app.session.project.bar_ticks();
+        app.exec("pattern.length", json!({"bars": 1}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("options.startOnInput", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        assert_eq!(app.lead, LeadIn::Input);
+        // Down and up in the same poll of the MIDI input, before the next frame.
+        app.play(60, true, None);
+        app.play(60, false, None);
+        advance(&mut app, 12000);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(notes(&app), [(0, 60, STEP)]);
+        assert_eq!(app.session.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [2 * bar]);
+
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        app.exec("transport.play", json!({}));
+        let mut out = vec![0.0; 2 * 6000];
+        app.session.with_renderer(|r| r.render(&mut out));
+        assert!(out.iter().any(|s| s.abs() > 0.01), "it sounds where the song began");
     }
 
     /// Record armed, the option on, and the transport as given: one frame of the recording logic.

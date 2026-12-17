@@ -145,7 +145,7 @@ struct Pass {
     from: Tick,
     /// The pattern selected at the start of the take.
     pattern: Option<usize>,
-    /// The channel armed at the start, used until the take receives input.
+    /// The channel armed at the start of a pass over a pattern, used until the take receives input.
     channel: Option<u32>,
     played: BTreeSet<u32>,
     /// Number of notes already present on each channel when this lap began.
@@ -475,9 +475,9 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
     {
         s.last_drag = None;
         let song = flag(p, "song").unwrap_or(false).then(|| SongTake::new(&before, pattern, from));
-        // A song take while the audio input is recorded replaces notes only on the channels played.
-        let silent = !(song.is_some() && s.record_audio);
-        let channel = s.project.channels.get(index(p, "channel", s.channel)?).map(|ch| ch.id).filter(|_| silent);
+        // A take over the song replaces notes only on the channels played: one that plays none
+        // (recording audio or automation alone) leaves them as they are.
+        let channel = s.project.channels.get(index(p, "channel", s.channel)?).map(|ch| ch.id).filter(|_| song.is_none());
         *open = Some(Pass { from, pattern: Some(pattern), channel, played: BTreeSet::new(), old: note_counts(&before, pattern), before: None, song });
     }
     if p.get("key").is_some() {
