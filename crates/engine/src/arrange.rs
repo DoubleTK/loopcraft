@@ -650,7 +650,7 @@ pub(crate) fn clip_list(s: &Session, p: &Value) -> Result<Vec<usize>> {
 }
 
 /// The clips `clips` names, in order, without the rest of their groups.
-fn named_clips(s: &Session, p: &Value) -> Result<Vec<usize>> {
+pub(crate) fn named_clips(s: &Session, p: &Value) -> Result<Vec<usize>> {
     let list = p.get("clips").and_then(Value::as_array).filter(|l| !l.is_empty());
     let list = list.ok_or_else(|| Error::BadParam("'clips' (a list of clip indexes, at least one) is required".into()))?;
     let mut clips = list
