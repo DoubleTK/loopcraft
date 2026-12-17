@@ -2288,7 +2288,8 @@ impl LoopcraftApp {
         let lead = match self.lead {
             LeadIn::None => "",
             LeadIn::Count => "Counting in: recording starts after one bar",
-            LeadIn::Input => "Waiting for input: the first note or sound starts recording",
+            LeadIn::Input if self.recording => "Waiting for input: the first note or sound starts recording",
+            LeadIn::Input => "Waiting for input: the first note starts playback",
         };
         let (text, color) = if !self.status.is_empty() {
             (self.status.clone(), t::RECORD())
@@ -2434,7 +2435,7 @@ impl LoopcraftApp {
         if row.group(&p, "metronome") {
             for (id, glyph, label) in [
                 ("options.metronome", Icon::Metronome, "Metronome"),
-                ("options.startOnInput", Icon::Hourglass, "Start on input: recording waits for the first note or sound"),
+                ("options.startOnInput", Icon::Hourglass, "Start on input: Play waits for the first note (or, recording, a sound)"),
                 ("options.precount", Icon::Stopwatch, "Recording precount: a bar is counted in before recording"),
                 ("options.blendNotes", Icon::Blend, "Blend recorded notes: a new take adds to the notes already there"),
                 ("options.loopRecord", Icon::Loop, "Loop record: the pattern keeps looping while recording"),
@@ -3372,14 +3373,17 @@ mod tests {
 
     /// The audio device plays `frames`, and the next frame of the app begins: it sees the
     /// transport and Record as the session has them, and follows the recording pass.
-    fn advance(app: &mut LoopcraftApp, frames: usize) {
-        let (playing, tick, lead, movement) = app.session.with_renderer(|r| {
-            r.render(&mut vec![0.0; frames * 2]);
-            (r.playing, r.pos_ticks(), r.leading(), r.take_recording_move())
+    /// Renders `frames` and returns their peak.
+    fn advance(app: &mut LoopcraftApp, frames: usize) -> f32 {
+        let (playing, tick, lead, movement, peak) = app.session.with_renderer(|r| {
+            let mut out = vec![0.0; frames * 2];
+            r.render(&mut out);
+            (r.playing, r.pos_ticks(), r.leading(), r.take_recording_move(), out.iter().fold(0.0f32, |m, s| m.max(s.abs())))
         });
         app.recording_move = movement;
         (app.transport, app.lead, app.recording) = (Transport { playing, tick }, lead, app.session.live.armed);
         app.record_pass();
+        peak
     }
 
     /// (start, key, len) of the first channel's notes in the first pattern, in order.
@@ -3527,6 +3531,19 @@ mod tests {
     fn start_on_input_waits_for_the_first_note_or_sound() {
         let (mut app, dir) = app("start-on-input");
         app.exec("options.startOnInput", json!({}));
+
+        // Unarmed, the first note starts playback and sounds, and the pattern gains nothing.
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 48000);
+        assert!(app.transport.playing && app.transport.tick == 0.0 && app.lead == LeadIn::Input && !app.rolling(), "Play waits unarmed");
+        app.play(60, true, None);
+        let peak = advance(&mut app, 12000);
+        assert!(app.rolling() && app.transport.tick == 48.0 && peak > 0.0, "the note starts the song and sounds: {peak}");
+        app.play(60, false, None);
+        assert!(notes(&app).is_empty());
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+
         app.exec("transport.record", json!({}));
         app.exec("transport.play", json!({}));
         advance(&mut app, 48000);
@@ -3538,6 +3555,16 @@ mod tests {
         assert!(app.rolling() && app.transport.tick == 48.0);
         app.play(60, false, None);
         assert_eq!(notes(&app), [(0, 60, 48)]);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+
+        // Play and a tap whose press and release all arrive in one frame: the tap is recorded too.
+        assert!(!app.transport.playing);
+        app.exec("transport.play", json!({}));
+        app.play(62, true, None);
+        app.play(62, false, None);
+        advance(&mut app, 12000);
+        assert!(app.rolling() && notes(&app).iter().any(|n| n.0 == 0 && n.1 == 62), "{:?}", notes(&app));
         app.exec("transport.stop", json!({}));
         advance(&mut app, 0);
 
@@ -4017,6 +4044,8 @@ mod tests {
         assert_eq!(app.session.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [2 * bar]);
 
         app.exec("transport.record", json!({"on": false}));
+        // Unarmed, Start on input would hold Play again: the replay is to start at once.
+        app.exec("options.startOnInput", json!({"on": false}));
         app.exec("transport.seek", json!({"tick": 2 * bar}));
         app.exec("transport.play", json!({}));
         let mut out = vec![0.0; 2 * 6000];
