@@ -261,19 +261,24 @@ impl Placement {
     /// over a placement that still plays on past the boundary starts notes of its own.
     ///
     /// `moved` looks for a placement whose track has been renumbered (a track moved): it is
-    /// taken only where the piece before `clip` on `clip`'s track still sounds and ends at it.
+    /// taken only where the placement is gone from its old track index and the piece before
+    /// `clip` on `clip`'s track still sounds and ends at it.
     fn meets(&self, clip: &Clip, project: &Project, moved: bool) -> bool {
         if self.start >= clip.start || self.end < clip.start || moved == (clip.track == self.track) {
             return false;
         }
-        // Compared on the clip's track as it is now: moving the track renumbers both pieces.
-        let same = |c: &Clip| {
-            c.track == clip.track && c.start == self.start && c.source == clip.source && c.offset.checked_add(clip.start - self.start) == Some(clip.offset)
+        // The placement's piece starting where it did, on `track`.
+        let piece = |c: &Clip, track: usize| {
+            c.track == track && c.start == self.start && c.source == clip.source && c.offset.checked_add(clip.start - self.start) == Some(clip.offset)
         };
+        // Compared on the clip's track as it is now: moving the track renumbers both pieces.
+        let same = |c: &Clip| piece(c, clip.track);
         if project.clips.iter().any(|c| same(c) && c.end() > clip.start) {
             return false;
         }
-        !moved || project.clips.iter().any(|c| same(c) && c.end() == clip.start && !c.muted && project.track_audible(c.track))
+        !moved
+            || (!project.clips.iter().any(|c| piece(c, self.track))
+                && project.clips.iter().any(|c| same(c) && c.end() == clip.start && !c.muted && project.track_audible(c.track)))
     }
 }
 

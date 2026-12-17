@@ -1574,9 +1574,10 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
         // In song order, so each piece finds what the one before it played.
         spans.sort_by_key(|&(_, from, _, shift, _)| i64::from(from) + shift);
     }
-    // Where the last piece that played each written note ends, by (pattern, channel id, note,
-    // placement origin, track).
-    let mut playing: BTreeMap<(usize, u32, usize, i64, usize), u32> = BTreeMap::new();
+    // Where the last piece that played each written note ends and the song tick its note-off
+    // falls on, by (pattern, channel id, instrument id, note start, key (none for an arpeggio's
+    // chord), placement origin, track): as playback keys the voices it carries on.
+    let mut playing: BTreeMap<(usize, u32, u32, u32, Option<u8>, i64, usize), (u32, f64)> = BTreeMap::new();
     let score = only.is_some() && !expand;
     // A drum score carries piano-roll keys. Channel ten would make a kit interpret them as GM pieces.
     let midi_channels: Vec<u8> =
@@ -1594,7 +1595,8 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 continue;
             }
             let sounds = |n: &&Note| !n.muted && !n.slide;
-            for (i, n) in written.iter().enumerate() {
+            let grouped = live.settings.arp() != 0;
+            for n in written {
                 let at = if expand {
                     // The channel's time shift is in milliseconds: so many ticks at the tempo there.
                     let tempo = if song { tempo_at(project, (shift + i64::from(n.start)) as f64) } else { f64::from(project.tempo) };
@@ -1611,12 +1613,6 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 if !sounds(&n) {
                     r.lost(if n.muted { "muted notes" } else { "slide notes" }, 1);
                     continue;
-                }
-                if let Some(c) = clip.filter(|_| resumes) {
-                    let ended = playing.insert((index, *id, i, shift, c.track), c.end());
-                    if into > 0.0 && ended == Some(c.start) {
-                        continue;
-                    }
                 }
                 r.lost("note pans", usize::from(n.pan != 0.0));
                 r.lost("note fine pitches", usize::from(n.fine != 0.0));
@@ -1640,8 +1636,25 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                     // A chord is one arpeggio: its first note still held plays it, on each instrument.
                     // (A MIDI file has no note filter: the tones are their keys.)
                     let tone = |m: &Note| Tone::of(m.key);
-                    channel::written(&project.channels, ch, (written, n), into, &mut chord, tone, |index, instrument, chord, len| {
-                        channel::own(instrument, index, &played, chord, len, &mut events);
+                    channel::written(&project.channels, ch, (written, n), into, &mut chord, tone, |at_rack, instrument, chord, len| {
+                        let Some(c) = clip.filter(|_| resumes) else {
+                            channel::own(instrument, at_rack, &played, chord, len, &mut events);
+                            return;
+                        };
+                        // Each instrument carries on what it played in the piece just before, while that still sounds.
+                        let key = (index, *id, instrument.id, n.start, (!grouped).then_some(n.key), shift, c.track);
+                        let off = match playing.get(&key) {
+                            Some(&(end, off)) if into > 0.0 && end == c.start && off > f64::from(c.start) => off,
+                            _ => {
+                                let before = events.len();
+                                channel::own(instrument, at_rack, &played, chord, len, &mut events);
+                                if events.len() == before {
+                                    return;
+                                }
+                                shift as f64 + at + len
+                            }
+                        };
+                        playing.insert(key, (c.end(), off));
                     });
                 } else {
                     events.push(Event {

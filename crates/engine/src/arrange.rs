@@ -1197,6 +1197,26 @@ mod tests {
         run(&mut s, "playlist.sliceClip", json!({"clip": 1, "tick": PPQ}));
         run(&mut s, "playlist.muteClips", json!({"clips": [1], "muted": true}));
         let muted_left = render(&s);
+
+        // Unmuted after its missed onset, before the cut: the first clip is still on its track,
+        // so its voice stays with it and the right piece starts its own, as if never unmuted.
+        let beat = (loopcraft_audio::ticks_to_secs(&s.project, PPQ) * 8000.0) as usize;
+        let start = |s: &Session| {
+            let mut r = loopcraft_audio::Renderer::new(s.project.clone(), s.bank(), 8000.0);
+            r.mode = PlayMode::Song;
+            r.play();
+            r.render(&mut vec![0.0; 2 * (beat / 2)]);
+            r
+        };
+        let (mut kept, mut unmuted) = (start(&s), start(&s));
+        run(&mut s, "playlist.muteClips", json!({"clips": [1], "muted": false}));
+        unmuted.set_project(s.project.clone());
+        run(&mut s, "playlist.muteClips", json!({"clips": [1], "muted": true}));
+        let (mut expected, mut actual) = (vec![0.0; 3 * beat], vec![0.0; 3 * beat]);
+        kept.render(&mut expected);
+        unmuted.render(&mut actual);
+        assert!(actual == expected, "unmuting the left piece does not hand it the other track's voice");
+
         run(&mut s, "playlist.removeClip", json!({"clip": 1}));
         assert!(muted_left == render(&s), "a muted left piece is no left piece: the right one starts the rest of the note");
         assert!(muted_left != single, "the first track's voice is not taken over");
