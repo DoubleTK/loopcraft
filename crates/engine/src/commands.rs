@@ -238,10 +238,17 @@ pub const CORE: &[Command] = &[
         "Mixer track settings",
         "",
         "",
-        "insert?, name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), muted?, solo?, color?",
+        "insert?, inserts? (more tracks set alike, as one step), name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), muted?, solo?, color?",
         mixer_set,
     ),
-    cmd("mixer.select", "Select mixer track", "", "", "insert", mixer_select),
+    cmd(
+        "mixer.select",
+        "Select mixer track",
+        "",
+        "",
+        "insert, inserts? (tracks selected with it, whose faders move together; selecting one alone ends that)",
+        mixer_select,
+    ),
     cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id)", mixer_add_effect),
     cmd("mixer.removeEffect", "Remove effect", "", "", "insert?, slot", mixer_remove_effect),
     cmd(
@@ -953,26 +960,47 @@ fn playlist_track_height(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- mixer ----
 
-fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
-    let ins = insert_mut(s, p)?;
-    set_common(p, &mut ins.name, &mut ins.color, &mut ins.muted)?;
-    set_f32(p, "volume", &mut ins.volume, 0.0, 2.0);
-    set_f32(p, "pan", &mut ins.pan, -1.0, 1.0);
-    if let Some(solo) = flag(p, "solo") {
-        ins.solo = solo;
+/// The mixer tracks `p` names: `insert` (the selected one when omitted) and every one in
+/// `inserts`, ascending and each once. All of them must be there.
+fn insert_list(s: &Session, p: &Value) -> Result<Vec<usize>> {
+    let more = match p.get("inserts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(list)) => {
+            list.iter().map(whole).collect::<Option<_>>().ok_or_else(|| Error::BadParam("'inserts' must be mixer track indexes".into()))?
+        }
+        Some(_) => return Err(Error::BadParam("'inserts' must be a list of mixer track indexes".into())),
+    };
+    let mut list: Vec<usize> = more.into_iter().chain([index(p, "insert", s.insert)?]).collect();
+    list.sort_unstable();
+    list.dedup();
+    match list.iter().find(|i| **i >= s.project.mixer.len()) {
+        Some(&i) => Err(missing("mixer track", i)),
+        None => Ok(list),
     }
-    if let Some(invert) = flag(p, "invert") {
-        ins.invert = invert;
+}
+
+fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
+    // Several tracks in one command: the renderer takes them all at once, and undo restores them together.
+    for i in insert_list(s, p)? {
+        let ins = insert_mut(s, &json!({"insert": i}))?;
+        set_common(p, &mut ins.name, &mut ins.color, &mut ins.muted)?;
+        set_f32(p, "volume", &mut ins.volume, 0.0, 2.0);
+        set_f32(p, "pan", &mut ins.pan, -1.0, 1.0);
+        if let Some(solo) = flag(p, "solo") {
+            ins.solo = solo;
+        }
+        if let Some(invert) = flag(p, "invert") {
+            ins.invert = invert;
+        }
     }
     Ok(Value::Null)
 }
 
 fn mixer_select(s: &mut Session, p: &Value) -> Result<Value> {
     let i = need(p, "insert")? as usize;
-    if i >= s.project.mixer.len() {
-        return Err(missing("mixer track", i));
-    }
+    let list = insert_list(s, p)?;
     s.insert = i;
+    s.together = if list.len() > 1 { list } else { Vec::new() };
     Ok(Value::Null)
 }
 

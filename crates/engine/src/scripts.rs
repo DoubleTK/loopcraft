@@ -612,7 +612,7 @@ const SETTERS: &[&str] = &[
     "playlist.clipProps",
 ];
 /// The parameters that say what a command acts on.
-const TARGETS: &[&str] = &["channel", "channels", "insert", "slot", "param", "index", "clip", "clips", "automation", "pattern", "to"];
+const TARGETS: &[&str] = &["channel", "channels", "insert", "inserts", "slot", "param", "index", "clip", "clips", "automation", "pattern", "to"];
 
 /// Whether `id` with `params` makes the step recorded before it (`last`) one of the same drag.
 fn supersedes(last: &(String, Value), id: &str, params: &Value) -> bool {

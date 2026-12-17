@@ -17,7 +17,7 @@ From top to bottom of a strip:
 
 | Control | What it does |
 |---|---|
-| Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again. Double-click to rename it. Right-click for the track menu |
+| Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click) to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again, and so does moving, adding or deleting a mixer track. Double-click to rename it. Right-click for the track menu |
 | Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone |
 | Knob | Pan |
 | Readout | The highest peak since the last reset, in dB. It turns red once the track has gone over 0 dB. Click to reset |

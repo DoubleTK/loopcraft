@@ -334,6 +334,9 @@ pub struct Session {
     pub pattern: usize,
     pub channel: usize,
     pub insert: usize,
+    /// The mixer tracks selected together, whose faders move as one: see [`Session::inserts`].
+    /// Positions, so whatever renumbers the tracks ends it.
+    pub together: Vec<usize>,
     pub song_mode: bool,
     pub metronome: bool,
     /// The region (start, end) in ticks that song-mode playback loops over.
@@ -409,6 +412,7 @@ impl Session {
             pattern: 0,
             channel: 0,
             insert: 0,
+            together: Vec::new(),
             song_mode: false,
             metronome: false,
             loop_range: None,
@@ -625,13 +629,31 @@ impl Session {
         !self.redo.is_empty()
     }
 
+    /// The selected mixer tracks, ascending: those selected together while the selected insert is
+    /// one of them, else the selected insert alone.
+    pub fn inserts(&self) -> Vec<usize> {
+        if self.together.contains(&self.insert) { self.together.clone() } else { vec![self.insert] }
+    }
+
+    /// The mixer tracks went from `before` to the project now by the command (or the undo or redo
+    /// of the command) `label`: when they may have been renumbered, those selected together are
+    /// other tracks now, and the selection ends.
+    fn renumbered(&mut self, before: &Project, label: &str) {
+        let moved = COMMANDS.iter().any(|c| c.id == "mixer.moveInsert" && c.label == label);
+        if moved || before.mixer.len() != self.project.mixer.len() {
+            self.together.clear();
+        }
+    }
+
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some((p, label)) = from.pop() else { return false };
+        let before = self.project.clone();
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
         to.push((std::mem::replace(&mut self.project, p), label));
+        self.renumbered(&before, label);
         self.dirty = true;
         midiio::forget_places(self);
         true
@@ -656,6 +678,7 @@ impl Session {
         self.dirty = false;
         self.controllers.forget();
         (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, false, None);
+        self.together.clear();
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
@@ -693,6 +716,7 @@ impl Session {
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
             midiio::follow_channel(self);
+            self.renumbered(&before, cmd.label);
         }
         // A command that took the project to edit and left it as it was has changed nothing: no
         // undo step, no unsaved work. (The whole project is compared, but only after the copy the
@@ -754,7 +778,7 @@ impl Session {
         let Snapshot { playing, tick: pos, peaks, lanes, load, voices, .. } = heard;
         json!({
             "project": &*self.project,
-            "selection": {"pattern": self.pattern, "channel": self.channel, "insert": self.insert},
+            "selection": {"pattern": self.pattern, "channel": self.channel, "insert": self.insert, "inserts": self.inserts()},
             "transport": {"playing": playing, "tick": pos, "mode": if self.song_mode { "song" } else { "pattern" }, "loop": self.looped(pos).map(|(start, end)| json!({"start": start, "end": end})), "metronome": self.metronome, "typing_keyboard": self.typing_keyboard, "song_ticks": self.project.song_len(), "song_secs": loopcraft_audio::song_secs(&self.project, f64::from(self.project.song_len())), "pattern_ticks": self.project.pattern_len(self.pattern)},
             "options": self.options(),
             "controllers": &self.controllers,

@@ -129,6 +129,45 @@ fn a_command_that_changes_nothing_is_no_undo_step() {
 }
 
 #[test]
+fn mixer_tracks_selected_together_move_as_one_until_they_are_renumbered() {
+    let mut s = Session::default();
+    for insert in 1..=3 {
+        run(&mut s, "mixer.set", json!({"insert": insert, "volume": 0.5}));
+    }
+    let levels = |s: &Session| s.project.mixer[1..=3].iter().map(|ins| ins.volume).collect::<Vec<_>>();
+    run(&mut s, "mixer.select", json!({"insert": 3, "inserts": [1, 3]}));
+    assert_eq!(s.inserts(), [1, 3]);
+    let steps = s.history().0.len();
+    for volume in [0.4, 0.3] {
+        run(&mut s, "mixer.set", json!({"insert": 3, "inserts": [1, 3], "volume": volume, "drag": "fader"}));
+        // Playback takes each move whole: never one track moved and the other not yet.
+        let heard = s.with_renderer(|r| r.project());
+        assert_eq!(heard.mixer[1..=3].iter().map(|ins| ins.volume).collect::<Vec<_>>(), [volume, 0.5, volume]);
+    }
+    assert_eq!(s.history().0.len(), steps + 1, "the drag is one undo step");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(levels(&s), [0.5, 0.5, 0.5]);
+    assert!(s.execute("mixer.set", &json!({"inserts": [1, 99], "volume": 0.1})).is_err());
+    assert_eq!(levels(&s), [0.5, 0.5, 0.5], "a track that is not there sets none");
+
+    // Selecting one track alone ends it, whatever selects it.
+    run(&mut s, "mixer.select", json!({"insert": 1}));
+    assert_eq!(s.inserts(), [1]);
+    // The group is positions: a move ends it, and so does the undo of one made before it.
+    run(&mut s, "mixer.moveInsert", json!({"insert": 3, "to": 1}));
+    run(&mut s, "mixer.select", json!({"insert": 1, "inserts": [1, 3]}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.inserts(), [s.insert]);
+    run(&mut s, "mixer.select", json!({"insert": 1, "inserts": [1, 3]}));
+    run(&mut s, "mixer.addInsert", json!({}));
+    assert_eq!(s.inserts(), [s.insert]);
+    // Another edit leaves it be.
+    run(&mut s, "mixer.select", json!({"insert": 1, "inserts": [1, 3]}));
+    run(&mut s, "mixer.set", json!({"insert": 2, "name": "Bus"}));
+    assert_eq!(s.inserts(), [1, 3]);
+}
+
+#[test]
 fn undo_and_redo_keep_the_rack_selection_on_its_channels() {
     let mut s = Session::default();
     let added = run(&mut s, "channel.add", json!({"kind": "pluck"}));

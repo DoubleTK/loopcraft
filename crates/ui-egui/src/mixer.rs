@@ -57,9 +57,6 @@ pub struct State {
     shown: (usize, f32),
     /// The highest level each meter has shown since its readout was last clicked (linear gain).
     held: Vec<f32>,
-    /// The tracks selected together (Ctrl+click, Shift+click on a name plate), whose faders move
-    /// as one. It holds while the selected insert is one of them: selecting another ends it.
-    together: Vec<usize>,
     /// What is typed into the effect list of an empty slot.
     search: String,
 }
@@ -151,36 +148,25 @@ pub(crate) fn target_menu(app: &mut LoopcraftApp, ui: &Ui, id: &str, target: Val
 /// (The open effect editors see to themselves: `plugin::show_windows`.)
 fn renumbered(app: &mut LoopcraftApp) {
     app.mixer.held.clear();
-    app.mixer.together.clear();
 }
 
-/// The tracks selected together, while they still hold the selected insert; none otherwise.
-fn together(app: &LoopcraftApp) -> &[usize] {
-    let together = &app.mixer.together;
-    if together.contains(&app.session.insert) { together } else { &[] }
-}
-
-/// A click on strip `i`'s name plate: Ctrl+click adds it to the tracks selected together or takes
-/// it out, Shift+click selects the run from the selected insert to it, a plain click it alone.
+/// A click on strip `i`'s name plate: Ctrl+click (with Shift or without) adds it to the tracks
+/// selected together or takes it out, Shift+click selects the run from the selected insert to
+/// it, a plain click it alone.
 fn pick(app: &mut LoopcraftApp, i: usize, (ctrl, shift): (bool, bool)) {
-    let now = app.session.insert;
-    let was = match together(app) {
-        [] => vec![now],
-        many => many.to_vec(),
-    };
-    let picked: Vec<usize> = if shift {
-        (now.min(i)..=now.max(i)).collect()
-    } else if ctrl && was.contains(&i) {
+    let (now, was) = (app.session.insert, app.session.inserts());
+    let picked: Vec<usize> = if ctrl && was.contains(&i) {
         was.into_iter().filter(|t| *t != i).collect()
     } else if ctrl {
         was.into_iter().chain([i]).collect()
+    } else if shift {
+        (now.min(i)..=now.max(i)).collect()
     } else {
         vec![i]
     };
     // The track clicked is selected, unless the click took it out of the selection.
     let Some(&focus) = picked.contains(&i).then_some(&i).or(picked.last()) else { return };
-    app.exec("mixer.select", json!({"insert": focus}));
-    app.mixer.together = if picked.len() > 1 { picked } else { Vec::new() };
+    app.exec("mixer.select", json!({"insert": focus, "inserts": picked}));
 }
 
 /// The strips as a grid for the keyboard: a column a strip, a row a control (name, mute, pan,
@@ -258,10 +244,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
     let p = ui.painter().clone();
     let selected = app.session.insert == i;
     // The faders a drag on this one moves: the tracks selected together when it is one of them.
-    let moved = match together(app) {
-        many if many.contains(&i) => many.to_vec(),
-        _ => vec![i],
-    };
+    let moved = Some(app.session.inserts()).filter(|many| many.contains(&i)).unwrap_or_else(|| vec![i]);
     let id = |what: &str| format!("mixer.{i}.{what}");
     let base = if moved.len() > 1 || selected { t::MIXER_SELECTED() } else { t::MIXER() };
     p.rect_filled(rect.shrink2(vec2(0.5, 0.0)), 0.0, base);
@@ -417,11 +400,12 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         resp.interact_pointer_pos().filter(|_| resp.dragged()).map(|ptr| (travel.bottom() - 5.0 - ptr.y) / span)
     };
     if let Some(pos) = new {
-        // Every fader moved goes to the same level, under the one undo step of the drag.
-        let (key, volume) = (app.drag_key(&id("volume")), fader_to_gain(pos));
-        for insert in moved.into_iter().filter(|insert| *insert < project.mixer.len()) {
-            app.exec("mixer.set", json!({"insert": insert, "volume": volume, "drag": key}));
+        // Every fader moved goes to the same level at once, in one command.
+        let mut params = json!({"insert": i, "volume": fader_to_gain(pos), "drag": app.drag_key(&id("volume"))});
+        if moved.len() > 1 {
+            params["inserts"] = json!(moved);
         }
+        app.exec("mixer.set", params);
     }
 }
 
@@ -903,10 +887,12 @@ mod tests {
             drag(h, at, vec2(0.0, 25.0));
         };
 
+        let selected = |h: &Harness| (h.state().session.insert, h.state().session.inserts());
+
         // The first and third tracks selected, a drag on either fader takes both to one new level.
         click(&mut h, "mixer.1.select", Modifiers::NONE);
         click(&mut h, "mixer.3.select", Modifiers::COMMAND);
-        assert_eq!((h.state().session.insert, together(h.state())), (3, &[1, 3][..]));
+        assert_eq!(selected(&h), (3, vec![1, 3]));
         lower(&mut h, 1);
         let [first, middle, third] = levels(&h)[..] else { panic!() };
         assert!(first < 0.5 && first == third && middle == 0.5, "{first} {middle} {third}");
@@ -914,15 +900,24 @@ mod tests {
         run(&mut h, "edit.undo", json!({}));
         assert_eq!(levels(&h), [0.5, 0.5, 0.5]);
 
-        // Ctrl+click takes a track out again; Shift+click selects the run up to the one clicked.
+        // Ctrl+click takes a track out again; Shift+click selects the run up to the one clicked,
+        // and Ctrl+Shift+click one track more, as Ctrl+click does.
         click(&mut h, "mixer.3.select", Modifiers::COMMAND);
-        assert_eq!((h.state().session.insert, together(h.state())), (1, &[][..]));
+        assert_eq!(selected(&h), (1, vec![1]));
         click(&mut h, "mixer.3.select", Modifiers::SHIFT);
-        assert_eq!(together(h.state()), [1, 2, 3]);
+        assert_eq!(selected(&h), (3, vec![1, 2, 3]));
+        click(&mut h, "mixer.1.select", Modifiers::NONE);
+        click(&mut h, "mixer.3.select", Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(selected(&h), (3, vec![1, 3]));
 
-        // A plain click ends it: the fader moves its own track alone.
+        // Selecting one track elsewhere (the pickers send this) ends it, though it was one of them.
+        h.state_mut().exec("mixer.select", json!({"insert": 1}));
+        h.run_steps(3);
+        assert_eq!(selected(&h), (1, vec![1]));
+        // So does a plain click: the fader moves its own track alone.
+        click(&mut h, "mixer.3.select", Modifiers::COMMAND);
         click(&mut h, "mixer.3.select", Modifiers::NONE);
-        assert!(together(h.state()).is_empty());
+        assert_eq!(selected(&h), (3, vec![3]));
         lower(&mut h, 3);
         let [first, middle, third] = levels(&h)[..] else { panic!() };
         assert!(first == 0.5 && middle == 0.5 && third < 0.5, "{first} {middle} {third}");
