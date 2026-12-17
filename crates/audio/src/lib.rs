@@ -650,6 +650,10 @@ pub struct Renderer {
     clock: f64,
     /// What each channel last played, for portamento notes to glide in from ([`Struck`]).
     struck: Vec<Struck>,
+    /// Steps written where a key was struck live, which sound already and are still to come where
+    /// the playhead is going ([`Renderer::struck_live`]): the pattern, channel id, start and key of
+    /// each, and whether it waits for the playhead to wrap first.
+    live_strikes: Vec<(usize, u32, Tick, u8, bool)>,
     /// Where the time of a tick of the song is read off (as staged with the project: [`TempoMap`]).
     tempos: Arc<TempoMap>,
     /// The song's clock as the hosted plugins are told it: the seconds from the start of the song
@@ -707,6 +711,9 @@ impl Gate {
 
 /// Most touches kept for the next block; more are dropped.
 const MAX_TOUCHES: usize = 256;
+
+/// Most live strikes kept at once ([`Renderer::struck_live`]); more are not kept.
+const MAX_LIVE_STRIKES: usize = 64;
 
 /// Most notes of built-in instruments kept for the Envelope Controllers ([`Renderer::keep_gate`]):
 /// one a voice, and as many again that no voice plays any more but end in the block to come.
@@ -839,6 +846,7 @@ impl Renderer {
             clock: 0.0,
             // Room for the rack is made as the project is staged.
             struck: Vec::new(),
+            live_strikes: Vec::with_capacity(MAX_LIVE_STRIKES),
             // The map of the project it is made with, which staging it then keeps.
             tempos: Arc::new(TempoMap::of(&project)),
             secs: 0.0,
@@ -1192,6 +1200,28 @@ impl Renderer {
         }
     }
 
+    /// A step (a note no longer than [`STEP`]) was just written at `start` of `pattern` where a
+    /// key was struck live, at its tick `struck`, and the key sounds it already. When it plays
+    /// after that (swing and the channel's time offset included), the playhead's first arrival
+    /// there does not start it again; a seek or a wrap before then lets that go. A step rounded
+    /// past the end of the pattern into the next lap (`next_lap`) is waited for through the wrap.
+    pub fn struck_live(&mut self, pattern: usize, channel_id: u32, start: Tick, key: u8, struck: f64, next_lap: bool) {
+        let Some(ch) = self.project.channels.iter().find(|c| c.id == channel_id) else { return };
+        // As [`Renderer::trigger`] places it.
+        let swing = f64::from(self.project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
+        let ms = self.ticks_per_sample(self.block_tempo()) * f64::from(self.sample_rate) / 1000.0;
+        let onset = channel::start(ch, start, swing, ms);
+        // A playhead that has wrapped since the strike waits for no wrap: the step is ahead of it, or played.
+        let entry = match (next_lap, self.pos < struck) {
+            (true, false) => Some(true),
+            (true, true) => (onset >= self.pos).then_some(false),
+            (false, _) => (onset >= struck).then_some(false),
+        };
+        if let Some(waits) = entry.filter(|_| self.live_strikes.len() < MAX_LIVE_STRIKES) {
+            self.live_strikes.push((pattern, channel_id, start, key, waits));
+        }
+    }
+
     pub fn voice_count(&self) -> usize {
         self.voices.len()
     }
@@ -1331,6 +1361,8 @@ impl Renderer {
     }
 
     fn move_playhead(&mut self, from: f64, to: f64, wrapped: bool) {
+        // A live strike's step is only waited for where the playhead was going: past this wrap, for one rounded into the next lap.
+        self.live_strikes.retain_mut(|s| std::mem::replace(&mut s.4, false) && wrapped);
         if self.playing && self.recording && self.lead.is_some() {
             // Moved during the lead-in: the take begins where playback will.
             self.recording_start = Some(to);
@@ -1870,6 +1902,12 @@ impl Renderer {
                 }
                 let later = self.mix.defers.get(ch).is_some_and(|d| *d != NEVER);
                 for (index, n) in notes.iter().enumerate().filter(|(_, n)| plays(n)) {
+                    // The key struck live sounds it already.
+                    let struck = |s: &(usize, u32, Tick, u8, bool)| *s == (pattern, id, n.start, n.key, false) && n.len <= STEP;
+                    if let Some(at) = self.live_strikes.iter().position(struck) {
+                        self.live_strikes.swap_remove(at);
+                        continue;
+                    }
                     let into = into(n);
                     let at = delay(swung(n) + into + shift);
                     if n.slide {
@@ -3134,6 +3172,8 @@ mod tests_follow;
 mod tests_fuzz;
 #[cfg(test)]
 mod tests_hosted;
+#[cfg(test)]
+mod tests_live_strikes;
 #[cfg(test)]
 mod tests_markers;
 #[cfg(test)]

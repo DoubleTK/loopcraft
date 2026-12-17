@@ -166,8 +166,15 @@ pub const COMMANDS: &[Command] = &[
     cmd("step.pasteRow", "Paste steps", "", "", "channel?, pattern? (replaces the row's steps)", paste_row),
 ];
 
-fn is_step(n: &Note) -> bool {
+pub(crate) fn is_step(n: &Note) -> bool {
     n.len <= STEP
+}
+
+/// Where the note the rack edits as step `step` is in `notes`: the step in that cell, else the
+/// first note that starts in it.
+pub fn in_cell(notes: &[Note], step: u32) -> Option<usize> {
+    let cell = |n: &Note| n.start / STEP == step;
+    notes.iter().position(|n| cell(n) && is_step(n)).or_else(|| notes.iter().position(cell))
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -176,7 +183,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("'step' must be a whole number from 0 to 4096, not {step}")));
     }
     let step = step as u32;
-    let note = notes_mut(s, p)?.iter_mut().find(|n| n.start / STEP == step).ok_or_else(|| Error::NotFound(format!("step {step} has no note")))?;
+    let notes = notes_mut(s, p)?;
+    let note = in_cell(notes, step).and_then(|at| notes.get_mut(at)).ok_or_else(|| Error::NotFound(format!("step {step} has no note")))?;
     set_f32(p, "velocity", &mut note.vel, 0.0, 1.0);
     set_f32(p, "pan", &mut note.pan, -1.0, 1.0);
     if let Some(pitch) = num(p, "pitch") {

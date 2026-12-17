@@ -16,8 +16,9 @@ use loopcraft_project::{ClipSource, MAX_TICK, Note, Project, ROOT_KEY, STEP, Tic
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, free_track, index, no_history, num, pattern_mut, tick};
+use crate::commands::{Command, cmd, flag, free_track, index, no_history, notes_mut, num, pattern_mut, tick};
 use crate::recording::core;
+use crate::steps::is_step;
 use crate::{Error, Result, Session};
 
 const ON: &str = "on? (toggles when omitted)";
@@ -35,6 +36,7 @@ pub const COMMANDS: &[Command] = &[
         step_edit,
     ),
     cmd("options.loopRecord", "Loop record", "Options/Loop record", "", ON, |s, p| option(s, p, |o| &mut o.loop_record)),
+    cmd("options.recordSteps", "Record as steps", "Options/Record as steps", "", ON, |s, p| option(s, p, |o| &mut o.record_steps)),
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
     cmd("options.rememberStart", "Remember start position", "Options/Remember start position", "", ON, |s, p| option(s, p, |o| &mut o.remember_start)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
@@ -76,7 +78,7 @@ pub const COMMANDS: &[Command] = &[
         "Record notes",
         "",
         "",
-        "channel?, any of: from (the pass starts at this tick) + song? (the ticks are the song's), key + start + len? + vel? (a note played in it), to (it has got to this tick: with from, it wrapped or, with seek, was repositioned)",
+        "channel?, any of: from (the pass starts at this tick) + song? (the ticks are the song's), key + start + len? + vel? + live? (a note played in it; live: its key sounds it, so a step Record as steps makes of it does not start again as it is reached) + struck? (where the playhead was as it sounded, when not at start), to (it has got to this tick: with from, it wrapped or, with seek, was repositioned)",
         pass,
     ),
 ];
@@ -93,6 +95,9 @@ pub struct RecordOptions {
     pub blend_notes: bool,
     /// Recording goes on when the pattern wraps; off, it ends there.
     pub loop_record: bool,
+    /// A note recorded into the playing pattern is written as a step of the channel rack: on the
+    /// step nearest where its key went down, a step long however long it was held.
+    pub record_steps: bool,
     /// With Record armed and the song stopped, played notes are written at the step cursor.
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
@@ -120,6 +125,7 @@ impl Default for RecordOptions {
             start_on_input: false,
             blend_notes: true,
             loop_record: true,
+            record_steps: false,
             step_edit: false,
             auto_scroll: true,
             smooth_scroll: false,
@@ -167,6 +173,8 @@ struct Pass {
     played: BTreeSet<u32>,
     /// Number of notes already present on each channel when this lap began.
     old: BTreeMap<u32, usize>,
+    /// Steps Record as steps wrote for the next lap, last on each channel: new notes of that lap, not old ones.
+    ahead: BTreeMap<u32, usize>,
     /// The project before the take's first change: what cancelling goes back to.
     before: Option<Arc<Project>>,
     /// Playlist positions and pattern offsets used by a take over the song.
@@ -487,6 +495,9 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         if let Some(from) = from.filter(|_| s.record.loop_record || flag(p, "seek") == Some(true)) {
             pass.from = from;
             pass.old = note_counts(&s.project, pattern);
+            for (id, ahead) in std::mem::take(&mut pass.ahead) {
+                pass.old.entry(id).and_modify(|old| *old = old.saturating_sub(ahead));
+            }
             if let Some(song) = &mut pass.song
                 && from < song.targets[0].start
             {
@@ -507,7 +518,16 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         // A take over the song replaces notes only on the channels played: one that plays none
         // (recording audio or automation alone) leaves them as they are.
         let channel = s.project.channels.get(index(p, "channel", s.channel)?).map(|ch| ch.id).filter(|_| song.is_none());
-        *open = Some(Pass { from, pattern: Some(pattern), channel, played: BTreeSet::new(), old: note_counts(&before, pattern), before: None, song });
+        *open = Some(Pass {
+            from,
+            pattern: Some(pattern),
+            channel,
+            played: BTreeSet::new(),
+            old: note_counts(&before, pattern),
+            ahead: BTreeMap::new(),
+            before: None,
+            song,
+        });
     }
     if p.get("key").is_some() {
         let song = open.as_ref().and_then(|pass| pass.song.as_ref());
@@ -516,6 +536,17 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
             event["start"] = json!(target.at(start.max(target.start)));
             (target, limit)
         });
+        // Where in the pattern the key was struck (for a step queued for a song loop's next lap, where
+        // the playhead was as it was written), and over the song, what of the pattern the clip recorded
+        // through plays: only what playback reaches, from the loop's start to its end or the End marker.
+        let struck =
+            num(p, "struck").or(num(p, "start")).map(|at| target.map_or(at, |(t, _)| at.max(f64::from(t.start)) - f64::from(t.start) + f64::from(t.offset)));
+        let mut next_lap = false;
+        let (lap, until) = s.with_renderer(|r| r.song_recording_boundary()).unwrap_or((None, MAX_TICK));
+        let played = target.map(|(target, end)| (target.at(lap.unwrap_or(0).max(target.start)), target.at(end.min(until))));
+        if s.record.record_steps {
+            (event, next_lap) = as_step(s, &event, open.as_mut(), played)?;
+        }
         core(s, "note.add", &event)?;
         if let (Some((target, limit)), Some(note)) = (target, notes_of(s, &event).last()) {
             target.place(s, pattern, note.start, note.len, limit)?;
@@ -526,11 +557,51 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
             pass.channel = None;
             pass.played.insert(ch.id);
         }
+        // The key struck sounds the step already: the playhead reaching it does not start it again.
+        if s.record.record_steps
+            && flag(p, "live") == Some(true)
+            && let (Some(ch), Some(n), Some(struck)) = (s.project.channels.get(index(p, "channel", s.channel)?), notes_of(s, &event).last(), struck)
+        {
+            let (id, start, key) = (ch.id, n.start, n.key);
+            s.with_renderer(|r| r.struck_live(pattern, id, start, key, struck, next_lap));
+        }
     }
     if let Some(pass) = open.as_mut().filter(|_| !Arc::ptr_eq(&before, &s.project)) {
         pass.before.get_or_insert(before);
     }
     Ok(json!({"recording": open.is_some()}))
+}
+
+/// A played note as Record as steps writes it: moved to the step nearest where it began and a
+/// step long, in place of the step that cell had, so the rack shows one trigger there with the
+/// played key and velocity. Over the song it stays within `played`, what of the pattern the clip
+/// it records through plays (from its first step there; at its start when no step falls inside);
+/// over the pattern, past its end it is the first step, of the next lap (the `true` returned).
+fn as_step(s: &mut Session, event: &Value, pass: Option<&mut Pass>, played: Option<(Tick, Tick)>) -> Result<(Value, bool)> {
+    let mut note = event.clone();
+    let Some(start) = tick(event, "start") else { return Ok((note, false)) };
+    let nearest = start.saturating_add(STEP / 2) / STEP * STEP;
+    let (at, next_lap) = match played {
+        Some((from, to)) => (nearest.max(from.next_multiple_of(STEP)).min(to.saturating_sub(1) / STEP * STEP).max(from), false),
+        None if nearest < s.project.pattern_len(index(event, "pattern", s.pattern)?) => (nearest, false),
+        None => (0, true),
+    };
+    let id = s.project.channels.get(index(event, "channel", s.channel)?).map(|c| c.id);
+    let cell = |n: &Note| is_step(n) && n.start / STEP == at / STEP;
+    let notes = notes_mut(s, event)?;
+    // The notes there when the lap began, which Blend off replaces, are counted without the step replaced here,
+    // and the steps written for the next lap (the last ones) likewise, with this one if it is for the next lap.
+    if let Some((pass, id)) = pass.zip(id) {
+        if let Some(old) = pass.old.get_mut(&id) {
+            *old -= notes.iter().take(*old).filter(|n| cell(n)).count();
+        }
+        let ahead = pass.ahead.entry(id).or_default();
+        *ahead -= notes.iter().rev().take(*ahead).filter(|n| cell(n)).count();
+        *ahead += usize::from(next_lap);
+    }
+    notes.retain(|n| !cell(n));
+    (note["start"], note["len"]) = (json!(at), json!(STEP));
+    Ok((note, next_lap))
 }
 
 /// Stops, and takes back what the take in progress recorded: its notes by undoing its one step
@@ -607,6 +678,7 @@ impl Session {
             "options.blendNotes" => o.blend_notes,
             "options.stepEdit" => o.step_edit,
             "options.loopRecord" => o.loop_record,
+            "options.recordSteps" => o.record_steps,
             "options.autoScroll" => o.auto_scroll,
             "options.smoothScroll" => o.smooth_scroll,
             "options.recordAutomation" => o.record_automation,
@@ -836,6 +908,85 @@ mod tests {
         }
         take(&mut s, json!({"from": 0}));
         take(&mut s, json!({"to": 384}));
+    }
+
+    #[test]
+    fn record_as_steps_writes_a_held_key_as_one_editable_step() {
+        let mut s = armed(&[]);
+        assert_eq!(run(&mut s, "options.recordSteps", json!({}))["on"], true);
+        assert_eq!((s.checked("options.recordSteps"), &s.inspect()["options"]["record_steps"]), (Some(true), &json!(true)));
+        // A longer note already starts in the third step's cell: it stays, and is not what the rack edits there.
+        run(&mut s, "note.add", json!({"start": 2 * STEP, "len": 4 * STEP, "key": 70, "vel": 0.9}));
+        // A key struck just before the third step and held through the sixth.
+        take(&mut s, json!({"from": 0}));
+        take(&mut s, json!({"key": 40, "start": 2 * STEP - 3, "len": 6 * STEP - (2 * STEP - 3), "vel": 0.4}));
+        // Struck again on that step, it takes the place of the step; just before the pattern ends, it is the first step.
+        take(&mut s, json!({"key": 41, "start": 3 * STEP + 11, "len": STEP * 3, "vel": 0.6}));
+        take(&mut s, json!({"key": 42, "start": 3 * STEP + 2, "len": STEP * 3, "vel": 0.9}));
+        take(&mut s, json!({"key": 43, "start": 384 - 5, "len": 48}));
+        take(&mut s, json!({"to": 384}));
+        assert_eq!(notes(&s), [(0, 43, STEP), (2 * STEP, 40, STEP), (2 * STEP, 70, 4 * STEP), (3 * STEP, 42, STEP)]);
+        let note = notes_of(&s, &json!({})).iter().find(|n| n.key == 40).cloned().unwrap();
+        assert_eq!(note.vel, 0.4);
+
+        // A step like any other: the graph editor edits it, and the edit is in the saved file.
+        run(&mut s, "step.set", json!({"step": 2, "velocity": 0.25, "pitch": -12}));
+        let dir = std::env::temp_dir().join(format!("loopcraft-record-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = run(&mut s, "file.save", json!({"path": dir.join("steps").to_str().unwrap()}))["path"].as_str().unwrap().to_string();
+        run(&mut s, "file.new", json!({}));
+        run(&mut s, "file.open", json!({"path": path}));
+        let mut cell: Vec<_> = notes_of(&s, &json!({})).iter().filter(|n| n.start == 2 * STEP).map(|n| (n.key, n.vel, n.len)).collect();
+        cell.sort_by_key(|n| n.0);
+        assert_eq!(cell, [(ROOT_KEY - 12, 0.25, STEP), (70, 0.9, 4 * STEP)], "only the recorded step changed");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Off, a held key is as long as it was held.
+        run(&mut s, "options.recordSteps", json!({"on": false}));
+        take(&mut s, json!({"key": 50, "start": 300, "len": 72}));
+        assert!(notes(&s).contains(&(300, 50, 72)));
+    }
+
+    #[test]
+    fn record_as_steps_with_blend_off_and_over_the_song() {
+        // Blend off: the step a strike replaced is no longer one of the lap's old notes, so the
+        // strike itself is kept when the lap closes.
+        let mut s = armed(&[(2 * STEP, 60), (200, 70)]);
+        run(&mut s, "options.recordSteps", json!({"on": true}));
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        take(&mut s, json!({"from": 0}));
+        take(&mut s, json!({"key": 40, "start": 2 * STEP - 2, "len": 96}));
+        take(&mut s, json!({"to": 384}));
+        assert_eq!(notes(&s), [(2 * STEP, 40, STEP)]);
+        run(&mut s, "edit.undo", json!({}));
+        // Struck (twice) just before the pattern ends, the first step is a note of the next lap: a
+        // stop early in that lap keeps it, while the lap before replaced what it passed over.
+        take(&mut s, json!({"from": 0}));
+        take(&mut s, json!({"key": 42, "start": 380}));
+        take(&mut s, json!({"key": 43, "start": 382}));
+        take(&mut s, json!({"to": 384, "from": 0}));
+        take(&mut s, json!({"to": 6}));
+        assert_eq!(notes(&s), [(0, 43, STEP)]);
+        run(&mut s, "edit.undo", json!({}));
+
+        // Over the song, the strike is a step where the clip plays the pattern.
+        let bar = s.project.bar_ticks();
+        take(&mut s, json!({"from": 2 * bar, "song": true}));
+        take(&mut s, json!({"key": 41, "start": 2 * bar + 3 * STEP + 10, "len": 96}));
+        take(&mut s, json!({"to": 3 * bar}));
+        assert!(notes(&s).contains(&(3 * STEP, 41, STEP)), "{:?}", notes(&s));
+
+        // A clip that plays the pattern from its sixth tick: a strike where it begins is the first
+        // step it plays, and the step at 0, which it does not play, stays.
+        let mut s = armed(&[(0, 60)]);
+        run(&mut s, "options.recordSteps", json!({"on": true}));
+        run(&mut s, "playlist.addClip", json!({"start": 2 * bar, "len": bar}));
+        s.edit().clips[0].offset = 6;
+        take(&mut s, json!({"from": 2 * bar, "song": true}));
+        take(&mut s, json!({"key": 41, "start": 2 * bar, "len": 96}));
+        take(&mut s, json!({"to": 3 * bar}));
+        assert_eq!(notes(&s), [(0, 60, STEP), (STEP, 41, STEP)]);
+        assert_eq!(playback(&s), [(2 * bar + STEP - 6, 41)], "replayed, the strike sounds");
     }
 
     #[test]
