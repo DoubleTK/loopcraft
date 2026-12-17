@@ -1778,14 +1778,17 @@ impl LoopcraftApp {
                 let Some(ch) = self.session.project.channels.get(channel) else { return };
                 let held = self.session.live.hold_channel(ch.id);
                 self.exec("record.key", key(channel));
-                // A key that started a song waiting for input opens the take now: it may come up
-                // before the next frame.
-                if self.lead == LeadIn::Input && self.session.with_renderer(|r| r.leading()) == LeadIn::None {
-                    self.lead = LeadIn::None;
-                    self.record_pass();
+                // Playback that started in this frame's input (this key ending a wait for input, an
+                // external clock's Start or Continue, Space) opens the take now, for this note.
+                if self.recording && !self.rolling() {
+                    let (playing, at, lead) = self.session.with_renderer(|r| (r.playing, r.pos_ticks(), r.leading()));
+                    if playing && lead == LeadIn::None {
+                        (self.transport, self.lead) = (Transport { playing, tick: at }, lead);
+                        self.record_pass();
+                    }
                 }
                 // Only into an open take: not one a wrap ended earlier this frame (Loop record off).
-                let start = (self.recording && self.rolling() && self.session.live.recording_pass()).then_some(tick);
+                let start = (self.recording && self.rolling() && self.session.live.recording_pass()).then_some(self.transport.tick);
                 self.held.push((note, held, start, vel));
             }
             (false, Some(at)) => {
@@ -3940,6 +3943,58 @@ mod tests {
         let mut out = vec![0.0; 2 * 6000];
         app.session.with_renderer(|r| r.render(&mut out));
         assert!(out.iter().any(|s| s.abs() > 0.01), "it sounds where the song began");
+    }
+
+    /// A MIDI input that hands over everything the test queued in one poll, sync messages too.
+    struct Queued(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>);
+
+    impl midi::MidiInputHost for Queued {
+        fn ports(&self) -> Vec<String> {
+            vec!["In".into()]
+        }
+
+        fn open(&mut self, _: &std::collections::BTreeSet<String>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<(Arc<str>, midi::MidiEvent)> {
+            self.0.borrow_mut().drain(..).filter_map(|m| Some((Arc::from("In"), midi::MidiEvent::parse_at(&m, 0)?))).collect()
+        }
+    }
+
+    #[test]
+    fn a_note_in_the_poll_that_starts_the_song_is_recorded() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (app, _) = app("clock-continue");
+        let mut app = app.with_midi_input(Box::new(Queued(queued.clone())));
+        let bar = app.session.project.bar_ticks();
+        app.exec("pattern.length", json!({"bars": 1}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.midiClockIn", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        advance(&mut app, 0);
+        let before = app.session.project.clone();
+        // Continue and the first key arrive together, before any frame has seen the song playing.
+        queued.borrow_mut().extend([vec![0xFB], vec![0x90, 60, 100]]);
+        app.midi_input();
+        advance(&mut app, 12000);
+        queued.borrow_mut().push(vec![0x80, 60, 0]);
+        app.midi_input();
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert_eq!(notes(&app), [(0, 60, 2 * STEP)]);
+        assert_eq!(app.session.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [2 * bar]);
+
+        app.exec("transport.record", json!({"on": false}));
+        app.exec("transport.seek", json!({"tick": 2 * bar}));
+        app.exec("transport.play", json!({}));
+        let mut out = vec![0.0; 2 * 6000];
+        app.session.with_renderer(|r| r.render(&mut out));
+        assert!(out.iter().any(|s| s.abs() > 0.01), "it sounds where the song continued");
+        app.exec("transport.stop", json!({}));
+        app.exec("edit.undo", json!({}));
+        assert_eq!(app.session.project, before);
     }
 
     #[test]
