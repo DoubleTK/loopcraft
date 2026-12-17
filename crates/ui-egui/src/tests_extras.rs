@@ -865,3 +865,33 @@ fn the_stop_buttons_menu_switches_remembering_the_start_position() {
         assert_eq!(rig.app().session.checked("options.rememberStart"), Some(on));
     }
 }
+
+#[test]
+fn successive_plays_start_where_the_playlist_ruler_was_clicked() {
+    let mut rig = Rig::with(Session::default(), STEP);
+    rig.run("transport.mode", json!({"mode": "song"}));
+    rig.run("options.rememberStart", json!({"on": true}));
+    let bar = |n: f64| (n - 1.0) * 384.0;
+    let pos = |rig: &Rig| rig.app().session.with_renderer(|r| r.pos_ticks());
+    for start in [bar(5.0), bar(3.0)] {
+        // Just past the bar line, which the ruler puts on the grid.
+        let (grid, ruler, app) = (rig.rect("playlist.grid"), rig.rect("playlist.ruler"), rig.app());
+        let x = grid.left() + (start as f32 - app.playlist.scroll) * app.playlist.px_per_tick + 2.0;
+        rig.click_at(pos2(x, ruler.center().y), json!({}));
+        for take in 0..2 {
+            rig.click("transport.play");
+            assert_eq!(pos(&rig), start, "take {take} starts at the ruler's tick");
+            // The audio device plays the song on into the next bar.
+            let mut block = vec![0.0; 2 * 512];
+            for _ in 0..2000 {
+                if pos(&rig) >= start + 384.0 {
+                    break;
+                }
+                rig.app().session.with_renderer(|r| r.render(&mut block));
+            }
+            assert!(pos(&rig) >= start + 384.0, "take {take} played into the next bar: {}", pos(&rig));
+            rig.click("transport.stop");
+            assert_eq!(pos(&rig), start, "take {take} stops back at the ruler's tick");
+        }
+    }
+}
