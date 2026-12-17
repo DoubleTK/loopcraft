@@ -159,6 +159,16 @@ pub const COMMANDS: &[Command] = &[
     cmd("note.slice", "Slice notes", "", "", addressed!(", tick"), slice),
     cmd("note.glue", "Glue notes", "", "", addressed!(""), glue),
     cmd(
+        "note.stretch",
+        "Stretch notes",
+        "",
+        "",
+        addressed!(
+            ", end (ticks: where the notes' phrase is to end; its gaps and lengths scale alike from its earliest start), shortest? (ticks: the least the phrase lasts, default 1)"
+        ),
+        stretch_phrase,
+    ),
+    cmd(
         "pianoRoll.insertSpace",
         "Insert space in the score",
         "",
@@ -412,6 +422,72 @@ fn legato(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(change(notes, &indexes, |n| {
         if let Some(next) = starts.range(n.start.saturating_add(1)..).next() {
             n.len = next.saturating_sub(n.start).max(1);
+        }
+    }))
+}
+
+/// The `notes` (a phrase, from its earliest start to its last end) stretched to end at the tick
+/// `end`: every note's start and end are scaled alike from the earliest start, so notes that met
+/// still meet and the last end lands on `end`. The phrase is never shorter than `shortest`, no
+/// note shorter than a tick, and nothing ends past [`loopcraft_project::MAX_TICK`].
+pub fn stretched(notes: &[Note], end: Tick, shortest: Tick) -> Vec<Note> {
+    let last_end = notes.iter().map(|n| n.start.saturating_add(n.len)).max();
+    let (Some(anchor), Some(last)) = (notes.iter().map(|n| n.start).min(), last_end) else { return Vec::new() };
+    let max = loopcraft_project::MAX_TICK;
+    let room = i64::from(max.saturating_sub(anchor)).max(1);
+    let span = (i64::from(end) - i64::from(anchor)).max(i64::from(shortest.max(1))).min(room);
+    let ratio = span as f64 / f64::from(last.saturating_sub(anchor).max(1));
+    let at = |tick: Tick| anchor.saturating_add((f64::from(tick.saturating_sub(anchor)) * ratio).round() as Tick).min(max);
+    // Every start and end the notes have, in order, each placed once (so notes that met still meet)
+    // where rounding puts it, but squeezed no closer than keeps each note a tick long: no later than
+    // leaves every note from it room before the target, no earlier than a tick past every note to
+    // it. Only a phrase with fewer ticks than notes end to end runs past the target.
+    let mut ticks: Vec<Tick> = notes.iter().flat_map(|n| [n.start, n.start.saturating_add(n.len)]).collect();
+    ticks.sort_unstable();
+    ticks.dedup();
+    let index = |tick: Tick| ticks.binary_search(&tick).unwrap_or(0);
+    let (mut ends_of, mut starts_of) = (vec![Vec::new(); ticks.len()], vec![Vec::new(); ticks.len()]);
+    for n in notes {
+        let (from, to) = (index(n.start), index(n.start.saturating_add(n.len)));
+        if from < to {
+            ends_of[from].push(to);
+            starts_of[to].push(from);
+        }
+    }
+    let top = ticks.len().saturating_sub(1);
+    let mut latest = vec![ticks.last().map_or(anchor, |t| at(*t)); ticks.len()];
+    for i in (0..top).rev() {
+        latest[i] = ends_of[i].iter().fold(latest[i + 1], |most, &to| most.min(latest[to].saturating_sub(1)));
+    }
+    let mut placed: Vec<Tick> = Vec::with_capacity(ticks.len());
+    for (i, tick) in ticks.iter().enumerate() {
+        let earliest = starts_of[i].iter().fold(placed.last().copied().unwrap_or(anchor), |least, &from| least.max(placed[from].saturating_add(1)));
+        placed.push(at(*tick).min(latest[i]).max(earliest));
+    }
+    let place = |tick: Tick| placed.get(index(tick)).copied().unwrap_or(anchor);
+    notes
+        .iter()
+        .map(|n| {
+            let start = place(n.start);
+            let len = place(n.start.saturating_add(n.len)).saturating_sub(start).clamp(1, max.saturating_sub(start).max(1));
+            Note { start, len, ..n.clone() }
+        })
+        .collect()
+}
+
+/// The longest `shortest` a stretch takes: the longest bar a time signature makes (32/1), so the
+/// bar snap of every time signature is a floor it accepts.
+const MAX_SHORTEST: f64 = (PPQ * 4 * 32) as f64;
+
+fn stretch_phrase(s: &mut Session, p: &Value) -> Result<Value> {
+    let end = ranged(p, "end", 0.0, MAX_TICK as f64, None)? as Tick;
+    let shortest = ranged(p, "shortest", 1.0, MAX_SHORTEST, Some(1.0))? as Tick;
+    let (notes, indexes) = picked(s, p)?;
+    let held: Vec<Note> = indexes.iter().filter_map(|i| notes.get(*i).cloned()).collect();
+    let mut now = stretched(&held, end, shortest).into_iter();
+    Ok(change(notes, &indexes, |n| {
+        if let Some(to) = now.next() {
+            (n.start, n.len) = (to.start, to.len);
         }
     }))
 }
@@ -1209,6 +1285,68 @@ mod tests {
     }
 
     #[test]
+    fn stretch_scales_a_phrase_from_its_earliest_start_in_one_step() {
+        let source = [(24, 12, 60), (72, 24, 64), (192, 24, 67)];
+        let mut s = session(&source);
+        let (steps, revision) = (s.history().0.len(), s.revision);
+        assert_eq!(run(&mut s, "note.stretch", json!({"indexes": [1, 0], "end": 168}))["changed"], 2);
+        assert_eq!(notes(&s), [(24, 24, 60), (120, 48, 64), (192, 24, 67)], "twice as long from 24; the note left out stays");
+        assert_eq!((s.history().0.len() - steps, s.revision - revision), (1, 1), "one undo step, one update");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source);
+        // Squeezed, the phrase stops at the shortest asked for; bad ends are refused.
+        run(&mut s, "note.stretch", json!({"indexes": [0, 1], "end": 0, "shortest": 24}));
+        assert_eq!(notes(&s)[..2], [(24, 4, 60), (40, 8, 64)]);
+        for bad in [json!({}), json!({"end": -1}), json!({"end": 96, "shortest": 0}), json!({"end": 96, "indexes": [9]})] {
+            assert!(s.execute("note.stretch", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_squeezed_phrase_keeps_its_last_note_inside_the_target() {
+        // Rounding brings both ends of the last note to 24: the boundary they share moves back a tick.
+        let source = [(0, 95, 60), (95, 1, 64)];
+        let mut s = session(&source);
+        run(&mut s, "note.stretch", json!({"end": 24, "shortest": 24}));
+        assert_eq!(notes(&s), [(0, 23, 60), (23, 1, 64)], "still adjacent, ending on 24");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source);
+        // Two starts a tick apart round together: the note that ends at the second still meets it.
+        let source = [(0, 4, 60), (4, 92, 64), (5, 91, 67)];
+        let mut s = session(&source);
+        run(&mut s, "note.stretch", json!({"end": 24, "shortest": 24}));
+        assert_eq!(notes(&s), [(0, 1, 60), (1, 23, 64), (1, 23, 67)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source);
+    }
+
+    #[test]
+    fn a_bar_of_the_longest_time_signature_is_a_floor_a_stretch_takes() {
+        let mut s = session(&[(0, 24, 60), (24, 24, 64)]);
+        run(&mut s, "pattern.timeSignature", json!({"name": "32/1"}));
+        let bar = s.project.bar_ticks();
+        run(&mut s, "note.stretch", json!({"end": 0, "shortest": bar}));
+        assert_eq!(notes(&s), [(0, bar / 2, 60), (bar / 2, bar / 2, 64)]);
+        assert!(s.execute("note.stretch", &json!({"end": 0, "shortest": bar + 1})).is_err(), "longer than the longest bar");
+    }
+
+    #[test]
+    fn stretched_notes_that_met_still_meet_and_the_phrase_ends_on_the_target() {
+        let note = |start, len| Note { start, len, ..Note::default() };
+        let places = |notes: &[Note], end, shortest| stretched(notes, end, shortest).iter().map(|n| (n.start, n.len)).collect::<Vec<_>>();
+        // 0..32 made 0..48: the shared boundary at 7 goes to 11 for both notes.
+        assert_eq!(places(&[note(0, 7), note(7, 25)], 48, 24), [(0, 11), (11, 37)]);
+        let phrase = [note(72, 24), note(24, 12)];
+        assert_eq!(places(&phrase, 168, 24), [(120, 48), (24, 24)]);
+        assert_eq!(places(&phrase, 60, 24), [(48, 12), (24, 6)]);
+        // No note is shorter than a tick; one note alone is resized from its start; nothing ends past the last tick.
+        assert_eq!(places(&[note(0, 96), note(95, 1)], 1, 1), [(0, 1), (0, 1)], "two notes in one tick share it");
+        assert_eq!(places(&phrase[1..], 72, 24), [(24, 48)]);
+        assert_eq!(places(&phrase[1..], u32::MAX, 24), [(24, loopcraft_project::MAX_TICK - 24)]);
+        assert!(stretched(&[], 96, 24).is_empty());
+    }
+
+    #[test]
     fn strum_staggers_a_chord_and_keeps_its_end() {
         let mut s = session(&[(0, 96, 67), (0, 96, 60), (0, 4, 64)]);
         assert_eq!(run(&mut s, "note.strum", json!({"amount": 6}))["changed"], 2);
@@ -1422,7 +1560,7 @@ mod tests {
     #[test]
     fn empty_selections_and_empty_patterns_change_nothing() {
         let params = |extra: Value| {
-            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major", "by": 24});
+            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major", "end": 96, "by": 24});
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             p
         };
