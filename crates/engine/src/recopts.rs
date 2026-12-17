@@ -290,8 +290,14 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
     if p.get("key").is_some() {
         let note = if s.record.record_steps { as_step(s, p)? } else { p.clone() };
         core(s, "note.add", &note)?;
-        if let (Some(pass), Some(note)) = (open.as_mut(), notes_of(s, p).last()) {
+        let added = notes_of(s, p).last().cloned();
+        if let (Some(pass), Some(note)) = (open.as_mut(), &added) {
             pass.kept.push(note.clone());
+        }
+        // The key struck sounds the step already: the playhead reaching it does not start it again.
+        let id = index(p, "channel", s.channel).ok().and_then(|i| s.project.channels.get(i)).map(|c| c.id);
+        if let (true, Some(id), Some(n)) = (s.record.record_steps, id, &added) {
+            s.with_renderer(|r| r.struck_live(id, n.start, n.key));
         }
     }
     if let Some(pass) = open.as_mut().filter(|_| !Arc::ptr_eq(&before, &s.project)) {

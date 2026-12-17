@@ -575,6 +575,9 @@ pub struct Renderer {
     clock: f64,
     /// What each channel last played, for portamento notes to glide in from ([`Struck`]).
     struck: Vec<Struck>,
+    /// Notes written where a key was struck live, which sound already ([`Renderer::struck_live`]):
+    /// the channel id, start and key of each, and the frame ([`Renderer::elapsed`]) it is kept to.
+    live_strikes: Vec<(u32, Tick, u8, u64)>,
     /// Where the time of a tick of the song is read off (as staged with the project: [`TempoMap`]).
     tempos: Arc<TempoMap>,
     /// The song's clock as the hosted plugins are told it: the seconds from the start of the song
@@ -632,6 +635,9 @@ impl Gate {
 
 /// Most touches kept for the next block; more are dropped.
 const MAX_TOUCHES: usize = 256;
+
+/// Most live strikes kept at once ([`Renderer::struck_live`]); more are not kept.
+const MAX_LIVE_STRIKES: usize = 64;
 
 /// Most notes of built-in instruments kept for the Envelope Controllers ([`Renderer::keep_gate`]):
 /// one a voice, and as many again that no voice plays any more but end in the block to come.
@@ -757,6 +763,7 @@ impl Renderer {
             clock: 0.0,
             // Room for the rack is made as the project is staged.
             struck: Vec::new(),
+            live_strikes: Vec::with_capacity(MAX_LIVE_STRIKES),
             // The map of the project it is made with, which staging it then keeps.
             tempos: Arc::new(TempoMap::of(&project)),
             secs: 0.0,
@@ -1091,6 +1098,16 @@ impl Renderer {
     fn touch(&mut self, channel: usize, note: Note) {
         if self.touches.len() < MAX_TOUCHES {
             self.touches.push((channel, note));
+        }
+    }
+
+    /// A note was just written where a key was struck live, and the key sounds it already: when
+    /// the playhead gets to it within the step after the strike, it does not start again.
+    pub fn struck_live(&mut self, channel_id: u32, start: Tick, key: u8) {
+        let (now, frames) = (self.elapsed, f64::from(STEP) / self.ticks_per_sample(self.block_tempo()));
+        self.live_strikes.retain(|s| s.3 > now);
+        if self.live_strikes.len() < MAX_LIVE_STRIKES {
+            self.live_strikes.push((channel_id, start, key, now.saturating_add(frames as u64)));
         }
     }
 
@@ -1684,6 +1701,8 @@ impl Renderer {
         let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(loopcraft_project::STEP) / 3.0;
         let ms = tps * f64::from(self.sample_rate) / 1000.0;
         let mut found = 0u32;
+        let now = self.elapsed;
+        self.live_strikes.retain(|s| s.3 > now);
         for &(pattern, a, b, shift, lane) in &spans {
             // Its notes ring as long as they are written, as in the arrangement; what an Envelope
             // Controller hears of them ends where their lane is cut.
@@ -1701,6 +1720,11 @@ impl Renderer {
                 }
                 let later = self.mix.defers.get(ch).is_some_and(|d| *d != NEVER);
                 for (index, n) in notes.iter().enumerate().filter(|(_, n)| due(n)) {
+                    // The key struck live sounds it already.
+                    if let Some(at) = self.live_strikes.iter().position(|s| (s.0, s.1, s.2) == (id, n.start, n.key)) {
+                        self.live_strikes.swap_remove(at);
+                        continue;
+                    }
                     let at = delay(swung(n) + shift);
                     if n.slide {
                         let (len, fine) = (f64::from(n.len.max(1)), n.fine.clamp(-100.0, 100.0) / 100.0);
