@@ -136,7 +136,14 @@ pub const COMMANDS: &[Command] = &[
         "tick, len (what lies in the range goes, clips across its edges are cut there; the rest closes up)",
         |s, p| shift(s, p, false),
     ),
-    cmd("playlist.selectTime", "Select time", "", "", "start, end (ticks; neither clears the selection)", select_time),
+    cmd(
+        "playlist.selectTime",
+        "Select time",
+        "",
+        "",
+        "start, end (ticks; neither clears the selection) or marker (from that time marker to the next, or to the song end)",
+        select_time,
+    ),
     cmd("playlist.cutTime", "Cut time", "", "", TIME, |s, p| take_time(s, p, true, true)),
     cmd("playlist.copyTime", "Copy time", "", "", TIME, |s, p| take_time(s, p, true, false)),
     cmd("playlist.deleteTime", "Delete time", "", "", TIME, |s, p| take_time(s, p, false, true)),
@@ -361,8 +368,23 @@ fn time_range(s: &Session, p: &Value) -> Result<(Tick, Tick)> {
 }
 
 fn select_time(s: &mut Session, p: &Value) -> Result<Value> {
-    s.view.arrange.time = range(p)?;
+    s.view.arrange.time = match p.get("marker") {
+        None | Some(Value::Null) => range(p)?,
+        Some(_) => Some(marker_section(&s.project, index(p, "marker", 0)?)?),
+    };
     Ok(json!({"time": s.view.arrange.time}))
+}
+
+/// The section a marker starts: from it to the next later marker (changes of signature aside), or
+/// to the end of the song after the last one.
+fn marker_section(project: &Project, i: usize) -> Result<(Tick, Tick)> {
+    let start = project.markers.get(i).ok_or_else(|| missing("marker", i))?.tick;
+    let next = project.markers.iter().filter(|m| m.kind != MarkerKind::Signature && m.tick > start).map(|m| m.tick).min();
+    let end = next.unwrap_or_else(|| project.song_len());
+    if end <= start {
+        return Err(Error::BadParam(format!("marker {i} is at or after the end of the song: nothing follows it to select")));
+    }
+    Ok((start, end))
 }
 
 /// Copies the range to the clipboard (`copy`), takes it out of the song (`remove`), or both.
@@ -1530,6 +1552,35 @@ mod tests {
         let spans: Vec<_> = s.project.clips.iter().map(|c| (c.track, c.start, c.len, c.offset)).collect();
         assert_eq!(spans, [(0, 0, 2 * BAR, 0), (1, 3 * BAR, BAR, 0), (0, 3 * BAR, 2 * BAR, 2 * BAR)]);
         assert!(Session::default().execute("playlist.insertTime", &json!({})).is_err(), "no time selected");
+    }
+
+    #[test]
+    fn a_marker_selects_its_section_through_the_next_marker_or_the_song_end() {
+        const BAR: u32 = 384;
+        let mut s = Session::default();
+        // A song to the end of bar 8, markers at bars 3 and 7, and a change of signature between them.
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0, "len": 8 * BAR}));
+        run(&mut s, "marker.add", json!({"tick": 2 * BAR, "name": "Verse"}));
+        run(&mut s, "marker.add", json!({"tick": 6 * BAR, "name": "Outro"}));
+        run(&mut s, "marker.signature", json!({"bar": 5, "numerator": 4, "denominator": 4}));
+        let at = |s: &Session, tick: u32| s.project.markers.iter().position(|m| m.tick == tick).unwrap_or_default();
+        let (verse, outro) = (at(&s, 2 * BAR), at(&s, 6 * BAR));
+        let before = s.project.clone();
+        assert_eq!(run(&mut s, "playlist.selectTime", json!({"marker": verse}))["time"], json!([2 * BAR, 6 * BAR]), "bars 3–7");
+        // Four bars of silence open at bar 3, in one undo step.
+        run(&mut s, "playlist.insertSilence", json!({}));
+        assert_eq!(s.project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(), [6 * BAR, 8 * BAR, 10 * BAR]);
+        assert_eq!(s.project.clips.iter().map(|c| (c.start, c.len)).collect::<Vec<_>>(), [(0, 2 * BAR), (6 * BAR, 6 * BAR)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before, "one undo step");
+        assert_eq!(run(&mut s, "playlist.selectTime", json!({"marker": outro}))["time"], json!([6 * BAR, 8 * BAR]), "the last: bars 7–9");
+        for bad in [json!({"marker": 3}), json!({"marker": -1}), json!({"marker": "x"})] {
+            assert!(s.execute("playlist.selectTime", &bad).is_err(), "{bad}");
+        }
+        // A marker at or past the song end has nothing after it to select.
+        run(&mut s, "marker.add", json!({"tick": 12 * BAR}));
+        assert!(s.execute("playlist.selectTime", &json!({"marker": at(&s, 12 * BAR)})).is_err());
+        assert_eq!(s.view.arrange.time, Some((6 * BAR, 8 * BAR)), "a failed selection keeps the one there was");
     }
 
     fn spans(s: &Session) -> Vec<(usize, u32)> {
