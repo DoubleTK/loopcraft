@@ -505,6 +505,11 @@ fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
         }
         r.playing
     });
+    if !playing && s.record.disarm_on_stop {
+        s.live.armed = false;
+        // A record marker passed before this Stop must not arm Record again on the next frame.
+        s.with_renderer(|r| r.take_record());
+    }
     Ok(json!({"playing": playing}))
 }
 

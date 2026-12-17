@@ -54,7 +54,8 @@ A click on the piano roll's ruler places the cursor. Nothing has to be playing.
 
 ## Recording notes
 
-1. Pattern mode, select the channel, arm **Record** (<kbd>Shift</kbd>+<kbd>R</kbd>), press Play.
+1. Pattern mode, select the channel, arm **Record** (<kbd>Shift</kbd>+<kbd>R</kbd>), press Play (with
+   **Record starts playback** on, arming Record plays).
 2. Play. The notes land in the looping pattern, on the grid.
 3. Stop. The take is one undo step. **Tools ▸ Macros ▸ Cancel recording** throws the take away
    instead.
@@ -89,6 +90,8 @@ Options that change how a take is made, all in the Options menu:
 | Start on input | The song waits; the first note or sound starts it. With Record off, the first note starts playback and is not written |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
 | Loop record | On: the pattern keeps looping and every lap adds notes. Off: writing stops after the first lap |
+| Record starts playback | Arming Record with the song stopped also starts it: one press begins a take |
+| Stop disarms Record | Stop also turns Record off, so the next Play only plays |
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |
 | Monitor input | The live audio input is heard through a mixer track (off by default: use headphones) |
 | Auto scrolling | The playlist and the piano roll follow the playhead, turning a page when it reaches the edge |
