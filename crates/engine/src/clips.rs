@@ -6,11 +6,9 @@
 
 use std::sync::Arc;
 
-use loopcraft_audio::{song_secs, ticks_to_secs};
+use loopcraft_audio::ticks_to_secs;
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{
-    AudioProps, AutoPoint, AutomationClip, Clip, ClipSource, CurveMode, FadeCurve, MAX_POINTS, MAX_TICK, Project, STEP, Target, Tick, sampler,
-};
+use loopcraft_project::{AudioProps, AutoPoint, AutomationClip, Clip, ClipSource, CurveMode, FadeCurve, MAX_POINTS, MAX_TICK, STEP, Target, Tick, sampler};
 use serde_json::{Value, json};
 
 use crate::arrange::{clip_at, clip_list, cut, piece, playhead};
@@ -281,6 +279,13 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
                 "clip {i} starts or ends inside a curved or stepped stretch of its curve, which merging would reshape: move that edge onto a point first"
             )));
         }
+        // Song time under a bent or stepped tempo curve is summed in steps counted from its clip's start, which
+        // a merge moves; under straight lines and holds it is exact wherever the steps fall.
+        if curve.target == Target::Tempo && !curve.points.iter().all(|pt| pt.straight() || pt.mode == CurveMode::Hold) {
+            return Err(Error::BadParam(format!(
+                "clip {i} is a tempo clip with curved or stepped stretches, and merging could change the song's timing: only straight and held tempo stretches are merged"
+            )));
+        }
         chosen.push((i, clip, curve));
     }
     chosen.sort_by_key(|(_, clip, _)| clip.start);
@@ -360,35 +365,19 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
     let trimmed = len != len.max(project.bars().at(start).len);
     let placed = Clip { start, len, offset: 0, source, audio: AudioProps { automation_trimmed: Some(trimmed), ..AudioProps::default() }, ..first.clone() };
     let merged = AutomationClip { name: head.name.clone(), color: head.color, target: head.target.clone(), points, ..AutomationClip::default() };
-    let (made, tempo) = (project.automation.len(), head.target == Target::Tempo);
-    let edges: Vec<f64> = chosen.iter().flat_map(|(_, clip, _)| [clip.start, clip.end()]).map(f64::from).collect();
-    let apply = |project: &mut Project| {
-        project.automation.push(merged);
-        let (mut placed, was) = (Some(placed), std::mem::take(&mut project.clips));
-        for (u, clip) in was.into_iter().enumerate() {
-            if u == q {
-                project.clips.extend(placed.take());
-            }
-            if list.binary_search(&u).is_err() {
-                project.clips.push(clip);
-            }
+    let made = project.automation.len();
+    let project = s.edit();
+    project.automation.push(merged);
+    let (mut placed, was) = (Some(placed), std::mem::take(&mut project.clips));
+    for (u, clip) in was.into_iter().enumerate() {
+        if u == q {
+            project.clips.extend(placed.take());
         }
-        project.clips.extend(placed);
-    };
-    if tempo {
-        // Song time follows a bent tempo curve in steps counted from its clip's start, which a merge moves:
-        // the curve's levels alone do not say the song keeps its timing.
-        let mut next = Project::clone(&s.project);
-        apply(&mut next);
-        if edges.iter().any(|at| (song_secs(&s.project, *at) - song_secs(&next, *at)).abs() > 1e-6) {
-            return Err(Error::BadParam(
-                "merging these tempo clips would change the song's timing: a stepped or curved stretch would be timed from another start".into(),
-            ));
+        if list.binary_search(&u).is_err() {
+            project.clips.push(clip);
         }
-        *s.edit() = next;
-    } else {
-        apply(s.edit());
     }
+    project.clips.extend(placed);
     let clip = q - list.iter().filter(|i| **i < q).count();
     Ok(json!({"clips": [clip], "automation": made}))
 }
@@ -751,23 +740,32 @@ mod tests {
 
     #[test]
     fn a_tempo_merge_keeps_the_songs_timing_or_is_refused() {
-        let mut s = Session::default();
-        run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.2], [100, 0.25]]}));
-        run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.25], [96, 0.5]]}));
-        run(&mut s, "automation.shape", json!({"automation": 1, "index": 0, "mode": "stairs", "steps": 4}));
-        run(&mut s, "playlist.addClip", json!({"automation": 0, "track": 0, "start": 0, "len": 100}));
-        run(&mut s, "playlist.addClip", json!({"automation": 1, "track": 0, "start": 100, "len": 96}));
-        // The stairs are timed in steps from their clip's start, which is off the merged clip's steps.
-        let before = s.project.clone();
-        assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [0, 1]})).unwrap_err().to_string().contains("timing"));
-        assert_eq!(s.project, before);
-        // On a step of the first clip's start the timing holds.
-        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 96}));
-        run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 96}));
+        // A ramp, then a stretch shaped by `shape` (its first two points) from tick 100 or 116 on: off the merged clip's steps.
+        let tempo = |mut shape: Value, len: u32| {
+            let mut s = Session::default();
+            run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.2], [100, 0.25]]}));
+            run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.25], [48, 0.5], [96, 0.25]]}));
+            (shape["automation"], shape["indexes"]) = (json!(1), json!([0, 1]));
+            run(&mut s, "automation.shape", shape);
+            run(&mut s, "playlist.addClip", json!({"automation": 0, "track": 0, "start": 0, "len": len}));
+            run(&mut s, "playlist.addClip", json!({"automation": 1, "track": 0, "start": len, "len": 96}));
+            s
+        };
+        // Stairs, and single pulses (whose timing errors cancel at the clips' edges but not in between), are refused.
+        for (shape, len) in [(json!({"mode": "stairs", "steps": 4}), 100), (json!({"mode": "pulse", "steps": 1}), 116)] {
+            let mut s = tempo(shape.clone(), len);
+            let before = s.project.clone();
+            let refused = s.execute("playlist.mergeAutomation", &json!({"clips": [0, 1]})).unwrap_err().to_string();
+            assert!(refused.contains("timing"), "{shape}: {refused}");
+            assert_eq!(s.project, before);
+        }
+        // Holds are timed exactly wherever the steps fall: the song keeps its time at every tick.
+        let mut s = tempo(json!({"mode": "hold"}), 100);
         let was = s.project.clone();
         run(&mut s, "playlist.mergeAutomation", json!({"clips": [0, 1]}));
-        for tick in (0..400).step_by(7) {
+        for tick in 0..300 {
             let (a, b) = (loopcraft_audio::song_secs(&was, f64::from(tick)), loopcraft_audio::song_secs(&s.project, f64::from(tick)));
+            // (To the f32 rounding of the tempo read at a span's middle: nanoseconds.)
             assert!((a - b).abs() < 1e-6, "{tick}: {a} {b}");
         }
     }

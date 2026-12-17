@@ -62,9 +62,9 @@ different parameters, a muted clip next to one that is not, clips on a muted tra
 track that plays, and a clip with its LFO on are not merged. Neither is a clip that starts or ends
 inside a curved or stepped stretch of its curve (move that edge onto a point first), nor clips that
 another playing clip of the same parameter plays over in one place and under in another, which one
-clip cannot reproduce. Tempo clips are merged only when the song keeps its timing: a curved or
-stepped tempo stretch is timed in steps from its clip's start, so it may have to start a whole number
-of sixteenth notes after the first clip.
+clip cannot reproduce. Tempo clips are merged only when their curves are straight lines and holds:
+song time under a curved or stepped tempo stretch is worked out in steps from its clip's start, which
+a merge would move, so the song's timing could change.
 
 ## The automation editor
 
