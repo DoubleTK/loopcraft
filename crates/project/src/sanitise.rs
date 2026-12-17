@@ -139,6 +139,7 @@ impl Report {
         for (i, insert) in mixer.iter_mut().enumerate() {
             self.float(&mut insert.volume, (0.0, 2.0), 1.0, "a mixer level out of its range was brought into it");
             self.float(&mut insert.pan, (-1.0, 1.0), 0.0, "a pan out of its range was brought into it");
+            self.float(&mut insert.width, (0.0, 2.0), 1.0, "a stereo width out of its range was brought into it");
             self.keep(&mut insert.effects, "an effect slot that held an instrument was dropped", |slot| !slot.plugin.kind.is_generator());
             self.cap(&mut insert.effects, MAX_EFFECTS, "an effect past the most a mixer track holds was dropped");
             for slot in &mut insert.effects {
@@ -428,6 +429,18 @@ mod tests {
         assert_eq!((old.version, old.sanitise(), old.version), (0, Vec::new(), VERSION));
         let mut newer = Project { version: VERSION + 1, ..Project::default() };
         assert!(newer.sanitise()[0].contains("newer LoopCraft") && newer.version == VERSION);
+    }
+
+    #[test]
+    fn damaged_stereo_width_is_repaired_before_saving() {
+        let mut file = serde_json::to_value(Project::default()).unwrap();
+        file["mixer"][0]["width"] = serde_json::json!(1e40);
+        let mut project: Project = serde_json::from_str(&file.to_string()).unwrap();
+        assert_eq!(project.sanitise(), ["a stereo width out of its range was brought into it"]);
+        let saved = serde_json::to_string(&project).unwrap();
+        let mut reopened: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reopened.mixer[0].width, 1.0);
+        assert!(reopened.sanitise().is_empty());
     }
 
     #[test]

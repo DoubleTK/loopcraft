@@ -70,7 +70,7 @@ pub const COMMANDS: &[Command] = &[
         "Edit automation clip",
         "",
         "",
-        "automation?, open? (false closes the editor), tool? (draw|line|select), snap?, select? (point indexes), tolerance? (0–1, what Simplify lets a point be off by)",
+        "automation?, open? (false closes the editor), tool? (draw|line|select), snap?, slide? (a dragged point takes the later ones along), select? (point indexes), tolerance? (0–1, what Simplify lets a point be off by)",
         edit,
     )),
     no_history(cmd("automation.props", "Automation clip properties", "", "", "automation?, open? (false closes them)", props)),
@@ -146,6 +146,8 @@ pub struct State {
     pub tool: Tool,
     /// Points land on the grid.
     pub snap: bool,
+    /// A dragged point takes the points after it along, keeping their spacing.
+    pub slide: bool,
     /// The selected points of `clip`.
     pub selected: Vec<usize>,
     /// What Simplify lets a point be off by.
@@ -157,7 +159,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { clip: None, props: None, tool: Tool::Draw, snap: true, selected: Vec::new(), tolerance: 0.02, value: None, copied: Vec::new() }
+        State { clip: None, props: None, tool: Tool::Draw, snap: true, slide: false, selected: Vec::new(), tolerance: 0.02, value: None, copied: Vec::new() }
     }
 }
 
@@ -416,6 +418,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     state.clip = Some(clip);
     state.tool = tool.unwrap_or(state.tool);
     state.snap = flag(p, "snap").unwrap_or(state.snap);
+    state.slide = flag(p, "slide").unwrap_or(state.slide);
     set_f32(p, "tolerance", &mut state.tolerance, 0.0, 1.0);
     if let Some(mut selected) = selected {
         selected.sort_unstable();
@@ -648,14 +651,28 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
     if id != "automation.record"
         && s.record.record_automation
         && s.live.armed
-        && let Some(target) = controllers::target_of(s, id, p)
-        && let Some(level) = s.project.automation_level(&target)
         && let Some(song) = playhead(s)
     {
-        // A curve that cannot be written (it is full of points) never takes the move back with it, and a
-        // move too small for a point of its own still belongs to the pass.
-        let _ = write(s, &target, level, before.automation_level(&target), song);
-        s.live.automation.wrote = true;
+        // Mixer tracks set alike (`mixer.set` with `inserts`) each write their own curve.
+        let grouped = p.get("inserts").and_then(Value::as_array).filter(|_| id == "mixer.set").into_iter().flatten();
+        let with = |insert: &Value| {
+            let mut q = p.clone();
+            q["insert"] = insert.clone();
+            q
+        };
+        let mut targets: Vec<Target> = Vec::new();
+        for q in std::iter::once(p.clone()).chain(grouped.map(with)) {
+            if let Some(target) = controllers::target_of(s, id, &q).filter(|t| !targets.contains(t)) {
+                targets.push(target);
+            }
+        }
+        for target in targets {
+            let Some(level) = s.project.automation_level(&target) else { continue };
+            // A curve that cannot be written (it is full of points) never takes the move back with it, and a
+            // move too small for a point of its own still belongs to the pass.
+            let _ = write(s, &target, level, before.automation_level(&target), song);
+            s.live.automation.wrote = true;
+        }
     }
     let take = &mut s.live.automation;
     std::mem::take(&mut take.wrote).then(|| format!("automation.record:{}", take.pass))
@@ -667,6 +684,22 @@ pub(crate) fn forget(s: &mut Session) {
     (state.clip, state.props) = (None, None);
     state.selected.clear();
     s.live.automation.end();
+}
+
+/// Older projects stored only the length. Resolve it before any edits can change the source curve.
+pub(crate) fn restore_placement_modes(project: &mut Project) {
+    let bars: Vec<_> = std::iter::once(project.bars()).chain(project.arrangements.iter().map(|a| project.bars_for(&a.markers))).collect();
+    let playlists = std::iter::once(&mut project.clips).chain(project.arrangements.iter_mut().map(|a| &mut a.clips));
+    for (clips, bars) in playlists.zip(bars) {
+        for clip in clips {
+            if let ClipSource::Automation { index } = clip.source
+                && clip.audio.automation_trimmed.is_none()
+                && let Some(curve) = project.automation.get(index)
+            {
+                clip.audio.automation_trimmed = Some(clip.offset != 0 || clip.len != curve.end().max(bars.at(clip.start).len));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -798,6 +831,130 @@ mod tests {
         assert_eq!(points(&s), [(0, 0.0)]);
         run(&mut s, "automation.edit", json!({"open": false}));
         assert_eq!((s.view.automation.clip, s.execute("automation.movePoints", &json!({})).is_err()), (None, true));
+    }
+
+    #[test]
+    fn a_sliding_point_takes_the_later_ones_along_as_one_undo_step() {
+        let mut s = curve(json!({"type": "tempo"}), json!([[0, 0.1], [48, 0.2], [96, 0.3], [144, 0.4]]));
+        let was = points(&s);
+        let ticks = |s: &Session| points(s).iter().map(|pt| pt.0).collect::<Vec<_>>();
+        let levels = |s: &Session| points(s).iter().map(|pt| pt.1).collect::<Vec<_>>();
+        // Off, a moved point stays between its neighbours and the later ones stay put.
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": 72, "value": 0.2}));
+        assert_eq!(ticks(&s), [0, 72, 96, 144]);
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": 200, "value": 0.2}));
+        assert_eq!(ticks(&s), [0, 96, 96, 144]);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(points(&s), was);
+
+        // The editor's switch: the later points keep their spacing and their levels.
+        run(&mut s, "automation.edit", json!({"automation": 0, "slide": true}));
+        assert!(s.view.automation.slide && s.inspect()["view"]["automation"]["slide"] == true);
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": 72, "value": 0.2}));
+        assert_eq!((ticks(&s), levels(&s)), (vec![0, 72, 120, 168], vec![0.1, 0.2, 0.3, 0.4]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(points(&s), was);
+        // A drag is one step however many moves make it, back past the start of it too; the later
+        // points never run past the end of the clip, and the point never before its neighbour.
+        for (tick, drag) in [(60, "a"), (100, "a"), (60, "a"), (MAX_TICK, "b"), (0, "c")] {
+            run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": tick, "value": 0.2, "drag": drag}));
+        }
+        assert_eq!(ticks(&s), [0, 0, 48, 96]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(ticks(&s), [0, MAX_TICK - 96, MAX_TICK - 48, MAX_TICK]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(ticks(&s), [0, 60, 108, 156]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(points(&s), was);
+        // A command can ask either way whatever the editor says; the last point slides alone.
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": 72, "value": 0.2, "slide": false}));
+        assert_eq!(ticks(&s), [0, 72, 96, 144]);
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 3, "tick": 200, "value": 0.4}));
+        assert_eq!(ticks(&s), [0, 72, 96, 200]);
+    }
+
+    #[test]
+    fn sliding_resizes_full_length_placements_and_undo_restores_them() {
+        let mut s = curve(json!({"type": "tempo"}), json!([[0, 0.1], [384, 0.5], [768, 0.9]]));
+        for start in [0, 960, 1920] {
+            run(&mut s, "playlist.addClip", json!({"automation": 0, "start": start}));
+        }
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "len": 512}));
+        run(&mut s, "playlist.setClip", json!({"clip": 2, "offset": 48}));
+        // This arrangement's signature gives the placement a one-bar minimum of 816 ticks.
+        run(&mut s, "arrangement.add", json!({}));
+        run(&mut s, "marker.signature", json!({"bar": 2, "name": "17/8"}));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 384}));
+        run(&mut s, "arrangement.select", json!({"arrangement": 0}));
+        let lengths = |s: &Session| s.project.all_clips().map(|c| c.len).collect::<Vec<_>>();
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": 128, "value": 0.5, "slide": true, "drag": "first"}));
+        assert_eq!(lengths(&s), [512, 512, 768, 816]);
+        let before_second_drag = s.project.clone();
+        for tick in [240, 480] {
+            run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": tick, "value": 0.5, "slide": true, "drag": "second"}));
+        }
+        assert_eq!(s.project.automation[0].end(), 864);
+        assert_eq!(lengths(&s), [864, 512, 768, 864]);
+        // The newly exposed tail plays its tempo ramp through the last beat.
+        let tail = loopcraft_audio::song_secs(&s.project, 864.0) - loopcraft_audio::song_secs(&s.project, 768.0);
+        assert!(tail < loopcraft_audio::ticks_to_secs(&s.project, 96));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before_second_drag);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.automation[0].end(), 768);
+        assert_eq!(lengths(&s), [768, 512, 768, 816]);
+    }
+
+    #[test]
+    fn sliding_after_an_ordinary_curve_edit_extends_only_the_following_placement() {
+        let mut s = curve(json!({"type": "tempo"}), json!([[0, 0.1], [384, 0.5], [768, 0.9]]));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 0}));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 1200, "len": 512}));
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 2, "tick": 864, "value": 0.9}));
+        assert_eq!(s.project.clips[0].len, 768);
+        let saved = serde_json::to_value(&*s.project).unwrap();
+        let mut reopened = Session::new(serde_json::from_value(saved).unwrap());
+        let before = reopened.project.clone();
+        let history = reopened.history();
+        let slide = |s: &mut Session, tick: u32| {
+            run(s, "automation.point", json!({"automation": 0, "index": 1, "tick": tick, "value": 0.5, "slide": true, "drag": "point"}))
+        };
+        slide(&mut reopened, 480);
+        assert_eq!((reopened.project.automation[0].end(), reopened.project.clips[0].len, reopened.project.clips[1].len), (960, 960, 512));
+        slide(&mut reopened, 384);
+        assert_eq!(reopened.project, before);
+        assert_eq!(reopened.history(), history);
+    }
+
+    #[test]
+    fn sliding_after_a_resize_returns_to_its_start_keeps_the_placement_following() {
+        let mut s = curve(json!({"type": "tempo"}), json!([[0, 0.1], [384, 0.5], [768, 0.9]]));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 0}));
+        let history = s.history();
+        for offset in [0, 256] {
+            run(&mut s, "playlist.setClip", json!({"clip": 0, "start": offset, "offset": offset, "len": 512, "drag": "resize"}));
+            run(&mut s, "playlist.setClip", json!({"clip": 0, "start": 0, "offset": 0, "len": 768, "drag": "resize"}));
+            assert_eq!(s.history(), history);
+        }
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": 480, "value": 0.5, "slide": true}));
+        assert_eq!(s.project.clips[0].len, 864);
+    }
+
+    #[test]
+    fn a_legacy_trim_survives_sliding_to_its_length_and_reopening() {
+        let mut s = curve(json!({"type": "tempo"}), json!([[0, 0.1], [384, 0.5], [768, 0.9]]));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 0}));
+        // A project from before trims were recorded has just the placement length.
+        let mut saved = serde_json::to_value(&*s.project).unwrap();
+        saved["clips"][0].as_object_mut().unwrap().remove("automation_trimmed");
+        saved["clips"][0]["len"] = json!(512);
+        let mut s = Session::new(serde_json::from_value(saved).unwrap());
+        run(&mut s, "automation.point", json!({"automation": 0, "index": 1, "tick": 128, "value": 0.5, "slide": true}));
+        let saved = serde_json::to_value(&*s.project).unwrap();
+        let mut reopened = Session::new(serde_json::from_value(saved).unwrap());
+        run(&mut reopened, "automation.point", json!({"automation": 0, "index": 1, "tick": 480, "value": 0.5, "slide": true}));
+        assert_eq!((reopened.project.automation[0].end(), reopened.project.clips[0].len), (864, 512));
     }
 
     #[test]
@@ -1003,5 +1160,37 @@ mod tests {
         assert_eq!((s.project.automation[0].clone(), s.project.channels[0].volume), (auto, 0.9));
         run(&mut s, "edit.undo", json!({}));
         assert!(s.project.automation.is_empty() && s.project.channels[0].volume == 0.5);
+    }
+
+    #[test]
+    fn faders_moved_together_while_recording_write_every_curve() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 4 * 384}));
+        run(&mut s, "transport.mode", json!({"mode": "song"}));
+        let volume = |insert: usize| Target::InsertVolume { insert };
+        for insert in [1, 3] {
+            run(&mut s, "automation.add", json!({"target": volume(insert), "place": true}));
+        }
+        run(&mut s, "options.recordAutomation", json!({}));
+        run(&mut s, "transport.record", json!({"on": true}));
+        run(&mut s, "transport.play", json!({}));
+        let mut block = vec![0.0f32; 2 * 4800];
+        (0..4).for_each(|_| s.with_renderer(|r| r.render(&mut block)));
+        let (steps, curves, middle) = (s.history().0.len(), s.project.automation.clone(), s.project.mixer[2].volume);
+
+        // The fader of track 3, moved with track 1: both curves take the new level where the song is.
+        run(&mut s, "mixer.set", json!({"insert": 3, "inserts": [1, 3], "volume": 0.3, "drag": "fader"}));
+        let tick = s.with_renderer(|r| r.pos_ticks()).floor();
+        let level = s.project.automation_level(&volume(1)).unwrap();
+        assert_eq!(s.project.automation.len(), 2, "no curve for a track that was not moved");
+        for clip in &s.project.automation {
+            assert!(close(clip.curve_at(tick).unwrap(), level), "{:?}: {:?}", clip.target, clip.points);
+        }
+        assert_eq!((s.project.mixer[1].volume, s.project.mixer[2].volume, s.project.mixer[3].volume), (0.3, middle, 0.3));
+        // The pass is one step.
+        assert_eq!(s.history().0.len(), steps + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.automation, curves);
     }
 }

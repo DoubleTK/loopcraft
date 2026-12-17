@@ -35,6 +35,10 @@ With the draw tool:
 - Click the clip to add a point; drag a point to move it. Right-click a point for its menu.
 - Drag the handle in the middle of a stretch to bend it.
 
+With the draw or select tool, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+drag inside a trimmed clip slides the curve under it
+without moving the clip: left to play a later part of the curve. It stops where the curve starts and
+ends. Other clips of the same curve keep playing the part they did.
+
 ![An automation clip for the Lead track's volume in the playlist, with the menu of one of its points open on the Mode submenu](images/automation-clip.png)
 
 The point menu:
@@ -48,6 +52,25 @@ The point menu:
 | Copy value, Paste value | |
 | Delete | |
 
+## Merging clips
+
+Select automation clips of one parameter that follow each other, each starting where the one before
+ends (on one track or on several), open the menu of one of them and choose **Merge selected clips**.
+One new clip takes their place on the first clip's track: its curve is what each of them played, at
+the same song positions, and it drives the first clip's parameter. Where two clips meet at the same
+level the new curve has a single point.
+
+The curves of the clips you merged stay as they were, so their other placements in the playlist play
+on unchanged. Undo brings the clips back. Clips with a gap between them, overlapping clips, clips of
+different parameters, a muted clip next to one that is not, clips on a muted track next to ones on a
+track that plays, and a clip with its LFO on are not merged. Neither is a clip that starts or ends
+inside a curved or stepped stretch of its curve (move that edge onto a point first), nor clips that
+another playing clip of the same parameter plays over in one place and under in another, which one
+clip cannot reproduce. Tempo clips are merged only while every tempo clip in the playlist, merged or
+not, is made of straight lines and holds (and has no LFO on): song time under a curved or stepped
+tempo stretch is worked out in steps between the clips' edges and points, which a merge moves, so the
+song's timing could change.
+
 ## The automation editor
 
 Double-click a clip, or open its menu (the triangle at its top right) and choose **Edit curve…**,
@@ -60,6 +83,9 @@ for the curve at full size.
 - **Select**: drag a box around points; drag the selection to move it as one.
   <kbd>Ctrl</kbd>+<kbd>A</kbd> selects every point, <kbd>Delete</kbd> removes the selected ones.
 - **Snap**: points land on the grid of the toolbar's snap setting.
+- **Slide**: dragging a point takes every point after it along, keeping their spacing and levels.
+  The switch also applies when you drag a single point with Select or in the Playlist.
+  Full-length Playlist clips follow the end of the curve. Trimmed clips keep their length.
 - The scale at the left reads in the target's units.
 
 Along the bottom: **Simplify** (drops points a straight line already covers, within the tolerance in

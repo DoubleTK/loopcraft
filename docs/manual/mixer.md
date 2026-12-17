@@ -17,14 +17,16 @@ From top to bottom of a strip:
 
 | Control | What it does |
 |---|---|
-| Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click) to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again, and so does moving, adding or deleting a mixer track. Double-click to rename it. Right-click for the track menu |
+| Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click) to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again, and so does moving, adding or deleting a mixer track, or an undo or redo. Double-click to rename it. Right-click for the track menu |
 | Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone |
-| Knob | Pan |
+| Upper knob | Pan |
+| Lower knob | Stereo width. Drag from 0% (mono) to 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
 | Readout | The highest peak since the last reset, in dB. It turns red once the track has gone over 0 dB. Click to reset |
 | Fader and meter | Level. Drag; hold <kbd>Alt</kbd> for fine steps; double-click for 0 dB. With several tracks selected, the fader of any of them sets them all to the same level, as one undo step. Right-click for **Create automation clip**, **Link to controller…** and **Reset this track** |
 | Small knob and light at the foot | Routing from the selected track: see below |
 
-The master stays in view while the other strips scroll with the bar underneath.
+The master stays in view while the other strips scroll with the bar underneath. In a short mixer
+pane, use **Stereo width** in the track menu when the lower knob is hidden.
 
 ## Routing, sends and sidechain
 
@@ -79,14 +81,20 @@ an effect from the [browser](browser.md) onto a strip.
 ## The track menu
 
 Right-click a strip's name: **Rename…**, **Color…**, **Route *channel* here** (the channel selected
-in the rack), **Copy state to** (name, colour, level, pan, polarity and effects to another track;
-routing stays), **Reverse polarity**, **Move left**, **Move right**, **Add track after**,
-**Save state…** and **Load state…** (a `.loopmix` file), **Reset**, **Delete track**.
+in the rack), **Copy state to** (name, colour, level, pan, polarity, width and effects to another
+track; routing stays), **Reverse polarity**, **Stereo width**, **Move left**, **Move right**,
+**Add track after**, **Save state…** and **Load state…** (a `.loopmix` file), **Reset**,
+**Delete track**.
 
 **Reverse polarity** flips both channels after the track's level and pan controls. If two aligned
 recordings of the same signal have opposite polarity, reversing one makes them add together. If the
 recordings are identical, aligned and at equal levels, reversing one makes them cancel to silence.
 A tick shows that polarity is reversed. The project saves this setting. Choose it again to turn it off.
+
+**Stereo width** narrows or widens the track's stereo image before its level and pan: **Mono** sends
+the same signal to both sides, **100%** leaves it as it comes, and **150%** and **200%** raise the
+difference between the sides. A signal that is already the same on both sides stays as it is. The
+project saves the width, and `mixer.set` takes any width from 0 to 2.
 
 Deleting a track sends its channels to the master and removes the sends to it, its automation clips
 and its controller links. Moving a track keeps everything that points at it pointing at it. An
@@ -104,7 +112,7 @@ with taller meters. **+** beside it adds a track after the selected one.
 
 <kbd>←</kbd> and <kbd>→</kbd> go from a control to the same control of the strip beside it, and
 the mixer scrolls along; <kbd>↑</kbd> and <kbd>↓</kbd> go along a strip, except on the pan knob,
-the fader and the send knob, which they turn (<kbd>Tab</kbd> steps off those). See
+stereo width knob, fader and send knob, which they turn (<kbd>Tab</kbd> steps off those). See
 [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
 
 ## Known limits

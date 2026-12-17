@@ -111,6 +111,23 @@ fn a_switch_curve_is_the_switch_and_a_send_curve_the_send() {
 }
 
 #[test]
+fn a_slipped_clip_plays_its_curve_from_its_offset_and_another_from_its_own() {
+    let mut p = Project::default();
+    p.automation.push(AutomationClip {
+        target: Target::InsertPan { insert: 1 },
+        points: vec![AutoPoint::at(0, 0.0), AutoPoint::at(384, 1.0)],
+        ..AutomationClip::default()
+    });
+    // The four-beat curve trimmed to two beats and slipped by one, then placed whole later on.
+    p.clips.push(Clip { offset: 96, ..clip(0, 0, 192, ClipSource::Automation { index: 0 }) });
+    p.clips.push(clip(1, 768, 384, ClipSource::Automation { index: 0 }));
+    // Each value playing at `pos`, in hundredths.
+    let at = |pos: f64| automation_at(&p, pos).map(|(_, value)| (value * 100.0).round() as i32).collect::<Vec<_>>();
+    assert_eq!([at(0.0), at(96.0), at(192.0)], [vec![25], vec![50], vec![]], "beats two and three, under a clip that stays put");
+    assert_eq!([at(768.0), at(864.0)], [vec![0], vec![25]], "the other clip plays the curve from its start");
+}
+
+#[test]
 fn the_newer_targets_are_written_in_place_and_put_back() {
     let project = Arc::new(song());
     let mut live = realtime::Live::of(&project).unwrap();

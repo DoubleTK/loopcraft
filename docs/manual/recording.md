@@ -29,8 +29,13 @@ recording was checked against a scripted clock; what needs a device was not.
   selected channel, and the keyboard plays like an instrument:
   - **Velocity**: beside each port, a curve for how hard its notes play. **Soft** makes light
     touches louder, **Hard** asks for a firmer strike, **Fixed** plays every note at one velocity;
-    the percentage is how far the curve bends (or that one velocity). It comes before the channel's
-    own **Vel > vol** and **Fixed vel**.
+    the percentage is how far the curve bends (or that one velocity). **Custom** follows points you
+    place: its **Edit** button opens a graph under the ports, with how hard a key is struck running
+    to the right and how hard it plays upwards. Click to add a point (up to 16), drag one to move
+    it, right-click one to take it away, and **Straight** takes them all away. Beside the graph the
+    same works from the keyboard: pick a point, set its **Struck** and **Plays** velocities with the
+    arrow keys, or **Add** and **Remove** points. The last key struck on that port shows where it
+    lands. It comes before the channel's own **Vel > vol** and **Fixed vel**.
   - **Sustain pedal**: while it is down, keys you let go keep sounding (keys of the typing keyboard
     and the Touch controller too) until it lifts. A recorded note lasts until then.
   - **Pitch wheel**: bends the selected channel by up to its **Bend range** (a channel setting, two
@@ -54,12 +59,32 @@ A click on the piano roll's ruler places the cursor. Nothing has to be playing.
 
 ## Recording notes
 
-1. Pattern mode, select the channel, arm **Record** (<kbd>Shift</kbd>+<kbd>R</kbd>), press Play.
+1. Pattern mode, select the channel, arm **Record** (<kbd>Shift</kbd>+<kbd>R</kbd>), press Play (with
+   **Record starts playback** on, arming Record plays).
 2. Play. The notes land in the looping pattern, on the grid.
 3. Stop. The take is one undo step. **Tools ▸ Macros ▸ Cancel recording** throws the take away
    instead.
 
-Recording writes into a pattern: in song mode the hint bar asks you to switch.
+### Recording into the song
+
+In song mode the notes go into the selected pattern, and the pattern goes into the playlist where
+playback began, on the first free track. To choose the track, place an empty clip of the pattern
+there first: the take records into it and the clip grows to fit what you play, with no second clip.
+While **Record** is armed, playback can continue past the last clip. An End marker still sets the
+song boundary. Stop finishes held and sustained notes. If the song loops back before the take’s
+clip, notes played there go in a clip covering that earlier part of the loop. One undo restores
+the notes and clips to their state before the take.
+
+The take stays in the pattern selected when recording began, even if you move it in the pattern
+list. Removing that pattern, using Undo or Redo, or opening another project ends the active take.
+Held notes follow their channel when you reorder the rack. With Blend off, switching channels
+before Stop keeps replacement on the channels you played. A pass over the song where you play no
+keys (recording only audio or automation, say) leaves the notes as they are. Seeking ends held
+notes at the position you left.
+
+A note that snaps to the end of a loop lands at the start of the next lap if recording continues
+there. At an End marker, or if you stop before the loop repeats, it lands on the last playable
+grid position.
 
 Options that change how a take is made, all in the Options menu:
 
@@ -67,12 +92,15 @@ Options that change how a take is made, all in the Options menu:
 |---|---|
 | Metronome (<kbd>Ctrl</kbd>+<kbd>M</kbd>) | A click on every beat while playing |
 | Recording precount | Recording starts after one bar of count-in |
-| Start on input | The song waits; the first note or sound starts it |
+| Start on input | The song waits; the first note or sound starts it. With Record off, the first note starts playback and is not written |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
 | Loop record | On: the pattern keeps looping and every lap adds notes. Off: writing stops after the first lap |
+| Record starts playback | Arming Record with the song stopped also starts it: one press begins a take |
+| Stop disarms Record | Stop also turns Record off, so the next Play only plays |
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |
 | Monitor input | The live audio input is heard through a mixer track (off by default: use headphones) |
-| Auto scrolling | The windows follow the playhead |
+| Auto scrolling | The playlist and the piano roll follow the playhead, turning a page when it reaches the edge |
+| Smooth scrolling | With Auto scrolling on, they scroll continuously instead, the playhead held in the middle of the window (not with Reduce motion on: they turn pages) |
 
 ## Recording audio
 
@@ -141,12 +169,21 @@ is put where the song starts.
 mixer track chosen beside it, so its effects, fader and meter apply. It is off by default and is
 never switched on when LoopCraft starts: a microphone near the speakers feeds back. It adds one
 output buffer of latency to what the devices have, and needs the input and the output at the same
-sample rate. If the input stops for a moment the monitor goes silent for a moment; if the output
+sample rate: if the output comes back from an outage at another one, monitoring goes silent,
+switches itself off and says why. If the input stops for a moment the monitor goes silent for a moment; if the output
 falls behind, the oldest sound is dropped (a click) rather than the monitor drifting later.
 
 The meter beside it shows the input's level while the input is open (monitoring, a take or a
 measurement). The red light lights when the input reaches full scale and stays lit until you click
 it; a take that clipped says so in the hint bar.
+
+### If the output drops out during a take
+
+The song stands still until the output is back, then goes on from there. The take goes on too: what
+the input heard in between is left out, so what you play after it lands where you played it, give or
+take a few milliseconds. If the input comes back after the output, the take is silent for as long as
+the song played without it. The cut can be heard if something was sounding. If you stop while the output is
+still gone, what you played since it went is kept.
 
 ### Long takes
 
@@ -154,7 +191,8 @@ A take is written to disk as it is recorded (`Unfinished take 1.wav` in the reco
 a long one costs no memory while it runs. When you stop it becomes a file of its own and the
 unfinished one goes; a cancelled take leaves nothing behind. A take is as long as LoopCraft reads
 back of a file at the output's rate, some 93 minutes at 48 kHz: there it stops, the hint bar says
-so and the take is kept. If the disk fills while a take is recorded, what came before is kept and
+so and the take is kept. If the output comes back from an outage at a higher rate, a take that would
+be too long at it is kept at half that rate (or half again). If the disk fills while a take is recorded, what came before is kept and
 the hint bar says why. If there is no room to keep it as its own file, the unfinished one stays
 where it is and the hint bar says where.
 

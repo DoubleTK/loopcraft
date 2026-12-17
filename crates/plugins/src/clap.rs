@@ -17,8 +17,8 @@ use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
     CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
     CLAP_EVENT_TRANSPORT, CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
-    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, clap_event_header, clap_event_midi, clap_event_note, clap_event_note_expression,
-    clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING, clap_event_header, clap_event_midi, clap_event_note,
+    clap_event_note_expression, clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle};
@@ -36,7 +36,7 @@ use clap_sys::plugin::clap_plugin;
 use clap_sys::process::clap_process;
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
-use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Saver, Touch, Transport};
+use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Saver, Touch, Transport};
 
 use crate::{guard, main_thread};
 
@@ -903,9 +903,11 @@ fn fixed(x: f64, factor: i64) -> i64 {
 }
 
 /// Where the song is, as CLAP tells a plugin: its tempo, signature, play state and position in
-/// quarter notes and in seconds. No loop is told.
+/// quarter notes and in seconds, and the loop region playback goes round, when it does.
 fn transport_of(t: &Transport) -> clap_event_transport {
     let playing = if t.playing { CLAP_TRANSPORT_IS_PLAYING } else { 0 };
+    let looped = if t.cycle.is_some() { CLAP_TRANSPORT_IS_LOOP_ACTIVE } else { 0 };
+    let cycle = t.cycle.unwrap_or(Cycle { start: 0.0, end: 0.0, start_seconds: 0.0, end_seconds: 0.0 });
     clap_event_transport {
         header: clap_event_header {
             size: size_of::<clap_event_transport>() as u32,
@@ -914,15 +916,20 @@ fn transport_of(t: &Transport) -> clap_event_transport {
             type_: CLAP_EVENT_TRANSPORT,
             flags: 0,
         },
-        flags: CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE | playing,
+        flags: CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+            | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
+            | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+            | playing
+            | looped,
         song_pos_beats: fixed(t.quarters, CLAP_BEATTIME_FACTOR),
         song_pos_seconds: fixed(t.seconds, CLAP_SECTIME_FACTOR),
         tempo: if t.tempo.is_finite() && t.tempo > 0.0 { t.tempo } else { 120.0 },
         tempo_inc: 0.0,
-        loop_start_beats: 0,
-        loop_end_beats: 0,
-        loop_start_seconds: 0,
-        loop_end_seconds: 0,
+        loop_start_beats: fixed(cycle.start, CLAP_BEATTIME_FACTOR),
+        loop_end_beats: fixed(cycle.end, CLAP_BEATTIME_FACTOR),
+        loop_start_seconds: fixed(cycle.start_seconds, CLAP_SECTIME_FACTOR),
+        loop_end_seconds: fixed(cycle.end_seconds, CLAP_SECTIME_FACTOR),
         bar_start: fixed(t.bar_start, CLAP_BEATTIME_FACTOR),
         bar_number: i32::try_from(t.bar).unwrap_or(i32::MAX),
         tsig_num: u16::try_from(t.beats.max(1)).unwrap_or(u16::MAX),

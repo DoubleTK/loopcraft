@@ -18,3 +18,7 @@ loopcraft-midi = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 craft-atomic = { workspace = true }
+
+# The fuzz tests time a render by its thread's CPU time, which needs this clock call (Linux; elsewhere the wall clock).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true }

@@ -42,8 +42,9 @@ const FADE: usize = 64;
 const SPINS: usize = 2000;
 
 /// (pattern, local range start and end, local→song shift, performance lane from 1, or 0 for the
-/// song's): a stretch of a pattern a block plays.
-pub(crate) type Span = (usize, f64, f64, f64, usize);
+/// song's, whether to resume cut notes, arrangement clip index): a stretch of a pattern a
+/// block plays.
+pub(crate) type Span = (usize, f64, f64, f64, usize, bool, Option<usize>);
 /// (channel, block frame, key to reach, frames it takes): a slide note a block starts.
 pub(crate) type Slide = (usize, usize, f32, f64);
 
@@ -478,7 +479,7 @@ impl Renderer {
 
     /// Swaps `staged` in and answers with what it replaced, for the caller to drop after it has
     /// let go of the renderer. Nothing is allocated or freed here. Setting the sample rate ends
-    /// the sounding notes: their pitch is bound to the old one.
+    /// the sounding notes: their pitch is bound to the old one. Audio clips go on mid-way.
     #[must_use = "drop what was replaced after letting go of the renderer"]
     pub fn install(&mut self, mut staged: Staged) -> Staged {
         if let Some((rate, impulses)) = &mut staged.rate {
@@ -490,11 +491,16 @@ impl Renderer {
             self.sample_rate = *rate;
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
+            self.carried.clear();
+            // The audio clips under the playhead start again from where it is, as after a seek.
+            self.seeked = true;
             // What waited to start was timed at the old rate: it goes with them.
             self.waiting.clear();
             self.handoffs.clear();
             // What the Envelope Controllers heard of those notes ends with them.
             self.gates.clear();
+            // An output opened: the live input goes on from now, not from when the last one went.
+            self.monitor.restart();
         }
         // Where each Envelope Controller stands, read before the chains change under it.
         let (moved, envelopes) = &mut staged.envelopes;
@@ -529,6 +535,10 @@ impl Renderer {
                     false
                 }
             });
+            // A key held on a channel that is gone can never come up: what it played elsewhere
+            // (a layer's children) is let go now.
+            let project = self.project.clone();
+            self.let_go(|held| held.is_some_and(|(id, _)| !project.channels.iter().any(|ch| ch.id == id)));
         }
         // The plugins' new copies, with the project (and rate) they were loaded for: the ones
         // played from now on, and the live ones.
@@ -595,6 +605,7 @@ impl Renderer {
             + mix.slides.capacity()
             + mix.defers.capacity();
         let notes = self.voices.capacity()
+            + self.carried.capacity()
             + self.events.capacity()
             + self.chord.capacity()
             + self.clicks.capacity()

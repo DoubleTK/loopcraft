@@ -27,6 +27,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 use loopcraft_ui_egui::{AudioRecorder, InputInfo, Latency, Monitored, TakeFile};
 
+use crate::song_clock::SongClock;
+
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
 struct PendingProbe {
@@ -54,6 +56,8 @@ struct Shared {
     /// Frames in the latest callback, and how many frames before it the first was captured (0: not said).
     block: AtomicU32,
     delay: AtomicU32,
+    /// Counts the take's frames against the song.
+    clock: Arc<SongClock>,
 }
 
 /// Input channel `channel` (and the next, as a stereo pair) goes into `ring`.
@@ -93,6 +97,7 @@ pub struct CpalIn {
     last: Option<(String, InputInfo)>,
     /// An in-flight background format probe so ALSA/PulseAudio never blocks the interface thread.
     probe: Option<PendingProbe>,
+    clock: Arc<SongClock>,
 }
 
 fn stream<T: SizedSample>(
@@ -128,6 +133,7 @@ where
                 if shared.taking.load(Ordering::Relaxed) {
                     // The receiver is gone once the input has closed: nothing left to do with the block.
                     let _ = tx.send(Msg::Data(data.iter().map(|s| f32::from_sample(*s)).collect()));
+                    shared.clock.capture(shared.clock.now(), data.len() / channels, rate);
                 }
             },
             |e| log::error!("audio input: {e}"),
@@ -210,7 +216,14 @@ fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), St
 
 impl CpalIn {
     pub fn new(device: Arc<Mutex<String>>) -> Self {
-        CpalIn { device, waker: None, open: None, taking: false, monitoring: false, last: None, probe: None }
+        CpalIn { device, waker: None, open: None, taking: false, monitoring: false, last: None, probe: None, clock: Arc::default() }
+    }
+
+    /// Leaves out of a take what it captured while the song stood still, and puts silence where the song
+    /// played on without it: the output notes in `clock` how far the song is.
+    pub fn with_clock(mut self, clock: Arc<SongClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Wakes the UI thread when a background format probe finishes.
@@ -227,7 +240,7 @@ impl CpalIn {
     fn open(&mut self, tap: Option<Tap>) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let (data_tx, device, shared) = (tx.clone(), self.chosen(), Arc::new(Shared::default()));
+        let (data_tx, device, shared) = (tx.clone(), self.chosen(), Arc::new(Shared { clock: self.clock.clone(), ..Shared::default() }));
         let (name, held) = (device.clone(), shared.clone());
         let thread =
             std::thread::Builder::new().name("lc-audio-in".into()).spawn(move || run(data_tx, &rx, &ready_tx, &name, &held, tap)).map_err(|e| e.to_string())?;
@@ -258,6 +271,7 @@ impl AudioRecorder for CpalIn {
         open.tx.send(Msg::Begin(file)).map_err(|_| "the audio input stopped unexpectedly".to_string())?;
         // Each take is heard afresh.
         open.shared.peak.store(0, Ordering::Relaxed);
+        self.clock.begin(self.clock.now());
         open.shared.taking.store(true, Ordering::Relaxed);
         self.taking = true;
         Ok(())
@@ -269,10 +283,14 @@ impl AudioRecorder for CpalIn {
         }
         let open = self.open.as_ref().ok_or("the audio input stopped unexpectedly")?;
         open.shared.taking.store(false, Ordering::Relaxed);
+        let gaps = self.clock.end(open.rate);
         let (reply, taken) = mpsc::channel();
         let sent = open.tx.send(Msg::End(reply)).is_ok();
         // (The thread writes what is still queued before it answers.)
-        let file = taken.recv_timeout(Duration::from_secs(5)).ok().filter(|_| sent).flatten();
+        let mut file = taken.recv_timeout(Duration::from_secs(5)).ok().filter(|_| sent).flatten();
+        if let Some(file) = file.as_mut() {
+            gaps.into_iter().for_each(|gap| file.leave_out(gap.frames, gap.silence));
+        }
         if !self.monitoring {
             self.close();
         }

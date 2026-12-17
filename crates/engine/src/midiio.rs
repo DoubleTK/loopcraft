@@ -360,24 +360,120 @@ fn stem(path: &str) -> String {
 
 /// The file at `path`, its ticks counted as the project's.
 fn load(path: &str) -> Result<midi::Smf> {
-    let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
-    if std::fs::metadata(path).map_err(|e| failed(&e))?.len() > MAX_FILE {
-        return Err(failed(&format!("a MIDI file of more than {} MB is not read", MAX_FILE >> 20)));
-    }
-    let mut smf = midi::read(&crate::read_file(path).map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
+    project_midi(path, &read_midi_bytes(path)?)
+}
+
+fn project_midi(path: &str, bytes: &[u8]) -> Result<midi::Smf> {
+    let mut smf = midi::read(bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     smf.rescale(PPQ as u16);
     Ok(smf)
 }
 
+fn read_midi_bytes(path: &str) -> Result<Vec<u8>> {
+    let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
+    if std::fs::metadata(path).map_err(|e| failed(&e))?.len() > MAX_FILE {
+        return Err(failed(&format!("a MIDI file of more than {} MB is not read", MAX_FILE >> 20)));
+    }
+    crate::read_file(path).map_err(|e| failed(&e))
+}
+
+/// When a tick of the file plays, in seconds from its start, by its tempo map.
+fn clock(smf: &midi::Smf) -> impl Fn(u32) -> f64 {
+    let per_tick = move |bpm: f64| 60.0 / (bpm.max(1e-3) * f64::from(smf.ppq));
+    // (tick, seconds there, BPM from there on) at each tempo change.
+    let mut marks = vec![(0u32, 0.0f64, 120.0f64)];
+    for t in &smf.tempos {
+        let (at, secs, bpm) = marks.last().copied().unwrap_or((0, 0.0, 120.0));
+        let tick = t.tick.max(at);
+        marks.push((tick, secs + f64::from(tick - at) * per_tick(bpm), t.bpm));
+    }
+    move |tick| {
+        let i = marks.partition_point(|m| m.0 <= tick).saturating_sub(1);
+        marks.get(i).map_or(0.0, |&(at, secs, bpm)| secs + f64::from(tick.saturating_sub(at)) * per_tick(bpm))
+    }
+}
+
 /// How long the file plays, by its tempo map.
 fn seconds(smf: &midi::Smf) -> f64 {
-    let (mut at, mut bpm, mut secs) = (0u32, 120.0f64, 0.0);
-    let ends = std::iter::once((smf.ticks, 0.0));
-    for (tick, next) in smf.tempos.iter().map(|t| (t.tick.min(smf.ticks), t.bpm)).chain(ends) {
-        secs += f64::from(tick.saturating_sub(at)) * 60.0 / (bpm.max(1e-3) * f64::from(PPQ));
-        (at, bpm) = (at.max(tick), next);
+    clock(smf)(smf.ticks)
+}
+
+/// The sample rate of a MIDI file's preview: enough for its plain tone.
+const PREVIEW_RATE: u32 = 32_000;
+/// The most of a MIDI file a preview plays, the most notes it sounds, and the longest one note
+/// rings (the tone has died away by then), so that a huge file costs a bounded moment and memory.
+const PREVIEW_SECONDS: f64 = 300.0;
+const PREVIEW_NOTES: usize = 20_000;
+const PREVIEW_RING: f64 = 1.0;
+/// The fade in and out of each note of the preview tone.
+const PREVIEW_ATTACK: f64 = 0.005;
+const PREVIEW_RELEASE: f64 = 0.05;
+
+/// The notes of the MIDI file at `path` played at its timing by a plain, soft tone (no channel,
+/// no instrument, nothing in the project), and what the file holds as `file.midiInfo` says it.
+pub(crate) fn preview(path: &str) -> Result<(loopcraft_dsp::AudioBuffer, Value)> {
+    // The import reader normalizes through 960 PPQ. Audition the original event ticks.
+    let bytes = read_midi_bytes(path)?;
+    let mut result = info(&project_midi(path, &bytes)?, path);
+    let source = midi::read_legacy(&bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let (audio, limits) = render_preview(&source);
+    let mut warnings = source.warnings;
+    if !limits.is_empty() {
+        let notice = limits.join(", ");
+        result["summary"] = json!(format!("{notice} · Partial preview · {}", result["summary"].as_str().unwrap_or_default()));
+        warnings.insert(0, notice);
     }
-    secs
+    result["warnings"] = json!(warnings);
+    Ok((audio, result))
+}
+
+fn render_preview(smf: &midi::Smf) -> (loopcraft_dsp::AudioBuffer, Vec<String>) {
+    let time = clock(smf);
+    let mut notes: Vec<_> = smf.tracks.iter().flat_map(|t| &t.notes).collect();
+    notes.sort_by_key(|n| n.start);
+    let mut limits = Vec::new();
+    if notes.len() > PREVIEW_NOTES {
+        limits.push(format!("first {PREVIEW_NOTES} notes"));
+        notes.truncate(PREVIEW_NOTES);
+    }
+    let mut time_limited = false;
+    let mut ring_limited = false;
+    let rate = f64::from(PREVIEW_RATE);
+    let length = time(smf.ticks).min(PREVIEW_SECONDS) + PREVIEW_RELEASE;
+    let mut out = vec![0.0f32; (length * rate) as usize];
+    for n in notes {
+        let from = time(n.start);
+        if from >= PREVIEW_SECONDS {
+            time_limited = true;
+            break;
+        }
+        let duration = time(n.start.saturating_add(n.len)) - from;
+        ring_limited |= duration > PREVIEW_RING;
+        let held = duration.clamp(PREVIEW_ATTACK, PREVIEW_RING);
+        time_limited |= from + held > PREVIEW_SECONDS;
+        let hz = f64::from(loopcraft_dsp::note_hz(f32::from(n.key & 127)));
+        let w = std::f64::consts::TAU * hz;
+        let harmonic = if 2.0 * hz < rate / 2.0 { 0.3 } else { 0.0 };
+        let gain = f64::from(n.vel.clamp(1, 127)) / 127.0 * 0.25;
+        let first = (from * rate) as usize;
+        for (i, x) in out.iter_mut().skip(first).take(((held + PREVIEW_RELEASE) * rate) as usize).enumerate() {
+            let t = i as f64 / rate;
+            let envelope = (t / PREVIEW_ATTACK).min(1.0) * ((held + PREVIEW_RELEASE - t) / PREVIEW_RELEASE).clamp(0.0, 1.0) * (-3.0 * t).exp();
+            *x += (gain * envelope * ((w * t).sin() + harmonic * (2.0 * w * t).sin())) as f32;
+        }
+    }
+    // Many notes at once are turned down together, never clipped.
+    let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    if peak > 0.9 {
+        out.iter_mut().for_each(|x| *x *= 0.9 / peak);
+    }
+    if time_limited {
+        limits.push(format!("first {PREVIEW_SECONDS} seconds"));
+    }
+    if ring_limited {
+        limits.push(format!("{PREVIEW_RING} s hold limit"));
+    }
+    (loopcraft_dsp::AudioBuffer { sample_rate: PREVIEW_RATE, channels: vec![out] }, limits)
 }
 
 fn signature(smf: &midi::Smf) -> (u32, u32) {
@@ -1159,11 +1255,14 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     // from where the file lands, on a playlist track that plays it and is free there
     // ([`playing_track`]); false when no track takes it.
     let steps = |project: &mut Project, name: String, target: Target, levels: Vec<(u32, f32)>, length: &dyn Fn(u32) -> u32| {
-        let length = length(levels.last().map_or(0, |(tick, _)| *tick)).clamp(1, MAX_TICK);
+        let curve_end = levels.last().map_or(0, |(tick, _)| *tick);
+        let length = length(curve_end).clamp(1, MAX_TICK);
         let Some(lane) = playing_track(project, at, at.saturating_add(length)) else { return false };
         let points = levels.into_iter().map(|(tick, level)| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(tick, level) }).collect();
         project.automation.push(AutomationClip { name, target, points, ..AutomationClip::default() });
-        project.clips.push(clip(lane, at, length, ClipSource::Automation { index: project.automation.len() - 1 }));
+        let mut placement = clip(lane, at, length, ClipSource::Automation { index: project.automation.len() - 1 });
+        placement.audio.automation_trimmed = Some(length != curve_end.max(project.bars().at(at).len));
+        project.clips.push(placement);
         true
     };
 
@@ -1350,6 +1449,7 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
 /// pattern as the patterns move: `now` gives a pattern's new place by its old one, or nothing when
 /// it is gone, and then the dialog closes rather than import into whatever took its place.
 pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usize>) {
+    s.live.follow_patterns(&now);
     let Some(dialog) = &mut s.view.midi_import else { return };
     let Some(was) = dialog.options.pattern else { return };
     match now(was) {
@@ -1456,18 +1556,30 @@ fn tempo_map(project: &Project, song: bool) -> Vec<midi::Tempo> {
 
 /// The file of the song (or of pattern `pattern`, or of its channel `only`): see the module documentation for what is in it.
 fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, single: bool, expand: bool, r: &mut Report) -> midi::Smf {
-    // (pattern, first tick taken, one past the last tick taken, shift into song time)
-    let spans: Vec<(usize, u32, u32, i64)> = if song {
+    // (pattern, first tick taken, one past the last tick taken, shift into song time, clip)
+    let mut spans: Vec<(usize, u32, u32, i64, Option<&Clip>)> = if song {
         let clips = project.clips.iter().filter(|c| plays(project, c));
         clips
             .filter_map(|c| match c.source {
-                ClipSource::Pattern { index } => Some((index, c.offset, c.offset.saturating_add(c.len), i64::from(c.start) - i64::from(c.offset))),
+                ClipSource::Pattern { index } => Some((index, c.offset, c.offset.saturating_add(c.len), i64::from(c.start) - i64::from(c.offset), Some(c))),
                 _ => None,
             })
             .collect()
     } else {
-        vec![(pattern, 0, u32::MAX, 0)]
+        vec![(pattern, 0, u32::MAX, 0, None)]
     };
+    // As playback does, a clip that starts inside a note plays what is left of it, unless the
+    // piece of the same placement right before it played the note (from its start or carried on).
+    let resumes = expand && project.play_cut_notes;
+    if resumes {
+        // In song order, so each piece finds what the one before it played.
+        spans.sort_by_key(|&(_, from, _, shift, _)| i64::from(from) + shift);
+    }
+    // Where the pieces that played each written note start and end, and the song tick its
+    // note-off falls on, by (pattern, channel id, instrument id, note start, written note (none
+    // for an arpeggio's chord, which any of its keys leads), placement origin, track): one entry
+    // for each aligned copy that plays it.
+    let mut playing: BTreeMap<(usize, u32, u32, u32, Option<usize>, i64, usize), Vec<(u32, u32, f64)>> = BTreeMap::new();
     let score = only.is_some() && !expand;
     // A drum score carries piano-roll keys. Channel ten would make a kit interpret them as GM pieces.
     let midi_channels: Vec<u8> =
@@ -1476,15 +1588,17 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     // Swing delays every second sixteenth by up to a third of a step, as playback does.
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
     let (mut events, mut chord) = (Vec::with_capacity(channel::MAX_EVENTS), Vec::new());
-    for &(pattern, from, to, shift) in &spans {
-        let Some(pattern) = project.patterns.get(pattern) else { continue };
+    for &(index, from, to, shift, clip) in &spans {
+        let resume = clip.is_some_and(|c| resumes && c.offset > 0);
+        let Some(pattern) = project.patterns.get(index) else { continue };
         for (id, written) in &pattern.notes {
             let Some((ch, live)) = project.channels.iter().enumerate().find(|(_, c)| c.id == *id) else { continue };
             if only.is_some_and(|only| only != ch) || expand && !project.channel_audible(ch) {
                 continue;
             }
             let sounds = |n: &&Note| !n.muted && !n.slide;
-            for n in written {
+            let grouped = live.settings.arp() != 0;
+            for (i, n) in written.iter().enumerate() {
                 let at = if expand {
                     // The channel's time shift is in milliseconds: so many ticks at the tempo there.
                     let tempo = if song { tempo_at(project, (shift + i64::from(n.start)) as f64) } else { f64::from(project.tempo) };
@@ -1492,9 +1606,12 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 } else {
                     f64::from(n.start)
                 };
-                if at < f64::from(from) || at >= f64::from(to) {
+                // The ticks of a note cut by its clip's start that have already gone by.
+                let into = f64::from(from) - at;
+                if at >= f64::from(to) || (into > 0.0 && (!resume || !sounds(&n))) {
                     continue;
                 }
+                let (at, into) = (at.max(f64::from(from)), into.max(0.0));
                 if !sounds(&n) {
                     r.lost(if n.muted { "muted notes" } else { "slide notes" }, 1);
                     continue;
@@ -1505,17 +1622,6 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 r.lost("note releases", usize::from(n.release != 0.0));
                 events.clear();
                 if expand {
-                    chord.clear();
-                    if live.settings.arp() != 0 {
-                        // A chord is one arpeggio: its first note plays it, over the keys that start with it.
-                        let mut together = written.iter().filter(sounds).filter(|m| m.start == n.start);
-                        if together.next().is_some_and(|first| !std::ptr::eq(first, n)) {
-                            continue;
-                        }
-                        // (A MIDI file has no note filter: the tones are their keys.)
-                        chord.extend(std::iter::once(n).chain(together).take(16).map(|m| Tone::of(m.key)));
-                        Tone::order(&mut chord);
-                    }
                     let seed = n.start.wrapping_mul(131).wrapping_add(*id);
                     let played = Played {
                         key: n.key,
@@ -1529,7 +1635,46 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                         seed,
                         porta: false,
                     };
-                    channel::expand(&project.channels, ch, &played, &chord, &mut events);
+                    // A chord is one arpeggio: its first note still held plays it, on each instrument.
+                    // (A MIDI file has no note filter: the tones are their keys.)
+                    let tone = |m: &Note| Tone::of(m.key);
+                    channel::written(&project.channels, ch, (written, n), into, &mut chord, tone, |at_rack, instrument, chord, len| {
+                        let Some(c) = clip.filter(|_| resumes) else {
+                            channel::own(instrument, at_rack, &played, chord, len, &mut events);
+                            return;
+                        };
+                        // Each instrument carries on what it played in the piece just before, while that still sounds.
+                        let key = (index, *id, instrument.id, n.start, (!grouped).then_some(i), shift, c.track);
+                        // A placement that still plays past the cut from where that piece started
+                        // is another copy, stacked over it: this piece starts its own note.
+                        let stacked = |start: u32| {
+                            project.clips.iter().any(|p| {
+                                p.track == c.track
+                                    && p.start == start
+                                    && p.source == c.source
+                                    && i64::from(p.start) - i64::from(p.offset) == shift
+                                    && p.end() > c.start
+                                    && plays(project, p)
+                            })
+                        };
+                        let pieces = playing.entry(key).or_default();
+                        // Each aligned copy's piece carries one note on: a match is used up.
+                        let carried = (into > 0.0)
+                            .then(|| pieces.iter().position(|&(start, end, off)| end == c.start && off > f64::from(c.start) && !stacked(start)))
+                            .flatten();
+                        let off = match carried {
+                            Some(k) => pieces.swap_remove(k).2,
+                            None => {
+                                let before = events.len();
+                                channel::own(instrument, at_rack, &played, chord, len, &mut events);
+                                if events.len() == before {
+                                    return;
+                                }
+                                shift as f64 + at + len
+                            }
+                        };
+                        pieces.push((c.start, c.end(), off));
+                    });
                 } else {
                     events.push(Event {
                         channel: ch,

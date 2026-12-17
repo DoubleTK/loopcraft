@@ -94,6 +94,20 @@ fn a_ring_that_overflows_or_runs_dry_loses_sound_and_nothing_else() {
 }
 
 #[test]
+fn an_output_opened_again_at_the_same_rate_is_no_later_than_before() {
+    let mut r = quiet();
+    r.set_monitor(Some(0));
+    played(&mut r, 8, |_| 0.0);
+    // The output is gone and the input runs on, until the ring is full.
+    let ring = r.monitor_ring();
+    (0..RING_FRAMES * 3).for_each(|_| ring.push(0.1, 0.1));
+    let staged = r.basis().retune(48000.0);
+    drop(r.install(staged));
+    let out = played(&mut r, 8, |frame| if frame == 10 { 0.8 } else { 0.0 });
+    assert_eq!(out.iter().position(|s| *s != 0.0), Some(BLOCK + 10), "one block late, and nothing of the outage");
+}
+
+#[test]
 fn monitoring_allocates_nothing() {
     let mut r = quiet();
     r.set_monitor(Some(1));

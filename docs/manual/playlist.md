@@ -44,20 +44,37 @@ Any kind of clip can go on any track.
 | Paint | Drag to lay copies of the selected pattern end to end along a track |
 | Delete | Click or drag over clips to remove them |
 | Mute | Click a clip to mute or unmute it |
-| Slice | Click a clip to cut it in two at the grid |
+| Slice | Click a clip to cut it in two at the grid. Drag up or down across lanes to cut every clip you cross (and no other clip of its group) at the grid line nearest where you let go; <kbd>Esc</kbd> calls the stroke off. The cuts undo together |
 | Select | Drag a box around clips, click one to pick it, drag the selection to move it |
 
 With any tool:
 
-- Right-click a clip to delete it.
+- Right-click a clip to delete it; drag with the right button to delete every clip you pass over (only those: not the rest of their groups).
 - <kbd>Shift</kbd>+click adds a clip to the selection; <kbd>Shift</kbd>+drag drags a copy.
 - <kbd>Ctrl</kbd>+click slices a clip; <kbd>Ctrl</kbd>+drag on empty space selects.
 - <kbd>Alt</kbd> while dragging leaves the grid.
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
   <kbd>Ctrl</kbd>+<kbd>B</kbd> duplicates them to the right; <kbd>Delete</kbd> removes them.
+  <kbd>Shift</kbd>+drag anywhere on the ruler to set the repeat spacing for the selected clips.
+  For example, select a one-bar clip at bar 3, mark four bars elsewhere on the ruler, then press
+  <kbd>Ctrl</kbd>+<kbd>B</kbd> twice. The copies start at bars 7 and 11.
+  <kbd>Shift</kbd>+click the ruler to clear the time selection. Copies then use the full span
+  of the selected clips, from their earliest start to their latest end. Select the original clip
+  and duplicate it again to place a copy at bar 4.
 - <kbd>Ctrl</kbd>+<kbd>E</kbd> splits the selected clips at the playhead; <kbd>Ctrl</kbd>+<kbd>F</kbd>
   crossfades the selected audio clips (see [Crossfades](#crossfades)). Both work while the pointer is
   over the playlist and clips are selected.
+- <kbd>Shift</kbd>+<kbd>Q</kbd> quantizes the selected clips: each start moves to the nearest line of
+  the playlist's snap on its own, so with Step snap clips at ticks 22 and 50 land at 24 and 48.
+  Lengths, offsets and tracks stay; with snap set to (none) nothing moves. It works with the pointer
+  over the playlist or while the playlist's grid has the keyboard.
+
+A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
+that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
+left of a note it starts inside, from the clip's start. When playback runs through both pieces
+of a slice, the note rings across the cut. Starting playback or a range export at the cut plays
+the remaining part of the note, and an *As heard* MIDI export of the song writes it as a note from
+the clip's start. The choice is kept with the project.
 
 ## The clip menu
 
@@ -67,11 +84,25 @@ Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-c
 |---|---|
 | Mute, Duplicate | |
 | Slice at the playhead | Cuts the clip where the playhead is, when it is inside the clip |
+| Quantize start times | Moves the start of the clip, or of each selected clip, to the nearest snap line (<kbd>Shift</kbd>+<kbd>Q</kbd>) |
 | Split selected at the playhead | Cuts every selected clip the playhead lies inside (<kbd>Ctrl</kbd>+<kbd>E</kbd>) |
 | Make unique | Gives a pattern clip its own copy of the pattern, or an audio clip its own sampler channel. Both samplers use the original WAV, so you can retune one placement independently. Unfreeze a frozen track first. |
+| Replace with full pattern | Choose another pattern. This clip stays in place and plays the replacement from its beginning for its full length. |
+| Replace pattern and keep trim | Choose another pattern. This clip keeps its position, source offset and length. A clip trimmed to its second bar plays the replacement's second bar. |
 | Group, Ungroup | With two or more clips selected: they then move, mute and delete as one while **Options ▸ Enable groups** is on |
 | Consolidate selected clips to audio… | Bounces the clip, or the selected clips, in place: see below |
 | Select all of this source | Selects every clip of the same pattern or sound |
+| Select stacked clips | Selects every clip that lies exactly on top of another on its track (same start and length), leaving the lowest of each stack unselected |
+| Select overlapping clips | Selects every clip that overlaps a lower clip on its track, however much, leaving the lowest. Clips that only touch end to start do not overlap |
+
+To remove just the selected layers when clips are grouped, turn off **Options ▸ Enable groups**,
+press <kbd>Delete</kbd> over the Playlist, then turn groups back on. With groups enabled, Delete
+also removes other clips in the same groups.
+
+Automation can get the selected clip indices from the `clips` result of `playlist.selectStacked`
+or `playlist.selectOverlapping`. Both commands skip the hidden originals on frozen tracks.
+
+Undo after either replacement restores the clip's original pattern and trim.
 
 ### Consolidating clips to audio
 
@@ -116,7 +147,7 @@ Its menu adds:
 | Remove fades | |
 | Fade curve | Straight, equal power or S-curve, for both fades |
 | Crossfade | Fades the clip into its neighbours: see [Crossfades](#crossfades) |
-| Pitch and stretch… | The clip's own transpose (±24 semitones), fine pitch (±100 cents) and stretch (0.25 to 4 times as long) |
+| Pitch and stretch… | The clip's own transpose (±24 semitones), fine pitch (±100 cents), stretch (0.25 to 4 times as long) and Keep length (repitch at the same length) |
 | Fit to bars… | Stretches the clip to last that many bars |
 | Reset stretch | Back to the sample's own length |
 | Chop at transients… | Cuts the clip at the hits of its sample. Sensitivity sets how faint a hit still cuts |
@@ -155,7 +186,8 @@ in of the second to the length of the overlap. The two fades show as an X over t
   sampler's **Stretch quality** (Tonal or Rhythmic).
 - A clip's **pitch** on an unstretched clip plays the sample faster or slower, so what the clip
   plays gets shorter or longer. On a stretched clip the pitch changes and the length stays. To
-  repitch without changing the length, set the stretch to something other than 1 (1.01 will do).
+  repitch without changing the length at a stretch of 1, switch on **Keep length** in Pitch and
+  stretch…: the clip then plays a stretched copy at its pitch, as long as the sample.
 
 ## Tracks
 
@@ -225,7 +257,9 @@ Use it to save processor load on a finished track.
 
 ## The ruler
 
-- Click or drag to move the song position.
+- Click or drag to move the song position. With **Remember start position** on (Options menu, or
+  right-click the Stop button), Stop
+  goes back to the position you last set instead of the start, so every take starts there.
 - <kbd>Ctrl</kbd>+drag sets the **loop region**: in song mode, playback loops over it.
   <kbd>Ctrl</kbd>+click clears it.
 - <kbd>Shift</kbd>+drag makes a **time selection**. <kbd>Shift</kbd>+click clears it.
@@ -253,7 +287,7 @@ Right-click a marker to choose what it does in song mode, or to delete it.
 | End the song here | Red | The song ends here: playback wraps or stops, and an export is this long |
 | Jump to another marker | Blue | Playback goes on at the marker you pick in its submenu, or at the start of the song. Moving that marker takes the jump with it |
 | Pause here | Amber | Playback stops on the marker; Play goes on from it |
-| Stop here | Salmon | Playback stops and goes back to the start, as Stop does |
+| Stop here | Salmon | Playback stops and goes back to the start, as Stop does: with **Remember start position** on, to the position you last set instead |
 | Start recording | Pink | Record turns on as the song passes it |
 | Skip to the next marker | Teal | Playback passes over what lies between it and the next marker |
 
@@ -333,6 +367,7 @@ Right-click the selected stretch of the ruler.
 | Paste | Inserts what was copied at the start of the selection; what follows moves later |
 | Delete | Removes the stretch and closes the gap |
 | Insert silence | Opens a gap as long as the selection; clips across its start are cut there |
+| Insert time | Opens the same gap, but only the clips from its start on move later; a clip across its start stays whole |
 | Loop | Makes the selection the loop region |
 | Select clips | Selects the clips inside it |
 | Zoom | Zooms to it |
@@ -341,11 +376,25 @@ Right-click the selected stretch of the ruler.
 ## From the keyboard
 
 With the keyboard on the grid, a cursor a snap step wide stands on one track. The arrows move it
-(<kbd>Ctrl</kbd>+<kbd>←</kbd> <kbd>→</kbd>: a bar), <kbd>Enter</kbd> or <kbd>Insert</kbd> places
-the selected pattern (or the automation clip picked in the list) there, <kbd>Delete</kbd> removes
-the clip under it, <kbd>Shift</kbd>+arrows select, <kbd>Alt</kbd>+arrows move the selection and
-<kbd>+</kbd> and <kbd>−</kbd> make it longer or shorter. The full table is under
-[Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
+(<kbd>Ctrl</kbd>+<kbd>←</kbd> <kbd>→</kbd>: a bar) and <kbd>Shift</kbd>+arrows select. What is
+done there works on the selection, else on the clip under the cursor:
+
+1. <kbd>Enter</kbd> (or <kbd>Insert</kbd>) places the selected pattern (or the automation clip
+   picked in the list) at the cursor; on a clip, it selects it instead.
+2. <kbd>Alt</kbd>+<kbd>←</kbd> <kbd>→</kbd> move it a snap step, <kbd>Alt</kbd>+<kbd>↑</kbd>
+   <kbd>↓</kbd> a track, and the cursor goes along.
+3. <kbd>+</kbd> and <kbd>−</kbd> move its end a snap step later or earlier; <kbd>Alt</kbd>+<kbd>+</kbd>
+   and <kbd>Alt</kbd>+<kbd>−</kbd> its start, as a drag of its left edge does: what it plays stays
+   where it is. Trimming the clip under the cursor keeps the cursor on it, so the next press
+   trims the same clip. A start goes no earlier than the start of the song.
+4. <kbd>Delete</kbd> (or <kbd>Backspace</kbd>) removes it.
+
+With <kbd>Ctrl</kbd> held as well, a horizontal move or a trim goes one bar in the time signature at the cursor. Each press is one step to undo.
+These are commands (`playlist.cursorPlace`, `playlist.cursorEarlier`, `playlist.cursorStartLater`
+and the rest, in the [generated table](_generated/shortcuts.md)), so **Options ▸ Keyboard
+shortcuts** can give them other keys. Their keys work on the grid only, so they may be keys that do
+something else elsewhere (<kbd>Alt</kbd>+<kbd>←</kbd> jumps to a marker off the grid). The full
+table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
 
 ## Known limits
 
@@ -358,8 +407,9 @@ the clip under it, <kbd>Shift</kbd>+arrows select, <kbd>Alt</kbd>+arrows move th
   the two parts: the part that keeps the clip's end keeps the whole fade and stops where the fade
   had got to, and the other part fades over what was left of it, to or from silence. So the level
   dips at the cut instead of running on; drag the fade handles of the two parts to taste.
-- From the keyboard a clip is placed, moved, lengthened and removed; fades, gain, stretch and the
-  points of an automation clip are the pointer's (or the clip menu's and the automation editor's).
+- From the keyboard a clip is placed, selected, moved, trimmed at either end and removed; fades,
+  gain, stretch and the points of an automation clip are the pointer's (or the clip menu's and the
+  automation editor's).
 - A frozen clip stops at the end of the track's last clip unless the command is given a `tail`
   (`playlist.freezeTrack`); the track menu freezes without one.
 - Moving or deleting a frozen clip does not move or delete the hidden clips behind it.

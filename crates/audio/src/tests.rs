@@ -108,6 +108,22 @@ fn sampler_plays_audio_clips_and_resumes_mid_clip() {
     let mut block = [0.0f32; 1600];
     r.render(&mut block);
     assert!((block[1598] - 0.2624).abs() < 0.01, "resumed two seconds in: {}", block[1598]);
+
+    // An output that opens again, at the same rate or another, ends every voice: the clip goes on
+    // from where the song is, once.
+    for rate in [8000.0, 16000.0] {
+        r.set_sample_rate(rate);
+        let from = r.pos_ticks() / 96.0;
+        let mut block = vec![0.0f32; rate as usize / 5];
+        r.render(&mut block);
+        let frames = block.len() / 2;
+        // (Past the voice's fade in.)
+        for frame in frames / 2..frames {
+            let ramp = (from + frame as f64 / f64::from(rate)) as f32 * 0.125;
+            assert!((block[2 * frame] - ramp).abs() < 0.01, "{rate} Hz, frame {frame}: {} for {ramp}", block[2 * frame]);
+        }
+        assert_eq!(r.voice_count(), 1);
+    }
 }
 
 #[test]

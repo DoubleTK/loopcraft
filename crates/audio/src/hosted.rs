@@ -60,12 +60,24 @@ pub struct Transport {
     pub seconds: f64,
     /// The same in frames at the render's rate: whole frames, moved on by the frames played.
     pub samples: i64,
+    /// The loop region playback goes round, playing or not; none when it plays on to the end.
+    pub cycle: Option<Cycle>,
+}
+
+/// A loop region as a hosted plugin is told it: where it starts and ends in quarter notes from the
+/// start of the song, and in seconds through every tempo change on the way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cycle {
+    pub start: f64,
+    pub end: f64,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
 }
 
 impl Default for Transport {
-    /// Standing still at the start, at 120 BPM in 4/4.
+    /// Standing still at the start, at 120 BPM in 4/4, with no loop.
     fn default() -> Self {
-        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0, samples: 0 }
+        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0, samples: 0, cycle: None }
     }
 }
 

@@ -5,7 +5,8 @@
 //! under the project licence, and stay in key and on the grid.
 
 use loopcraft_project::{
-    AutoPoint, AutomationClip, Channel, Clip, ClipSource, CurveMode, EffectSlot, Lfo, LfoShape, Note, Pattern, PluginKind, Project, Rgb, Send, Target,
+    AudioProps, AutoPoint, AutomationClip, Channel, Clip, ClipSource, CurveMode, EffectSlot, Lfo, LfoShape, Note, Pattern, PluginKind, Project, Rgb, Send,
+    Target,
 };
 use serde_json::{Value, json};
 
@@ -111,7 +112,8 @@ fn faders(p: &mut Project, volumes: &[f32]) {
 
 fn place(p: &mut Project, track: usize, source: ClipSource, bar: u32, bars: u32) {
     let ticks = p.bar_ticks();
-    p.clips.push(Clip { track, start: bar * ticks, len: bars * ticks, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    let audio = AudioProps { automation_trimmed: matches!(source, ClipSource::Automation { .. }).then_some(false), ..Default::default() };
+    p.clips.push(Clip { track, start: bar * ticks, len: bars * ticks, offset: 0, source, muted: false, group: 0, audio });
 }
 
 /// Places pattern `index` on `track` at each of `bars`, `len` bars long.
@@ -730,6 +732,7 @@ mod tests {
         let placed = |source: ClipSource| built.clips.iter().any(|clip| clip.source == source);
         assert!((0..built.patterns.len()).all(|index| placed(ClipSource::Pattern { index })));
         assert!((0..built.automation.len()).all(|index| placed(ClipSource::Automation { index })));
+        assert!(built.clips.iter().filter(|c| matches!(c.source, ClipSource::Automation { .. })).all(|c| c.audio.automation_trimmed == Some(false)));
         let layered: Vec<u32> = built.channels.iter().flat_map(|c| c.settings.layer.clone()).collect();
         for c in &built.channels {
             assert!(

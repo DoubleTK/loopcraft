@@ -20,6 +20,7 @@ use crate::{Error, Result, Session};
 pub(crate) const EXPORT_PARAMS: &str = "path (a folder when split), format? (wav|flac|mp3|ogg|midi), mode? (song|pattern|loop), sample_rate? (MP3 32000|44100|48000), \
      bits? (16|24|32; FLAC 16|24), bitrate? (MP3 kbit/s: 128|160|192|256|320 and the format's others; Ogg Vorbis 64–500, about), dither? (at 16 bits), tail_mode? (cut|leave|wrap), tail? (seconds), normalize? (peak in dBFS, -60–0), split? (single|tracks|channels|lanes), \
      include_master? (include the full mix with mixer tracks, default true), master_fx? (false bypasses the master effects), \
+     insert_fx? (false bypasses the effects of every insert but the master), \
      expand? (MIDI: true writes what is heard), one_track? (MIDI: true writes one track for all channels), background? (true answers at once with {job}: see job.list)";
 
 pub const COMMANDS: &[Command] = &[
@@ -113,6 +114,8 @@ pub struct RenderOptions {
     pub split: Split,
     /// Off renders without the master insert's effects.
     pub master_fx: bool,
+    /// Off renders without the effects of every insert but the master.
+    pub insert_fx: bool,
     /// Include the full mix when exporting mixer tracks.
     pub include_master: bool,
     /// A MIDI file holds what is heard (arpeggios, echoes, layers, swing played out) instead of
@@ -136,6 +139,7 @@ impl Default for RenderOptions {
             normalize: None,
             split: Split::Single,
             master_fx: true,
+            insert_fx: true,
             include_master: true,
             expand: false,
             one_track: false,
@@ -166,6 +170,7 @@ impl RenderOptions {
         self.dither = flag(p, "dither").unwrap_or(self.dither);
         self.include_master = choice(p, "include_master", self.include_master)?;
         self.master_fx = flag(p, "master_fx").unwrap_or(self.master_fx);
+        self.insert_fx = flag(p, "insert_fx").unwrap_or(self.insert_fx);
         self.expand = flag(p, "expand").unwrap_or(self.expand);
         self.one_track = flag(p, "one_track").unwrap_or(self.one_track);
         if let Some(v) = p.get("normalize").filter(|v| !v.is_null()) {
@@ -291,7 +296,11 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
     check_length(s, seconds, o.sample_rate)?;
     let label = format!("Export {}", Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path));
     let made = jobs::run(s, p, label, None, |s| {
-        let project = (*s.project).clone();
+        let mut project = (*s.project).clone();
+        if !o.insert_fx {
+            // Only the render's copy: the master's own effects are `master_fx`'s to leave out.
+            project.mixer.iter_mut().skip(1).for_each(|insert| insert.effects.clear());
+        }
         let (parts, folder) = if o.split == Split::Single {
             (vec![Part { file: path.to_string(), ..Part::default() }], None)
         } else {
@@ -1006,6 +1015,59 @@ mod tests {
         let ((wet_frames, wet), (dry_frames, dry)) = (peak("wet.wav", true), peak("dry.wav", false));
         assert!(wet != dry && wet_frames > dry_frames, "the reverb rings on: {wet_frames} against {dry_frames}");
         assert_eq!(s.project.mixer[0].effects.len(), effects, "the project keeps its effects");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn insert_and_master_effects_are_left_out_independently() {
+        let dir = temp(&format!("insert-fx-{:?}", std::thread::current().id()));
+        let mut s = Session::default();
+        let mut click = vec![0.0f32; 64];
+        click[0] = 0.5;
+        s.add_sample("click", AudioBuffer { sample_rate: 22050, channels: vec![click] });
+        sampler(&mut s, "click", 0);
+        let channel = s.project.channels.len() - 1;
+        run(&mut s, "channel.set", json!({"channel": channel, "insert": 1}));
+        run(&mut s, "mixer.set", json!({"insert": 0, "volume": 1.0}));
+        // An echo half a second after the click on the insert, 6 dB less on the master.
+        run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "delay"}));
+        for (param, value) in [("time", 0.5), ("feedback", 0.0), ("wet", 1.0), ("ping_pong", 0.0)] {
+            run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "param": param, "value": value}));
+        }
+        run(&mut s, "mixer.addEffect", json!({"insert": 0, "kind": "widener"}));
+        for (param, value) in [("width", 1.0), ("gain", -6.0)] {
+            run(&mut s, "mixer.effect", json!({"insert": 0, "slot": 0, "param": param, "value": value}));
+        }
+        run(&mut s, "playlist.addClip", json!({"start": 0, "pattern": 0}));
+        let live = s.project.mixer.clone();
+        let mut export = |name: &str, insert_fx: Option<bool>, master_fx: bool| {
+            let path = dir.join(name).to_str().unwrap().to_string();
+            let mut p = json!({"path": path, "mode": "song", "sample_rate": 8000, "bits": 32, "tail": 1, "master_fx": master_fx});
+            if let Some(on) = insert_fx {
+                p["insert_fx"] = json!(on);
+            }
+            run(&mut s, "file.export", p);
+            read(&path).channels.swap_remove(0)
+        };
+        let loud = |x: &[f32]| x.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let (click, echo) = (|x: &[f32]| loud(&x[..200]), |x: &[f32]| loud(&x[200..]));
+        let both = export("both.wav", None, true);
+        let inserts = export("inserts.wav", Some(true), false);
+        let master = export("master.wav", Some(false), true);
+        let neither = export("neither.wav", Some(false), false);
+        // The insert effects are on unless left out: the echo follows the click.
+        assert_eq!(export("on.wav", Some(true), true), both);
+        assert!(echo(&both) > 0.05 && echo(&inserts) > 0.05, "{} {}", echo(&both), echo(&inserts));
+        // Without them the click stays dry: nothing follows it.
+        for dry in [&master, &neither] {
+            assert!(click(dry) > 0.1 && echo(dry) < 1e-4, "{} {}", click(dry), echo(dry));
+        }
+        // The master's 6 dB come with master processing alone, whatever the inserts do.
+        let ratio = click(&master) / click(&neither);
+        assert!((ratio - 0.5).abs() < 0.02, "{ratio}");
+        let ratio = echo(&both) / echo(&inserts);
+        assert!((ratio - 0.5).abs() < 0.02, "{ratio}");
+        assert_eq!(s.project.mixer, live, "the live mix is untouched");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

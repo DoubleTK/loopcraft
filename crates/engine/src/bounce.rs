@@ -503,6 +503,21 @@ mod tests {
     }
 
     #[test]
+    fn excess_clip_commands_leave_a_single_frozen_clip_alone() {
+        let (mut s, dir) = saved_session("freeze-selection");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        let before = s.project.clone();
+        s.execute("playlist.freezeTrack", &json!({"track": 0, "tail": 0})).unwrap();
+        for id in ["playlist.selectStacked", "playlist.selectOverlapping"] {
+            assert_eq!(s.execute(id, &json!({})).unwrap()["clips"], json!([]));
+        }
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
+        assert_eq!(s.project, before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_track_freezes_to_audio_that_plays_the_same_and_thaws_to_what_it_was() {
         let (mut s, dir) = saved_session("freeze");
         for step in [0, 4, 8, 12] {

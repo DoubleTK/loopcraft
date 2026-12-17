@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Touch, Transport};
+use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Touch, Transport};
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, BusDirection, BusDirections, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler,
     IComponentTrait, IComponentVtbl, IEditController, IEditControllerTrait, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
@@ -622,7 +622,18 @@ fn a_plugin_is_told_where_the_song_is() {
     let mut half = copy(&HALF, &[]);
     let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
     // Playing at 90 BPM in 3/4, a quarter note into the fourth bar (its first beat at 9 quarters).
-    let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0, samples: 320_000 };
+    let at = Transport {
+        playing: true,
+        tempo: 90.0,
+        beats: 3,
+        unit: 4,
+        quarters: 10.0,
+        bar_start: 9.0,
+        bar: 3,
+        seconds: 10.0 * 60.0 / 90.0,
+        samples: 320_000,
+        cycle: None,
+    };
     half.process(&[], &at, &mut l, &mut r);
     let Some(told) = TOLD.with(Cell::get) else { panic!("a process context is handed over") };
     let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid) as u32;
@@ -630,6 +641,15 @@ fn a_plugin_is_told_where_the_song_is() {
     assert_eq!((told.sampleRate, told.tempo, told.timeSigNumerator, told.timeSigDenominator), (48000.0, 90.0, 3, 4));
     assert_eq!((told.projectTimeMusic, told.barPositionMusic, told.projectTimeSamples), (10.0, 9.0, 320_000));
     assert_eq!(told.state & flag::kContTimeValid as u32, 0, "no clock but the song's is told");
+    let cycling = (flag::kCycleActive | flag::kCycleValid) as u32;
+    assert_eq!((told.state & cycling, told.cycleStartMusic, told.cycleEndMusic), (0, 0.0, 0.0), "no loop");
+
+    // Going round a loop over the third and fourth bars: told, in quarter notes, as bounds to go by.
+    let cycle = Cycle { start: 6.0, end: 12.0, start_seconds: 4.0, end_seconds: 8.0 };
+    half.process(&[], &Transport { cycle: Some(cycle), ..at }, &mut l, &mut r);
+    let Some(told) = TOLD.with(Cell::get) else { panic!("a process context is handed over") };
+    assert_eq!(told.state, known | flag::kPlaying as u32 | cycling);
+    assert_eq!((told.cycleStartMusic, told.cycleEndMusic), (6.0, 12.0));
 
     // Stopped, and with what makes no sense in it: told as standing still, never as a nonsense time.
     let broken = Transport { tempo: f64::NAN, quarters: f64::INFINITY, seconds: f64::NAN, samples: -5, beats: 0, unit: 0, ..Transport::default() };

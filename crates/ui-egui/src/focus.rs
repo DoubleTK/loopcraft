@@ -35,7 +35,8 @@
 //!   Down turn). A knob or a fader in a grid is turned by Up and Down only: Left and Right go on to
 //!   the cell beside it, Tab and Shift+Tab step off it;
 //! - **canvases** ([`Focus::canvas`]): the grids of the piano roll and the playlist have a cursor
-//!   of their own, moved and used by the keys listed there.
+//!   of their own, moved and used by the keys listed there, and by the shortcuts of the commands
+//!   whose shortcuts work there only ([`bindings`]).
 //!
 //! **The rule for keys.** A control that has the focus keeps only the bare keys it answers to
 //! itself: Space and Enter press it, Tab and the arrows move from it or adjust it, Home, End and
@@ -44,9 +45,7 @@
 //! A text field that is typed in keeps everything but the shortcuts with Ctrl. Escape (or a click
 //! anywhere else) lets go of the focus and gives Space and the rest back. Two things with the
 //! keyboard take more, and say so: an open menu takes the bare letters (they jump to its
-//! entries), and a canvas takes the keys of its cursor ([`CANVAS_KEYS`], with any modifier; for
-//! the piano roll the arrows and the combinations of its grid commands, [`Focus::canvas_with`])
-//! but leaves Space to the transport, since it has nothing to press.
+//! entries), and a canvas takes its cursor arrows and editing shortcuts. Space plays the transport.
 //!
 //! What a screen reader hears is written into egui's AccessKit tree by `hit` ([`describe`]) and
 //! refined by the helpers and call sites that know more ([`crate::widgets::access`]). All of it
@@ -170,9 +169,6 @@ struct Entry {
     enabled: bool,
 }
 
-/// The keys a canvas with the keyboard takes, with whatever modifiers are held.
-pub const CANVAS_KEYS: [Key; 11] =
-    [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Insert, Key::Delete, Key::Backspace, Key::Plus, Key::Equals, Key::Minus];
 /// The keys that move a cursor: a canvas with commands of its own takes them, whatever is held, as well.
 const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
 
@@ -180,6 +176,51 @@ const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::Ar
 /// each as the combination has them (Ctrl is Cmd on macOS).
 pub fn same_held(pattern: Modifiers, held: Modifiers) -> bool {
     (pattern.command, pattern.shift, pattern.alt) == (held.command, held.shift, held.alt)
+}
+
+/// The shortcuts of the commands whose shortcuts work only in `scope`
+/// ([`loopcraft_engine::Command::scope`]), as the user has bound them; none for no scope.
+pub fn bindings(scope: &str) -> Vec<(egui::KeyboardShortcut, &'static str)> {
+    let own = loopcraft_engine::COMMANDS.iter().filter(|c| !scope.is_empty() && c.scope == scope);
+    own.filter_map(|c| {
+        let keys = loopcraft_engine::prefs::shortcut_of(c.id);
+        let shortcut = crate::control::parse_shortcut(&keys).filter(|_| loopcraft_engine::gridkeys::reserved(&keys).is_none())?;
+        Some((shortcut, c.id))
+    })
+    .collect()
+}
+
+/// Whether the key `key`, pressed with `modifiers`, is the combination `shortcut`. Ctrl and Alt are
+/// as it says. So is Shift, but for + and −, which take Shift to type on some keyboards: there it
+/// does not count; and the key that has + on it (=) is +. (The same keys clash when a shortcut is
+/// bound: `prefs::scoped_keys`.)
+pub fn matches(shortcut: &egui::KeyboardShortcut, modifiers: Modifiers, key: Key) -> bool {
+    let plain = |key: Key| if key == Key::Equals { Key::Plus } else { key };
+    let (want, key) = (plain(shortcut.logical_key), plain(key));
+    let shift = shortcut.modifiers.shift == modifiers.shift || matches!(key, Key::Plus | Key::Minus);
+    want == key && shortcut.modifiers.command == modifiers.command && shortcut.modifiers.alt == modifiers.alt && shift
+}
+
+/// The command of `bound` ([`bindings`]) that the key `key`, pressed with `modifiers`, runs, and
+/// whether it runs it by a bar. Ctrl adds a bar to horizontal moves and trims.
+/// The canvas takes the keys this finds, and the canvas runs what this finds, so the two agree.
+pub fn resolve(bound: &[(egui::KeyboardShortcut, &'static str)], modifiers: Modifiers, key: Key) -> Option<(&'static str, bool)> {
+    let find = |modifiers: Modifiers| bound.iter().find(|(shortcut, _)| matches(shortcut, modifiers, key)).map(|(_, id)| *id);
+    let by_bar = || {
+        find(Modifiers { command: false, ctrl: false, mac_cmd: false, ..modifiers }).filter(|id| {
+            modifiers.command
+                && matches!(
+                    *id,
+                    "playlist.cursorEarlier"
+                        | "playlist.cursorLater"
+                        | "playlist.cursorStartEarlier"
+                        | "playlist.cursorStartLater"
+                        | "playlist.cursorEndEarlier"
+                        | "playlist.cursorEndLater"
+                )
+        })
+    };
+    find(modifiers).map(|id| (id, false)).or_else(|| by_bar().map(|id| (id, true)))
 }
 
 /// The Tab stops whose last cell is remembered.
@@ -257,13 +298,13 @@ pub struct Focus {
     entries_last: Vec<Entry>,
     /// Frames a menu that opens is still waited for: its first entry takes the focus.
     enter_menu: u8,
-    /// The canvas that has the keyboard, the one that says it has while the frame is laid out,
-    /// and the keys taken for it.
+    /// The canvas that has the keyboard, the one that says it has while the frame is laid out
+    /// (with the scope of its commands), and the keys taken for it.
     canvas: Option<Id>,
-    canvas_next: Option<Id>,
+    canvas_next: Option<(Id, &'static str)>,
     keys: Vec<(Modifiers, Key)>,
     /// The combinations of the commands of the canvas that has the keyboard ([`Focus::canvas_with`]);
-    /// `None` for one that takes [`CANVAS_KEYS`] whatever is held with them.
+    /// `None` for one that takes [`ARROWS`] whatever is held with them.
     canvas_takes: Option<Vec<egui::KeyboardShortcut>>,
     canvas_takes_next: Option<Vec<egui::KeyboardShortcut>>,
 }
@@ -363,18 +404,21 @@ impl Focus {
         self.tabbed = std::mem::replace(&mut self.tab, tab.is_some());
         std::mem::swap(&mut self.entries, &mut self.entries_last);
         self.entries.clear();
-        self.canvas = self.canvas_next.take().filter(|id| Some(*id) == at);
+        let canvas = self.canvas_next.take().filter(|(id, _)| Some(*id) == at);
+        self.canvas = canvas.map(|(id, _)| id);
         self.canvas_takes = self.canvas_takes_next.take();
         self.keys.clear();
         if let Some(entry) = self.entries_last.iter().copied().find(|entry| Some(entry.id) == in_menu) {
             self.menu_keys(ctx, entry);
-        } else if self.canvas.is_some() {
-            // The keys of its cursor are the canvas's whatever is held with them, and so are the
-            // combinations of its commands: no shortcut gets them.
+        } else if let Some((_, scope)) = canvas {
+            let own = if scope == loopcraft_engine::PLAYLIST_GRID { crate::playlist::bindings() } else { Vec::new() };
             let (keys, takes) = (&mut self.keys, &self.canvas_takes);
-            let taken = |key: &Key, modifiers: &Modifiers| match takes {
-                None => CANVAS_KEYS.contains(key),
-                Some(takes) => ARROWS.contains(key) || takes.iter().any(|s| s.logical_key == *key && same_held(s.modifiers, *modifiers)),
+            let taken = |key: &Key, modifiers: &Modifiers| {
+                ARROWS.contains(key)
+                    || match takes {
+                        Some(takes) => takes.iter().any(|s| s.logical_key == *key && same_held(s.modifiers, *modifiers)),
+                        None => resolve(&own, *modifiers, *key).is_some(),
+                    }
             };
             ctx.input_mut(|i| {
                 i.events.retain(|event| match event {
@@ -731,12 +775,13 @@ impl Focus {
     }
 
     /// The grid of an editor is laid out as `resp`: while it has the keyboard, the keys of its
-    /// cursor ([`CANVAS_KEYS`]) are its own, held modifiers and all, and are handed over here.
-    pub fn canvas(&mut self, ui: &Ui, resp: &Response) -> Vec<(Modifiers, Key)> {
+    /// cursor ([`ARROWS`]) are its own, held modifiers and all, and so are the shortcuts of
+    /// the commands of `scope` ([`bindings`]; none for ""). They are handed over here.
+    pub fn canvas(&mut self, ui: &Ui, resp: &Response, scope: &'static str) -> Vec<(Modifiers, Key)> {
         if self.at != Some(resp.id) {
             return Vec::new();
         }
-        self.canvas_next = Some(resp.id);
+        self.canvas_next = Some((resp.id, scope));
         let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
         std::mem::take(&mut self.keys)
@@ -749,7 +794,7 @@ impl Focus {
         if self.at == Some(resp.id) {
             self.canvas_takes_next = Some(takes);
         }
-        self.canvas(ui, resp)
+        self.canvas(ui, resp, "")
     }
 
     /// Whether a canvas has the keyboard: Space is not its own, and plays.
@@ -1957,6 +2002,101 @@ mod tests {
         press(&mut rig, none, Key::Space);
         assert!(rig.app().transport.playing, "Space is the transport's on a grid");
         press(&mut rig, none, Key::Space);
+
+        // Insert follows the default binding only.
+        rig.run("options.shortcut", json!({"command": "playlist.cursorPlace", "shortcut": "S"}));
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(clips(&rig), [(2, 576, 384)]);
+        press(&mut rig, none, Key::S);
+        rig.run("options.shortcut", json!({"command": "playlist.cursorDelete", "shortcut": "Z"}));
+        press(&mut rig, none, Key::Z);
+        assert_eq!(clips(&rig), [(2, 576, 384)]);
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!(clips(&rig).len(), 2);
+        rig.run("options.shortcut", json!({"command": "playlist.cursorLater", "shortcut": "S"}));
+        let start = rig.app().playlist.cursor.0;
+        press(&mut rig, ctrl, Key::S);
+        assert_eq!(rig.app().playlist.cursor.0, start + 384);
+        rig.run("options.resetShortcuts", json!({}));
+        press(&mut rig, none, Key::Insert);
+        assert_eq!(clips(&rig).len(), 2, "on a clip, Insert selects it");
+    }
+
+    #[test]
+    fn the_focused_playlist_only_deletes_with_its_bound_key_even_under_the_pointer() {
+        let mut rig = rig();
+        rig.run("options.shortcut", json!({"command": "playlist.cursorDelete", "shortcut": "D"}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.h.event(Event::PointerMoved(rig.rect("playlist.grid").center()));
+        rig.frames(3);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        assert!(rig.app().playlist.hovered);
+        assert_eq!(rig.app().playlist.selected, [0]);
+        let before = rig.app().session.project.clone();
+        for key in [Key::Delete, Key::Backspace] {
+            press(&mut rig, Modifiers::NONE, key);
+            assert_eq!(rig.app().session.project, before);
+        }
+        press(&mut rig, Modifiers::NONE, Key::D);
+        assert!(rig.app().session.project.clips.is_empty());
+        rig.run("options.resetShortcuts", json!({}));
+    }
+
+    #[test]
+    fn a_saved_tab_binding_cannot_edit_clips_on_leaving_the_playlist() {
+        let mut rig = rig();
+        rig.run("options.set", json!({"shortcuts": {"playlist.cursorDelete": "Tab"}}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.frames(3);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        assert_eq!(rig.app().session.project.clips.len(), 1);
+        assert!(crate::playlist::bindings().iter().all(|(_, id)| *id != "playlist.cursorDelete"));
+        press(&mut rig, Modifiers::NONE, Key::Tab);
+        assert_ne!(at(&rig), "playlist.grid");
+        assert_eq!(rig.app().session.project.clips.len(), 1);
+        rig.run("options.resetShortcuts", json!({}));
+    }
+
+    #[test]
+    fn playlist_edits_follow_the_signature_at_the_cursor() {
+        let mut rig = rig();
+        rig.run("marker.signature", json!({"bar": 2, "name": "7/8"}));
+        rig.h.get_by_label_contains("Playlist,").focus();
+        rig.frames(3);
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        press(&mut rig, ctrl, Key::ArrowRight);
+        press(&mut rig, Modifiers::NONE, Key::Enter);
+        let len = rig.app().session.project.clips[0].len;
+        press(&mut rig, Modifiers::ALT, Key::ArrowRight);
+        assert_eq!(rig.app().session.project.clips[0].start, 384 + 48);
+        press(&mut rig, ctrl | Modifiers::ALT, Key::ArrowRight);
+        assert_eq!(rig.app().session.project.clips[0].start, 384 + 48 + 336);
+        press(&mut rig, Modifiers::NONE, Key::Minus);
+        assert_eq!(rig.app().session.project.clips[0].len, len - 48);
+    }
+
+    #[test]
+    fn a_grid_shortcut_is_the_key_as_typed_and_ctrl_added_is_a_bar() {
+        let shortcut = |text: &str| crate::control::parse_shortcut(text).unwrap();
+        let bound = [
+            (shortcut("Minus"), "shorter"),
+            (shortcut("Alt+Plus"), "playlist.cursorStartEarlier"),
+            (shortcut("Equals"), "longer"),
+            (shortcut("S"), "playlist.cursorLater"),
+        ];
+        let (none, shift, alt, ctrl) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT, Modifiers::COMMAND | Modifiers::CTRL);
+        // = is +, and Shift does not count with + and −, whichever way it was bound.
+        assert_eq!(resolve(&bound, none, Key::Plus), Some(("longer", false)));
+        assert_eq!(resolve(&bound, shift, Key::Plus), Some(("longer", false)));
+        assert_eq!(resolve(&bound, shift, Key::Minus), Some(("shorter", false)));
+        assert_eq!(resolve(&bound, alt | shift, Key::Equals), Some(("playlist.cursorStartEarlier", false)));
+        assert!(matches(&shortcut("Shift+Plus"), none, Key::Equals));
+        // Ctrl added to a horizontal move or trim makes it a bar; other modifiers must be as bound.
+        assert_eq!(resolve(&bound, ctrl, Key::S), Some(("playlist.cursorLater", true)));
+        assert_eq!(resolve(&bound, ctrl | alt, Key::Plus), Some(("playlist.cursorStartEarlier", true)));
+        assert_eq!((resolve(&bound, alt, Key::S), resolve(&bound, shift, Key::S), resolve(&bound, none, Key::Q)), (None, None, None));
     }
 
     #[test]
