@@ -2281,7 +2281,7 @@ mod tests {
         assert_eq!(draw_at(&mut h, 411.0), Some(384));
         // A grid of its own, then back on the toolbar's, which it follows as that changes.
         click(&mut h, "playlist.snap");
-        click(&mut h, "playlist.snap.4");
+        click(&mut h, "playlist.snap.3");
         assert_eq!(h.state().session.view.arrange.snap, Some(Snap::Beat));
         assert_eq!(draw_at(&mut h, 1700.0), Some(1632));
         click(&mut h, "playlist.snap");
@@ -2308,7 +2308,7 @@ mod tests {
         assert!(playlist.right() <= piano.left() && piano.right() <= rig.rect("panel.playlist.float").left());
         assert!(rig.rect("playlist.snap").top() >= playlist.bottom());
         rig.click("playlist.snap");
-        rig.click("playlist.snap.4");
+        rig.click("playlist.snap.3");
         assert_eq!(rig.app().session.view.arrange.snap, Some(Snap::Beat));
         rig.click("panel.pianoRoll.tab");
         assert!(rig.has("piano.snap"));

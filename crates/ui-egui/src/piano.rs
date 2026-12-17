@@ -232,9 +232,10 @@ pub(crate) struct View {
     pub said: Option<(String, Said)>,
     /// The pattern and channel the cursor's Shift range (`anchor`) and `passing` belong to.
     keys_in: (usize, usize),
-    /// The span the last rotation went round, in the channel and pattern it was in and the
-    /// project it left: the next rotation goes round the same span while nothing has changed.
-    rotated: Option<(std::sync::Arc<Project>, (usize, usize), u64)>,
+    /// The span the last rotation went round, in the channel and pattern it was in, on the notes
+    /// it rotated (`None`: all of them) and the project it left: the next rotation of the same
+    /// notes goes round the same span while nothing has changed.
+    rotated: Option<(std::sync::Arc<Project>, (usize, usize), Option<Vec<usize>>, u64)>,
 }
 
 /// The project revision, pattern and channel a grid command's words were said in.
@@ -762,26 +763,27 @@ impl LoopcraftApp {
 
     /// Rotates [`Self::note_targets`] `by` ticks round the pattern (`note.rotate`), so that the other
     /// way brings them back: notes a time selection gave become the selection (once round they may
-    /// have left it), and while nothing else has changed the span is the last rotation's (one that
-    /// brought a note round from the last bar may have shortened an automatic pattern length).
+    /// have left it), and while the same notes go round with nothing else changed the span is the
+    /// last rotation's (one that brought a note round from the last bar, or took a long one there,
+    /// may have changed an automatic pattern length). Other notes go round the length as it is.
     pub(crate) fn rotate_notes(&mut self, by: i64) {
         let within = (self.session.channel, self.session.pattern);
+        let targets = self.note_targets();
         let mut params = json!({"by": by});
-        if let Some((project, at, span)) = &self.piano.rotated
-            && *at == within
+        if let Some((project, at, rotated, span)) = &self.piano.rotated
+            && (*at, rotated) == (within, &targets)
             && std::sync::Arc::ptr_eq(project, &self.session.project)
         {
             params["span"] = json!(span);
         }
-        let targets = self.note_targets();
         if let Some(targets) = &targets {
             params["indexes"] = json!(targets);
         }
         let Some(out) = self.exec("note.rotate", params) else { return };
-        if let Some(targets) = targets {
-            self.piano.select(targets, &self.session.project);
+        if let Some(targets) = &targets {
+            self.piano.select(targets.clone(), &self.session.project);
         }
-        self.piano.rotated = out["span"].as_u64().map(|span| (self.session.project.clone(), within, span));
+        self.piano.rotated = out["span"].as_u64().map(|span| (self.session.project.clone(), within, targets, span));
     }
 }
 
@@ -2179,10 +2181,12 @@ mod tests {
             h.run_steps(2);
         };
         let mut h = harness();
-        // A half beat of its own in 4/4: 48 ticks.
-        click(&mut h, "piano.snap");
-        click(&mut h, "piano.snap.3");
-        assert_eq!(h.state().session.view.piano.snap, Some(Snap::HalfBeat));
+        // A half beat of its own in 4/4: 48 ticks, last in the picker so the others keep their ids.
+        for (item, snap) in [("piano.snap.3", Snap::Beat), ("piano.snap.6", Snap::HalfBeat)] {
+            click(&mut h, "piano.snap");
+            click(&mut h, item);
+            assert_eq!(h.state().session.view.piano.snap, Some(snap));
+        }
         add(&mut h, &[0, 336]);
         press(&mut h, both, Key::ArrowRight);
         assert_eq!(notes(&h), [(48, 48, 60), (0, 48, 64)], "the last half beat comes round to the first");
@@ -2195,6 +2199,19 @@ mod tests {
         assert_eq!(notes(&h), [(48, 48, 60), (0, 48, 64)]);
         press(&mut h, both, Key::ArrowLeft);
         assert_eq!(notes(&h), [(0, 48, 60), (720, 48, 64)]);
+        // Other notes go round the length as it is now: a long note taken to the last half beat
+        // makes the pattern two bars, and the next note selected goes on into the second.
+        add(&mut h, &[336]);
+        h.state_mut().exec("note.add", json!({"start": 0, "key": 72, "len": 96}));
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![1];
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!((notes(&h), h.state().session.project.pattern_len(0)), (vec![(336, 48, 60), (336, 96, 72)], 768));
+        h.state_mut().piano.selected = vec![0];
+        press(&mut h, both, Key::ArrowRight);
+        assert_eq!(notes(&h), [(384, 48, 60), (336, 96, 72)]);
+        press(&mut h, both, Key::ArrowLeft);
+        assert_eq!(notes(&h), [(336, 48, 60), (336, 96, 72)], "the same notes back the same way");
         // A note the time selection gave stays the target once it has come round out of it.
         add(&mut h, &[0, 336]);
         h.state_mut().session.view.piano.range = Some((336, 384));
