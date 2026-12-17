@@ -59,12 +59,16 @@ fi
 
 echo "==> LoopCraft $VERSION for Linux $ARCH ($FORMATS, channel=${LOOPCRAFT_BUILD_CHANNEL:-stable})"
 
+# The man-and-completions example writes loopcraft-cli's man pages and shell completions below. It
+# is built in its own cargo run: built with the binaries, its dev-dependencies' features would be
+# unified into them. It runs on the build host, so a cross build still builds it for the host.
 if [ "$SKIP_BUILD" = 0 ]; then
   if [ -n "${CROSS_TARGET:-}" ]; then
     (cd "$ROOT" && cargo build --release --locked -p loopcraft -p loopcraft-cli --target "$CROSS_TARGET")
   else
     (cd "$ROOT" && cargo build --release --locked -p loopcraft -p loopcraft-cli)
   fi
+  (cd "$ROOT" && cargo build --release --locked -p loopcraft-cli --example man-and-completions)
 fi
 BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}release"
 WORK="$CARGO_TARGET_DIR/linux-package"
@@ -75,6 +79,22 @@ rm -rf "$WORK"
 install -Dm755 "$BIN/loopcraft" "$STAGE/usr/bin/loopcraft"
 install -Dm755 "$BIN/loopcraft-cli" "$STAGE/usr/bin/loopcraft-cli"
 "${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/loopcraft" "$STAGE/usr/bin/loopcraft-cli" 2>/dev/null || true
+# loopcraft-cli's man pages and shell completions, from its clap definition, written by the example
+# built above (a --skip-build run needs it built too). The example is a host binary, so it sits in
+# the host's release directory even when the packaged binaries are cross-compiled. zsh reads
+# site-functions on Fedora and openSUSE; the deb also links the completion into Debian's
+# vendor-completions (nfpm.yaml).
+CLI_DOCS="$CARGO_TARGET_DIR/release/examples/man-and-completions"
+if [ ! -x "$CLI_DOCS" ]; then
+  echo "error: $CLI_DOCS is not built (cargo build --release -p loopcraft-cli --example man-and-completions)" >&2
+  exit 1
+else
+  "$CLI_DOCS" "$WORK/cli-docs"
+  install -Dm644 -t "$STAGE/usr/share/man/man1" "$WORK"/cli-docs/*.1
+  install -Dm644 "$WORK/cli-docs/loopcraft-cli.bash" "$STAGE/usr/share/bash-completion/completions/loopcraft-cli"
+  install -Dm644 "$WORK/cli-docs/_loopcraft-cli" "$STAGE/usr/share/zsh/site-functions/_loopcraft-cli"
+  install -Dm644 "$WORK/cli-docs/loopcraft-cli.fish" "$STAGE/usr/share/fish/vendor_completions.d/loopcraft-cli.fish"
+fi
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 if [[ "$IS_NIGHTLY" = 1 ]]; then
   sed -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.loopcraft.nightly-v1|' \

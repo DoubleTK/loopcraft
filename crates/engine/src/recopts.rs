@@ -1,6 +1,6 @@
 //! Recording options and the recording in progress: the Options-menu switches (count-in, start on
-//! input, blend, loop record, step edit, auto scrolling), the pass over a pattern that played notes
-//! are recorded in, step recording, and the score log of what was played lately.
+//! input, blend, loop record, step edit, auto and smooth scrolling), the pass over a pattern that
+//! played notes are recorded in, step recording, and the score log of what was played lately.
 //!
 //! A frontend arms Record (`transport.record`), sends every key of the typing keyboard and of its
 //! MIDI inputs through `record.key`, and while a pattern plays with Record armed reports the pass
@@ -36,7 +36,9 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("options.loopRecord", "Loop record", "Options/Loop record", "", ON, |s, p| option(s, p, |o| &mut o.loop_record)),
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
+    cmd("options.rememberStart", "Remember start position", "Options/Remember start position", "", ON, |s, p| option(s, p, |o| &mut o.remember_start)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
+    cmd("options.smoothScroll", "Smooth scrolling", "Options/Smooth scrolling", "", ON, |s, p| option(s, p, |o| &mut o.smooth_scroll)),
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
     cmd("transport.record", "Record", "", "Shift+R", ON, |s, p| {
         s.live.armed = flag(p, "on").unwrap_or(!s.live.armed);
@@ -96,11 +98,16 @@ pub struct RecordOptions {
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
     pub auto_scroll: bool,
+    /// Following scrolls on every frame, the playhead held mid-window; off, a page at a time.
+    pub smooth_scroll: bool,
     /// With Record armed and the song playing, a parameter that is moved writes its automation clip
     /// (see [`crate::autoedit`]).
     pub record_automation: bool,
     /// An audio take keeps only what falls inside the time selection, else the loop region.
     pub punch: bool,
+    /// Stop goes back to the song position last set (a click on the ruler), not to the start, so
+    /// every take starts there.
+    pub remember_start: bool,
 }
 
 impl Default for RecordOptions {
@@ -112,8 +119,10 @@ impl Default for RecordOptions {
             loop_record: true,
             step_edit: false,
             auto_scroll: true,
+            smooth_scroll: false,
             record_automation: false,
             punch: false,
+            remember_start: false,
         }
     }
 }
@@ -127,6 +136,9 @@ pub struct Live {
     pub step: Tick,
     /// A recording was cancelled: a frontend capturing audio lets its take go and resets this.
     pub cancelled: bool,
+    /// The song position the last `transport.seek` set: where Stop goes back to while
+    /// [`RecordOptions::remember_start`] is on.
+    pub start: f64,
     /// The keys that are down.
     held: u32,
     sounding_channels: BTreeMap<u32, Arc<u32>>,
@@ -357,8 +369,8 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A key of the typing keyboard or of a MIDI keyboard going down or coming up: it sounds, the
-/// score log remembers it, and with Record armed it starts a song that waits for input, or (step
-/// edit, the song stopped) is written at the step cursor. Keys held together share a step.
+/// score log remembers it, it starts a song that waits for input, and with Record armed (step
+/// edit, the song stopped) it is written at the step cursor. Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "on").unwrap_or(true);
     core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
@@ -377,16 +389,14 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
             pass.channel = None;
             pass.played.insert(ch.id);
         }
-        if s.live.armed {
-            let playing = s.with_renderer(|r| {
-                r.go();
-                r.playing
-            });
-            if s.record.step_edit && !playing {
-                let grid = step_grid(p);
-                core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
-                s.live.stepped = Some(grid);
-            }
+        let playing = s.with_renderer(|r| {
+            r.go();
+            r.playing
+        });
+        if s.live.armed && s.record.step_edit && !playing {
+            let grid = step_grid(p);
+            core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
+            s.live.stepped = Some(grid);
         }
     }
     Ok(json!({"step": s.live.step}))
@@ -558,10 +568,11 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// What Play starts with: nothing unless Record is armed; then the wait for input, else the count-in.
+    /// What Play starts with: the wait for input when it is on, armed or not; else the count-in
+    /// with Record armed; else nothing.
     pub(crate) fn lead_in(&self) -> LeadIn {
         match (self.live.armed, self.record.start_on_input, self.record.precount) {
-            (true, true, _) => LeadIn::Input,
+            (_, true, _) => LeadIn::Input,
             (true, false, true) => LeadIn::Count,
             _ => LeadIn::None,
         }
@@ -578,8 +589,10 @@ impl Session {
             "options.stepEdit" => o.step_edit,
             "options.loopRecord" => o.loop_record,
             "options.autoScroll" => o.auto_scroll,
+            "options.smoothScroll" => o.smooth_scroll,
             "options.recordAutomation" => o.record_automation,
             "options.punch" => o.punch,
+            "options.rememberStart" => o.remember_start,
             "options.monitorInput" => self.monitor_input,
             "options.metronome" => self.metronome,
             "options.typingKeyboard" => self.typing_keyboard,
@@ -651,6 +664,8 @@ mod tests {
             ("options.stepEdit", "step_edit", false),
             ("options.loopRecord", "loop_record", true),
             ("options.autoScroll", "auto_scroll", true),
+            ("options.smoothScroll", "smooth_scroll", false),
+            ("options.rememberStart", "remember_start", false),
         ] {
             assert_eq!((s.checked(id), &s.inspect()["options"][name]), (Some(default), &json!(default)), "{id}");
             assert_eq!(run(&mut s, id, json!({}))["on"], !default);
@@ -659,7 +674,7 @@ mod tests {
         }
         assert!(s.checked("file.save").is_none() && s.checked("options.metronome") == Some(false) && !s.can_undo() && !s.dirty);
 
-        // Play counts in or waits only with Record armed; the wait wins over the count.
+        // Play counts in only with Record armed; the wait wins over the count.
         let lead_in = |s: &Session| s.with_renderer(|r| (r.lead_in, r.leading()));
         run(&mut s, "options.precount", json!({}));
         run(&mut s, "transport.play", json!({}));
@@ -677,8 +692,54 @@ mod tests {
         assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
         run(&mut s, "record.key", json!({"key": 60}));
         assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)), "the first note starts the song");
+        run(&mut s, "transport.stop", json!({}));
+
+        // Unarmed, the wait still holds Play, and the note that ends it is heard but not written.
         run(&mut s, "transport.record", json!({"on": false}));
-        assert_eq!(lead_in(&s).0, LeadIn::None);
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
+        run(&mut s, "record.key", json!({"key": 60}));
+        assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)));
+        assert!(notes(&s).is_empty());
+        run(&mut s, "transport.stop", json!({}));
+        run(&mut s, "options.startOnInput", json!({"on": false}));
+        assert_eq!(lead_in(&s).0, LeadIn::None, "unarmed, the count-in does not hold Play");
+    }
+
+    #[test]
+    fn stop_goes_back_to_the_remembered_start_while_the_switch_is_on() {
+        let mut s = Session::default();
+        run(&mut s, "transport.mode", json!({"mode": "song"}));
+        let pos = |s: &Session| s.with_renderer(|r| r.pos_ticks());
+        // Plays into the next bar and stops, twice: where each Stop leaves the playhead.
+        let takes = |s: &mut Session| {
+            [0; 2].map(|_| {
+                run(s, "transport.play", json!({}));
+                s.with_renderer(|r| r.seek(r.pos_ticks() + 384.0));
+                run(s, "transport.stop", json!({}));
+                pos(s)
+            })
+        };
+        let bar = |n: f64| (n - 1.0) * 384.0;
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [0.0; 2], "off: Stop goes back to the start");
+
+        run(&mut s, "options.rememberStart", json!({"on": true}));
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [bar(5.0); 2], "every take starts where the ruler was clicked");
+        run(&mut s, "transport.seek", json!({"tick": bar(3.0)}));
+        assert_eq!(takes(&mut s), [bar(3.0); 2], "the latest seek wins");
+        // A jump to a marker sets it as a click on the marker does.
+        run(&mut s, "marker.add", json!({"tick": 1152}));
+        run(&mut s, "transport.toMarker", json!({"delta": 1}));
+        assert_eq!(takes(&mut s), [bar(4.0); 2]);
+
+        // Switching mode forgets it, and so does turning the switch off.
+        run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+        assert_eq!(takes(&mut s), [0.0; 2]);
+        run(&mut s, "transport.seek", json!({"tick": 96}));
+        run(&mut s, "options.rememberStart", json!({"on": false}));
+        assert_eq!(takes(&mut s), [0.0; 2]);
     }
 
     #[test]

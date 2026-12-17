@@ -592,6 +592,9 @@ pub struct Renderer {
     clicks: Vec<(usize, f32, f32)>,
     /// The lead-in [`Renderer::play`] starts with.
     pub lead_in: LeadIn,
+    /// The tick [`Renderer::stop`] goes back to outside a performance: 0 unless a start
+    /// position is remembered.
+    pub start: f64,
     /// Record is armed: the song plays on past its end, for a take to grow it.
     pub recording: bool,
     /// Position where armed playback began, before the first UI frame or lead-in.
@@ -807,6 +810,7 @@ impl Renderer {
             metronome: false,
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
+            start: 0.0,
             recording: false,
             recording_start: None,
             recording_end: None,
@@ -1046,8 +1050,8 @@ impl Renderer {
         }
     }
 
-    /// Stops and rewinds: to the start, or while performing, to where the performance began
-    /// (every lane stops).
+    /// Stops and rewinds: to [`Renderer::start`], or while performing, to where the performance
+    /// began (every lane stops).
     pub fn stop(&mut self) {
         if self.playing {
             self.stopped_at = Some(self.pos);
@@ -1057,7 +1061,7 @@ impl Renderer {
             self.stop_lanes(self.pos);
             self.perform.home
         } else {
-            0.0
+            self.start
         };
         self.seek(home);
     }

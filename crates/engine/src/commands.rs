@@ -209,6 +209,7 @@ pub const CORE: &[Command] = &[
         note_edit,
     ),
     cmd("note.removeMany", "Delete notes", "", "", "channel?, pattern?, indexes? (all when omitted)", note_remove_many),
+    cmd("note.stacked", "Find stacked duplicates", "", "", "channel?, pattern?", note_stacked),
     cmd("note.duplicate", "Duplicate notes", "", "Ctrl+D", "channel?, pattern?, indexes?, offset? (ticks; the notes' own span when omitted)", note_duplicate),
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),
     cmd("edit.cut", "Cut", "Edit/Cut", "Ctrl+X", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, true)),
@@ -509,6 +510,7 @@ fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
 
 fn transport_seek(s: &mut Session, p: &Value) -> Result<Value> {
     let tick = need(p, "tick")?.clamp(0.0, f64::from(MAX_TICK));
+    s.live.start = tick;
     s.with_renderer(|r| r.jump(tick));
     Ok(Value::Null)
 }
@@ -525,7 +527,8 @@ fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
         None => !s.song_mode,
         Some(m) => return Err(Error::BadParam(format!("mode '{m}' is not song or pattern"))),
     };
-    // The playhead means something else in the other mode.
+    // The playhead, and the start it remembers, mean something else in the other mode.
+    s.live.start = 0.0;
     s.with_renderer(|r| r.seek(0.0));
     Ok(json!({"mode": if s.song_mode { "song" } else { "pattern" }}))
 }
@@ -1314,6 +1317,17 @@ fn note_remove_many(s: &mut Session, p: &Value) -> Result<Value> {
         doomed.binary_search(&(i - 1)).is_err()
     });
     Ok(json!({"removed": doomed.len()}))
+}
+
+/// The extra notes of exact stacks, by index: every note with the key, start and length of an
+/// earlier one, so the first of each stack stays out. Reads only.
+fn note_stacked(s: &mut Session, p: &Value) -> Result<Value> {
+    let (ch, pat) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let notes = s.project.patterns.get(pat).ok_or_else(|| missing("pattern", pat))?.notes.get(&id);
+    let mut seen = std::collections::HashSet::new();
+    let extra: Vec<usize> = notes.into_iter().flatten().enumerate().filter(|(_, n)| !seen.insert((n.key, n.start, n.len))).map(|(i, _)| i).collect();
+    Ok(json!({"indexes": extra}))
 }
 
 fn note_duplicate(s: &mut Session, p: &Value) -> Result<Value> {

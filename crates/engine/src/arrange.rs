@@ -957,6 +957,8 @@ fn to_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let ticks = s.project.markers.iter().map(|m| f64::from(m.tick));
     let target = if forward { ticks.filter(|t| *t > pos + 0.5).reduce(f64::min) } else { ticks.filter(|t| *t < pos - 0.5).reduce(f64::max) };
     let Some(target) = target else { return Err(Error::NotFound(format!("no marker {} the playhead", if forward { "after" } else { "before" }))) };
+    // A jump to a marker sets the song position as a click on it does (`transport.seek`).
+    s.live.start = target;
     s.with_renderer(|r| r.jump(target));
     Ok(json!({"tick": target}))
 }
