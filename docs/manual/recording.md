@@ -70,7 +70,7 @@ Options that change how a take is made, all in the Options menu:
 | Start on input | The song waits; the first note or sound starts it |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
 | Loop record | On: the pattern keeps looping and every lap adds notes. Off: writing stops after the first lap |
-| Record as steps | Each note is written as a channel rack step on the step nearest where its key went down, however long it was held, with the key and velocity you played (it replaces the step already there). Edit it in the rack's graph editor |
+| Record as steps | Each note is written as a channel rack step on the step nearest where its key went down (whatever the snap), as the key goes down and however long it is held, with the key and velocity you played (it replaces the step already there). Edit it in the rack's graph editor |
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |
 | Monitor input | The live audio input is heard through a mixer track (off by default: use headphones) |
 | Auto scrolling | The windows follow the playhead |

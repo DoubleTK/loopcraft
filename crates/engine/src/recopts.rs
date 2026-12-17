@@ -568,6 +568,8 @@ mod tests {
         let mut s = armed(&[]);
         assert_eq!(run(&mut s, "options.recordSteps", json!({}))["on"], true);
         assert_eq!((s.checked("options.recordSteps"), &s.inspect()["options"]["record_steps"]), (Some(true), &json!(true)));
+        // A longer note already starts in the third step's cell: it stays, and is not what the rack edits there.
+        run(&mut s, "note.add", json!({"start": 2 * STEP, "len": 4 * STEP, "key": 70, "vel": 0.9}));
         // A key struck just before the third step and held through the sixth.
         take(&mut s, json!({"from": 0}));
         take(&mut s, json!({"key": 40, "start": 2 * STEP - 3, "len": 6 * STEP - (2 * STEP - 3), "vel": 0.4}));
@@ -576,7 +578,7 @@ mod tests {
         take(&mut s, json!({"key": 42, "start": 3 * STEP + 2, "len": STEP * 3, "vel": 0.9}));
         take(&mut s, json!({"key": 43, "start": 384 - 5, "len": 48}));
         take(&mut s, json!({"to": 384}));
-        assert_eq!(notes(&s), [(0, 43, STEP), (2 * STEP, 40, STEP), (3 * STEP, 42, STEP)]);
+        assert_eq!(notes(&s), [(0, 43, STEP), (2 * STEP, 40, STEP), (2 * STEP, 70, 4 * STEP), (3 * STEP, 42, STEP)]);
         let note = notes_of(&s, &json!({})).iter().find(|n| n.key == 40).cloned().unwrap();
         assert_eq!(note.vel, 0.4);
 
@@ -587,8 +589,9 @@ mod tests {
         let path = run(&mut s, "file.save", json!({"path": dir.join("steps").to_str().unwrap()}))["path"].as_str().unwrap().to_string();
         run(&mut s, "file.new", json!({}));
         run(&mut s, "file.open", json!({"path": path}));
-        let note = notes_of(&s, &json!({})).iter().find(|n| n.start == 2 * STEP).cloned().unwrap();
-        assert_eq!((note.key, note.vel, note.len), (ROOT_KEY - 12, 0.25, STEP));
+        let mut cell: Vec<_> = notes_of(&s, &json!({})).iter().filter(|n| n.start == 2 * STEP).map(|n| (n.key, n.vel, n.len)).collect();
+        cell.sort_by_key(|n| n.0);
+        assert_eq!(cell, [(ROOT_KEY - 12, 0.25, STEP), (70, 0.9, 4 * STEP)], "only the recorded step changed");
         let _ = std::fs::remove_dir_all(dir);
 
         // Off, a held key is as long as it was held.

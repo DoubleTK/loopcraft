@@ -680,8 +680,8 @@ pub struct LoopcraftApp {
     /// The note-recording pass as the last frame saw it: whether one ran, and where the playhead was.
     pass: (bool, f64),
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
-    /// went down and how hard (see [`LoopcraftApp::play`]).
-    held: Vec<(u8, usize, f64, Option<f32>)>,
+    /// went down (`None` when Record as steps wrote it then) and how hard (see [`LoopcraftApp::play`]).
+    held: Vec<(u8, usize, Option<f64>, Option<f32>)>,
     /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
     /// sounding.
     pedal: Vec<u8>,
@@ -1669,7 +1669,8 @@ impl LoopcraftApp {
     /// A key going down or up as [`Self::play`] has it, the pedal aside. With Record armed and a
     /// pattern playing, what is played is written into that pattern, snapped to the grid; what
     /// else a key does while recording (starting a song that waits for input, step edit) is the
-    /// engine's `record.key`.
+    /// engine's `record.key`. With Record as steps on, the strike is written as it goes down,
+    /// where it was played (the engine puts it on the nearest step), and its release writes nothing.
     fn sound(&mut self, note: u8, on: bool, vel: Option<f32>) {
         let (tick, rolling, now) = (self.transport.tick, self.rolling(), self.now);
         let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
@@ -1678,16 +1679,24 @@ impl LoopcraftApp {
             (true, None) => {
                 let channel = self.session.channel;
                 self.exec("record.key", key(channel));
-                self.held.push((note, channel, tick, vel));
+                // A strike that ends a wait for input starts the song, and is part of the take.
+                let striking = self.session.record.record_steps && self.recording && self.transport.playing && self.lead != LeadIn::Count;
+                let start = if striking && self.pattern_mode() {
+                    self.record(json!({"channel": channel, "start": tick, "key": note, "vel": vel}));
+                    None
+                } else {
+                    Some(tick)
+                };
+                self.held.push((note, channel, start, vel));
             }
             (false, Some(at)) => {
                 let (note, channel, start, vel) = self.held.remove(at);
                 self.exec("record.key", key(channel));
-                if self.recording && rolling {
-                    if self.session.song_mode {
-                        self.status = "Recording writes into a pattern: switch to pattern mode (L)".into();
-                        return;
-                    }
+                if let Some(start) = start
+                    && self.recording
+                    && rolling
+                    && self.pattern_mode()
+                {
                     // A note held across the loop point ends at the pattern's end.
                     let end = if tick < start { f64::from(self.session.project.pattern_len(self.session.pattern)) } else { tick };
                     let begin = snap(start as f32 + grid as f32 / 2.0, grid);
@@ -1697,6 +1706,14 @@ impl LoopcraftApp {
             }
             _ => {}
         }
+    }
+
+    /// Whether recorded notes can be written: in song mode they cannot, and the hint bar says so.
+    fn pattern_mode(&mut self) -> bool {
+        if self.session.song_mode {
+            self.status = "Recording writes into a pattern: switch to pattern mode (L)".into();
+        }
+        !self.session.song_mode
     }
 
     /// Notes from the MIDI inputs play and record as the typing keyboard's do, at their own
@@ -3428,16 +3445,34 @@ mod tests {
         let (mut app, _) = app("record-steps");
         app.exec("options.recordSteps", json!({"on": true}));
         app.exec("transport.record", json!({}));
+        // Whatever the snap, the strike goes on the step nearest where it was played.
+        for snap in [Snap::Beat, Snap::Bar] {
+            app.session.view.snap = snap;
+            app.exec("transport.play", json!({}));
+            // 250 frames a tick: struck two ticks before the third step, let go at the seventh.
+            advance(&mut app, 0);
+            advance(&mut app, 250 * (2 * STEP as usize - 2));
+            app.play(38, true, Some(0.5));
+            advance(&mut app, 250 * (4 * STEP as usize + 2));
+            app.play(38, false, None);
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            assert_eq!(notes(&app), [(2 * STEP, 38, STEP)], "{snap:?}");
+            let id = app.session.project.channels[0].id;
+            assert_eq!(app.session.project.patterns[0].notes[&id][0].vel, 0.5);
+        }
+
+        // The strike is written as it goes down: stopping before the key is let go keeps it, once.
         app.exec("transport.play", json!({}));
-        // 250 frames a tick: struck two ticks before the third step, let go at the seventh.
         advance(&mut app, 0);
-        advance(&mut app, 250 * (2 * STEP as usize - 2));
-        app.play(38, true, Some(0.5));
-        advance(&mut app, 250 * (4 * STEP as usize + 2));
-        app.play(38, false, None);
-        assert_eq!(notes(&app), [(2 * STEP, 38, STEP)]);
+        advance(&mut app, 250 * (5 * STEP as usize));
+        app.play(40, true, Some(0.75));
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        app.play(40, false, None);
+        assert_eq!(notes(&app), [(2 * STEP, 38, STEP), (5 * STEP, 40, STEP)]);
         let id = app.session.project.channels[0].id;
-        assert_eq!(app.session.project.patterns[0].notes[&id][0].vel, 0.5);
+        assert!(app.held.is_empty() && app.session.project.patterns[0].notes[&id].iter().any(|n| n.key == 40 && n.vel == 0.75));
     }
 
     #[test]
