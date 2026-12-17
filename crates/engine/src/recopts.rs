@@ -806,35 +806,38 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "transport.mode", json!({"mode": "song"}));
         let pos = |s: &Session| s.with_renderer(|r| r.pos_ticks());
-        // Plays into the next bar and stops, twice: where each Stop leaves the playhead.
+        // Plays into the next bar and stops, twice: where each Play starts and where each Stop
+        // leaves the playhead.
         let takes = |s: &mut Session| {
             [0; 2].map(|_| {
                 run(s, "transport.play", json!({}));
+                let start = pos(s);
                 s.with_renderer(|r| r.seek(r.pos_ticks() + 384.0));
                 run(s, "transport.stop", json!({}));
-                pos(s)
+                (start, pos(s))
             })
         };
+        let stops = |takes: [(f64, f64); 2]| takes.map(|(_, stop)| stop);
         let bar = |n: f64| (n - 1.0) * 384.0;
         run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
-        assert_eq!(takes(&mut s), [0.0; 2], "off: Stop goes back to the start");
+        assert_eq!(takes(&mut s), [(bar(5.0), 0.0), (0.0, 0.0)], "off: Stop goes back to the start");
 
         run(&mut s, "options.rememberStart", json!({"on": true}));
         run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
-        assert_eq!(takes(&mut s), [bar(5.0); 2], "every take starts where the ruler was clicked");
+        assert_eq!(takes(&mut s), [(bar(5.0), bar(5.0)); 2], "every take starts where the ruler was clicked");
         run(&mut s, "transport.seek", json!({"tick": bar(3.0)}));
-        assert_eq!(takes(&mut s), [bar(3.0); 2], "the latest seek wins");
+        assert_eq!(takes(&mut s), [(bar(3.0), bar(3.0)); 2], "the latest seek wins");
         // A jump to a marker sets it as a click on the marker does.
         run(&mut s, "marker.add", json!({"tick": 1152}));
         run(&mut s, "transport.toMarker", json!({"delta": 1}));
-        assert_eq!(takes(&mut s), [bar(4.0); 2]);
+        assert_eq!(takes(&mut s), [(bar(4.0), bar(4.0)); 2]);
 
         // Switching mode forgets it, and so does turning the switch off.
         run(&mut s, "transport.mode", json!({"mode": "pattern"}));
-        assert_eq!(takes(&mut s), [0.0; 2]);
+        assert_eq!(stops(takes(&mut s)), [0.0; 2]);
         run(&mut s, "transport.seek", json!({"tick": 96}));
         run(&mut s, "options.rememberStart", json!({"on": false}));
-        assert_eq!(takes(&mut s), [0.0; 2]);
+        assert_eq!(stops(takes(&mut s)), [0.0; 2]);
     }
 
     #[test]
