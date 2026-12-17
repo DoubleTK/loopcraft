@@ -3278,9 +3278,12 @@ pub(crate) fn snap(tick: f32, grid: u32) -> u32 {
 }
 
 /// Auto scrolling: turns an editor's page (`scroll`, in ticks, `page` of them wide) when the
-/// playhead leaves it, rather than creeping every frame.
-pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32) {
-    if tick < *scroll || tick >= *scroll + page {
+/// playhead leaves it, or with `smooth` on scrolls every frame so the playhead stays mid-page
+/// (from the start until it gets there). Reduce motion turns pages whatever `smooth` says.
+pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32, smooth: bool) {
+    if smooth && t::eases() {
+        *scroll = (tick - page / 2.0).max(0.0);
+    } else if tick < *scroll || tick >= *scroll + page {
         let bar_start = (tick / bar as f32).floor() * bar as f32;
         *scroll = if tick - bar_start < page { bar_start } else { tick };
     }

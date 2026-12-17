@@ -775,7 +775,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let grid = Rect::from_min_max(ruler.left_bottom(), lane.right_top());
     let keys = Rect::from_min_max(pos2(rect.left(), grid.top()), grid.left_bottom());
     if app.session.record.auto_scroll && !app.session.song_mode && app.transport.playing && !app.input_batched() && !app.piano.sweep.pins_view(ui) {
-        crate::follow(&mut app.piano.scroll, app.transport.tick as f32, grid.width() / app.piano.px_per_tick, project.bar_ticks());
+        crate::follow(
+            &mut app.piano.scroll,
+            app.transport.tick as f32,
+            grid.width() / app.piano.px_per_tick,
+            project.bar_ticks(),
+            app.session.record.smooth_scroll,
+        );
     }
     let (ppt, scroll, top_key) = (app.piano.px_per_tick, app.piano.scroll, app.piano.top_key);
     // The piano roll's own snap, or the toolbar's while it follows that.
@@ -2292,6 +2298,59 @@ mod tests {
         assert_eq!((notes(&h), h.state().session.history().0.len()), (vec![(96, 48, 60), (480, 48, 60)], before));
         batch_with(&mut h, vec![moved(from), right(from, true), moved(to), right(to, false)], |_| {});
         assert_eq!((notes(&h), h.state().session.history().0.len()), (vec![(480, 48, 60)], before + 1));
+    }
+
+    #[test]
+    fn smooth_scrolling_holds_the_playhead_mid_window_where_page_scrolling_turns_pages() {
+        let mut h = harness();
+        // An eight-bar pattern, zoomed in to two bars a page.
+        h.state_mut().exec("note.add", json!({"start": 384 * 7, "key": 60, "len": 384}));
+        let grid = rect_of(&h, "piano.grid");
+        let page = 768.0;
+        h.state_mut().session.song_mode = false;
+        // The transport moves on by the same stretch between frames; each frame, where the playhead
+        // stands on the grid, in pixels, and where the view is.
+        let take = |h: &mut Harness<'_, LoopcraftApp>, smooth: bool| {
+            let app = h.state_mut();
+            (app.piano.px_per_tick, app.piano.scroll) = (grid.width() / page, 0.0);
+            (app.session.record.auto_scroll, app.session.record.smooth_scroll) = (true, smooth);
+            app.exec("transport.seek", json!({"tick": 0}));
+            app.exec("transport.play", json!({}));
+            let mut frames = Vec::new();
+            for _ in 0..120 {
+                h.state_mut().session.with_renderer(|r| (0..4).for_each(|_| r.render(&mut vec![0.0; 1024])));
+                h.run_steps(1);
+                let app = h.state();
+                frames.push(((app.transport.tick as f32 - app.piano.scroll) * app.piano.px_per_tick, app.piano.scroll));
+            }
+            h.state_mut().exec("transport.stop", json!({}));
+            frames
+        };
+        let smooth = take(&mut h, true);
+        let held: Vec<_> = smooth.iter().filter(|(_, scroll)| *scroll > 0.0).collect();
+        assert!(held.len() > 10, "the view moved on {} frames", held.len());
+        for pair in held.windows(2) {
+            assert!(pair[1].1 > pair[0].1, "every frame moves the view: {pair:?}");
+            assert!((pair[1].0 - grid.width() / 2.0).abs() < 0.5, "the playhead stays mid-window: {pair:?}");
+        }
+        assert!(smooth.iter().all(|(x, _)| *x <= grid.width() / 2.0 + 0.5), "it gets to the middle before the view moves");
+
+        // Page scrolling moves the view only when the playhead reaches the edge, by a whole page.
+        let turns_pages = |paged: Vec<(f32, f32)>| {
+            let mut scrolls: Vec<f32> = paged.iter().map(|(_, scroll)| *scroll).collect();
+            scrolls.dedup();
+            assert!(scrolls.len() > 1 && scrolls.windows(2).all(|w| w[1] - w[0] == page), "{scrolls:?}");
+            assert!(paged.iter().all(|(x, _)| (0.0..grid.width()).contains(x)));
+        };
+        turns_pages(take(&mut h, false));
+
+        // Reduce motion turns pages even with smooth scrolling on.
+        h.state_mut().exec("options.set", json!({"reduce_motion": true}));
+        h.run_steps(1);
+        let reduced = take(&mut h, true);
+        h.state_mut().exec("options.set", json!({"reduce_motion": null}));
+        h.run_steps(1);
+        turns_pages(reduced);
     }
 
     #[test]
