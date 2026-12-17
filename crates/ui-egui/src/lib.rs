@@ -4041,6 +4041,8 @@ mod tests {
         assert_eq!(app.session.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [2 * bar]);
 
         app.exec("transport.record", json!({"on": false}));
+        // Unarmed, Start on input would hold Play again: the replay is to start at once.
+        app.exec("options.startOnInput", json!({"on": false}));
         app.exec("transport.seek", json!({"tick": 2 * bar}));
         app.exec("transport.play", json!({}));
         let mut out = vec![0.0; 2 * 6000];
