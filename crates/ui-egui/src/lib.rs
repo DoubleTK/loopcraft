@@ -2379,9 +2379,17 @@ impl LoopcraftApp {
                 self.exec("transport.play", json!({}));
             }
             let stop = Rect::from_min_max(pos2(play.right(), capsule.top()), capsule.max).shrink(3.0);
-            if widgets::bare_button(self, ui, "transport.stop", stop, Icon::Stop, false, t::TEXT(), "Stop").clicked() {
+            let resp = widgets::bare_button(self, ui, "transport.stop", stop, Icon::Stop, false, t::TEXT(), "Stop: right-click to remember the start position");
+            if resp.clicked() {
                 self.exec("transport.stop", json!({}));
             }
+            let remember = on(self, "options.rememberStart");
+            resp.context_menu(|ui| {
+                let row = widgets::MenuRow::new("Remember start position").mark(widgets::Mark::Tick(remember));
+                if widgets::menu_entry(self, ui, "transport.stop.menu", "rememberStart", "Remember start position", row, true) {
+                    self.exec("options.rememberStart", json!({}));
+                }
+            });
             let recording = self.recording;
             let hint = "Record: typing-keyboard and MIDI notes go into the playing pattern; with Options > Record audio input, the input is recorded into the playlist in song mode";
             let record = row.slot(27.0, 0.0).shrink2(vec2(0.0, 5.0));

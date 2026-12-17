@@ -497,6 +497,7 @@ fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
 
 fn transport_seek(s: &mut Session, p: &Value) -> Result<Value> {
     let tick = need(p, "tick")?.clamp(0.0, f64::from(MAX_TICK));
+    s.live.start = tick;
     s.with_renderer(|r| r.jump(tick));
     Ok(Value::Null)
 }
@@ -513,7 +514,8 @@ fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
         None => !s.song_mode,
         Some(m) => return Err(Error::BadParam(format!("mode '{m}' is not song or pattern"))),
     };
-    // The playhead means something else in the other mode.
+    // The playhead, and the start it remembers, mean something else in the other mode.
+    s.live.start = 0.0;
     s.with_renderer(|r| r.seek(0.0));
     Ok(json!({"mode": if s.song_mode { "song" } else { "pattern" }}))
 }
