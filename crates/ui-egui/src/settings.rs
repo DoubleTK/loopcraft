@@ -75,9 +75,9 @@ pub(crate) struct State {
     pub autosave_secs: f64,
     /// The test tone that is sounding: when to end it, and its channel.
     tone: Option<(f64, usize)>,
-    /// The number whose display is being dragged (the default tempo, the recording offset);
+    /// The display being dragged (the default tempo, the recording offset) and its number so far;
     /// written to its setting on release.
-    number_drag: Option<f64>,
+    number_drag: Option<(egui::Id, f64)>,
     /// The MIDI input port whose custom velocity curve is open to shape on the MIDI tab.
     velocity_port: Option<String>,
     /// The point of that curve held by the pointer: its index, where it was and where the press
@@ -755,18 +755,27 @@ fn dial(
     hint: &str,
 ) -> Option<f64> {
     let resp = widgets::hit(app, ui, id, rect, Sense::click_and_drag(), hint);
-    // The drag is this display's while the pointer holds it.
+    // The drag is this display's while the pointer holds it, and starts from its own number: one
+    // left over from a display that went before its drag ended counts for nothing.
     let held = resp.dragged() || resp.drag_stopped();
-    let value = app.settings.number_drag.filter(|_| held).unwrap_or(stored);
+    if resp.drag_started() {
+        app.settings.number_drag = None;
+    }
+    let mine = |drag: &(egui::Id, f64)| held && drag.0 == resp.id;
+    let value = app.settings.number_drag.filter(mine).map_or(stored, |(_, value)| value);
     widgets::lcd(ui.painter(), rect, &show(value), 13.0, t::TEXT(), Align2::CENTER_CENTER);
     widgets::access(app, ui, resp.id, |node| crate::focus::slider(node, ((value - min) / (max - min)) as f32, Some(show(value))));
     let nudged = app.focus.nudge(ui, &resp).and_then(crate::focus::Nudge::pixels);
     if let Some(d) = widgets::drag_amount(ui, &resp, 1.0) {
-        app.settings.number_drag = Some((value + f64::from(d) * unit * 0.5).clamp(min, max));
+        app.settings.number_drag = Some((resp.id, (value + f64::from(d) * unit * 0.5).clamp(min, max)));
     }
     // One write when the drag ends, not one per pixel; an arrow key is a write of its own. Only
     // the display that holds the drag takes it: the others on show leave it be.
-    let moved = if resp.dragged() { None } else { app.settings.number_drag.take_if(|_| held).or(nudged.map(|d| value + f64::from(d) * unit * 0.5)) };
+    let moved = if resp.dragged() {
+        None
+    } else {
+        app.settings.number_drag.take_if(|drag| mine(drag)).map(|(_, value)| value).or(nudged.map(|d| value + f64::from(d) * unit * 0.5))
+    };
     moved.map(|value| ((value / unit).round() * unit).clamp(min, max))
 }
 
@@ -1893,8 +1902,32 @@ mod tests {
         rig.key("Enter");
         assert_eq!(points(), [[32, 48], [96, 88]]);
 
-        // Each velocity's display keeps its own drag, written when it is let go.
+        // A drag cut short by a change of tab is not written, and leaves nothing for the next
+        // display's drag to start from.
         let center = |rig: &Rig, id: &str| rig.rect(id).center();
+        let tempo_was = prefs::stored().default_tempo;
+        rig.run("options.general", json!({}));
+        let tempo = center(&rig, "settings.general.tempo");
+        rig.h
+            .input_mut()
+            .events
+            .extend([Event::PointerMoved(tempo), Event::PointerButton { pos: tempo, button: primary, pressed: true, modifiers: Modifiers::NONE }]);
+        rig.frames(2);
+        for step in 1..=10 {
+            rig.h.input_mut().events.push(Event::PointerMoved(tempo - vec2(0.0, 30.0 * step as f32)));
+            rig.frames(1);
+        }
+        rig.run("options.midi", json!({}));
+        rig.h.input_mut().events.push(Event::PointerButton { pos: tempo - vec2(0.0, 300.0), button: primary, pressed: false, modifiers: Modifiers::NONE });
+        rig.frames(3);
+        assert_eq!(prefs::stored().default_tempo, tempo_was);
+        let plays = center(&rig, "settings.midi.curve.plays");
+        rig.drag(plays, plays - vec2(0.0, 30.0));
+        let y = points()[0][1];
+        assert!(y > 48 && y <= 63, "from its own 48, not from the tempo: {:?}", points());
+        rig.run("options.velocity", json!({"port": "Keys", "points": [[32, 48], [96, 88]]}));
+
+        // Each velocity's display keeps its own drag, written when it is let go.
         let plays = center(&rig, "settings.midi.curve.plays");
         rig.drag(plays, plays - vec2(0.0, 30.0));
         let [[x, y], next] = points()[..] else { panic!("{:?}", points()) };
