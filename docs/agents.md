@@ -382,8 +382,8 @@ without `--bridge`) has no window and is not affected.
   (`floating`), the snap setting (`snap`), and the piano roll's tool, highlighted scale, root and
   ghost switch (`piano`). `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
   it follows the toolbar's; their boxes are `piano.snap` and `playlist.snap` (items `<id>.0`, Main,
-  to `<id>.5`, none). Execute the command with the same id and a `snap` parameter of `auto`
-  (Line), `step`, `beat`, `bar`, `none` or `null` (Main).
+  to `<id>.5`, none, then `<id>.6`, Half beat). Execute the command with the same id and a `snap` parameter of `auto`
+  (Line), `step`, `halfbeat`, `beat`, `bar`, `none` or `null` (Main).
 - `engine.inspect` → `monitor` has what the top bar's load well shows: `load` and `peak` (the
   audio thread's share of its time, 1 = all of it), `memory_mb` (the app's resident memory where
   the platform lets the standard library read it, Linux and Android; `null` elsewhere),
@@ -429,8 +429,10 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
 - `options.monitorInput`; `options.set` with `monitor_track`, `input_channel`, `input_stereo`,
   `mono_files` and `record_offset_ms` (positive moves takes earlier, on top of the latency the
   devices report).
-- A MIDI keyboard's touch, without one: `options.velocity {port, curve?, amount?}` sets a port's
-  velocity curve (`linear`, `soft`, `hard` or `fixed`; kept as `midi_velocity` in `options.get`);
+- A MIDI keyboard's touch, without one: `options.velocity {port, curve?, amount?, points?}` sets a port's
+  velocity curve (`linear`, `soft`, `hard`, `fixed` or `custom`; kept as `midi_velocity` in `options.get`).
+  `points` (`[[struck, played], …]`, MIDI velocities 0–127) are what `custom` runs through, and
+  given alone they make the curve custom: `{"port": "Keys", "points": [[32, 48], [96, 88]]}`;
   `channel.bend {channel?, amount}` moves the pitch wheel (-1 to 1 of the channel's `bend_range`);
   `channel.pressure {channel?, key?, amount}` presses a held key, or every one (for a plugin instrument).
 - `record.import {path, tick?, track?, muted?, group?, insert?}` places a file as a take, as a host

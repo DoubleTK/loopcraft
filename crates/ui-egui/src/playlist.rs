@@ -66,7 +66,7 @@ const TOOLS: [(Tool, &str, &str); 6] = [
     (Tool::Paint, "paint", "Paint: drag to lay copies of the selected pattern end to end along a track"),
     (Tool::Delete, "delete", "Delete: click or drag over clips to remove them"),
     (Tool::Mute, "mute", "Mute: click a clip to mute or unmute it"),
-    (Tool::Slice, "slice", "Slice: click a clip to cut it in two at the grid"),
+    (Tool::Slice, "slice", "Slice: click a clip to cut it in two at the grid, or drag up or down across lanes to cut every clip crossed"),
     (Tool::Select, "select", "Select: drag a box around clips, click one to pick it, drag the selection to move it"),
 ];
 
@@ -98,6 +98,8 @@ pub(crate) struct View {
     drag: Option<Drag>,
     /// A drag deleting the clips it crosses: the delete tool's, or the right button's with any tool.
     sweep: widgets::Sweep,
+    /// A stroke of the slice tool: let go, it cuts the clips of every lane it crossed.
+    knife: widgets::Sweep,
     /// The automation clip a click on the grid places, instead of the selected pattern.
     pub source: Option<usize>,
     /// Selected clip indexes, valid for the clips of the project `held` keeps.
@@ -137,6 +139,7 @@ impl Default for View {
             scroll_y: 0.0,
             drag: None,
             sweep: widgets::Sweep::default(),
+            knife: widgets::Sweep::default(),
             source: None,
             selected: Vec::new(),
             hovered: false,
@@ -834,7 +837,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     app.playlist.selected.retain(reach);
     let rows_h = tops.last().copied().unwrap_or(0.0);
     let max_scroll_y = (rows_h - grid.height()).max(0.0);
-    let pinned = app.input_batched() || app.playlist.sweep.pins_view(ui);
+    let pinned = app.input_batched() || app.playlist.sweep.pins_view(ui) || app.playlist.knife.pins_view(ui);
     // The row of the track headers an arrow sends the keyboard to (a track's header or a group's
     // header row) comes into sight before the headers are laid out. A folded group's tracks take
     // no height: the first row shown beyond them, the way the arrow goes, comes into sight instead.
@@ -1443,6 +1446,31 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             app.playlist.selected.clear();
             app.exec("playlist.removeClips", json!({"clips": gone, "drag": swept.key, "inSight": true, "alone": swept.button == PointerButton::Secondary}));
         }
+    }
+    // The slice tool's stroke, from its press to its release (in one frame or across several),
+    // cuts every clip in sight on the lanes it crossed at the grid line nearest where it was let
+    // go: those clips alone, in one undo step. Escape calls it off. A split only adds clips after
+    // the rest, so the clips' places stay good for the clicks of this frame.
+    let knifes = |press: &widgets::Press| tool == Tool::Slice && !press.modifiers.command && !menu_open && !on_handle(press.at);
+    for press in widgets::Sweep::presses_on(ui, &resp, &[PointerButton::Primary]).into_iter().filter(knifes) {
+        // One command: no undo key to share.
+        app.playlist.knife.press(ui, press, String::new());
+    }
+    for stroke in app.playlist.knife.take(ui, &resp).0.into_iter().filter(widgets::Swept::finished) {
+        let (from, to) = (stroke.origin, stroke.at);
+        let (tick, top, bottom) = (nearest(to.x), from.y.min(to.y).max(grid.top()), from.y.max(to.y).min(grid.bottom()));
+        let crossed = app.session.project.clips.iter().enumerate().filter(|(_, c)| {
+            let cr = clip_rect(c);
+            shown(c) && cr.top() < bottom && cr.bottom() > top && c.start < tick && tick < c.end()
+        });
+        let clips: Vec<usize> = crossed.map(|(i, _)| i).collect();
+        if !clips.is_empty() {
+            app.clip_command("playlist.split", json!({"clips": clips, "tick": tick, "inSight": true, "alone": true}));
+        }
+    }
+    if let Some((from, to)) = app.playlist.knife.stroke() {
+        let x = x_of(nearest(to.x) as f32);
+        g.line_segment([pos2(x, from.y), pos2(x, to.y)], Stroke::new(2.0, t::ACCENT()));
     }
     let (clicked, right_clicked) = (click_at.is_some(), right_at.is_some());
     // The controls drawn on the clips (menu buttons, fade and gain handles) name them by their
@@ -2321,6 +2349,67 @@ mod tests {
         rig.click("playlist.snap");
         rig.click("playlist.snap.0");
         assert_eq!(rig.app().session.view.arrange.snap, None);
+    }
+
+    #[test]
+    fn the_knife_cuts_the_clips_of_every_lane_it_crosses_in_one_undo_step() {
+        use crate::rig::Rig;
+        use loopcraft_engine::views::Snap;
+        let mut session = Session::default();
+        (session.view.browser, session.view.snap, session.view.arrange.tool) = (false, Snap::Beat, Tool::Slice);
+        for track in 0..4 {
+            session.execute("playlist.addClip", &json!({"track": track, "start": 0, "len": 384})).unwrap();
+        }
+        session.execute("playlist.setClip", &json!({"clip": 1, "offset": 48})).unwrap();
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        // The first clip is grouped with the fourth, which the stroke does not cross.
+        rig.run("options.groups", json!({"on": true}));
+        rig.run("playlist.group", json!({"clips": [0, 3]}));
+        let clips = |rig: &Rig| rig.app().session.project.clips.iter().map(|c| (c.track, c.start, c.len, c.offset)).collect::<Vec<_>>();
+        let before = clips(&rig);
+        // Down through the first three lanes, let go just past the half-bar line: the fourth is left alone.
+        let (first, third) = (rig.rect("playlist.clip0"), rig.rect("playlist.clip2"));
+        let x = first.left() + 200.0 * rig.app().playlist.px_per_tick;
+        let (from, to) = (pos2(x, first.center().y), pos2(x, third.center().y));
+        let cut = [(0, 0, 192, 0), (1, 0, 192, 48), (2, 0, 192, 0), (3, 0, 384, 0), (0, 192, 192, 192), (1, 192, 192, 240), (2, 192, 192, 192)];
+        let undone = |rig: &mut Rig| {
+            assert_eq!(clips(rig), cut, "{}", rig.app().status);
+            assert_eq!(rig.app().session.history().0.last(), Some(&"Split at playhead"));
+            rig.run("edit.undo", json!({}));
+            assert_eq!(clips(rig), before, "one undo joins them all again");
+        };
+        rig.drag(from, to);
+        undone(&mut rig);
+        // The whole stroke in one frame.
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let stroke = vec![egui::Event::PointerMoved(from), button(from, true), egui::Event::PointerMoved(to), button(to, false)];
+        let mut events = rig.h.state_mut().pace_input(stroke);
+        loop {
+            rig.h.input_mut().events.extend(events);
+            rig.h.step();
+            if !rig.app().input_waits() {
+                break;
+            }
+            events = rig.h.state_mut().pace_input(Vec::new());
+        }
+        rig.frames(3);
+        undone(&mut rig);
+        // A stroke that crosses no clip at its line changes nothing.
+        let history = rig.app().session.history();
+        let empty = x + 600.0 * rig.app().playlist.px_per_tick;
+        rig.drag(pos2(empty, from.y), pos2(empty, to.y));
+        assert_eq!((clips(&rig), rig.app().session.history()), (before.clone(), history.clone()));
+        // Escape calls a stroke off: it shows no more, and letting go of it cuts nothing.
+        for event in [egui::Event::PointerMoved(from), button(from, true), egui::Event::PointerMoved(to)] {
+            rig.h.input_mut().events.push(event);
+            rig.h.step();
+        }
+        assert_eq!(rig.app().playlist.knife.stroke(), Some((from, to)));
+        rig.key("Escape");
+        assert_eq!(rig.app().playlist.knife.stroke(), None);
+        rig.h.input_mut().events.push(button(to, false));
+        rig.frames(3);
+        assert_eq!((clips(&rig), rig.app().session.history()), (before, history));
     }
 
     /// Ctrl+Alt slides a trimmed automation clip's curve under it, no further than the curve goes;

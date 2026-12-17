@@ -14,7 +14,7 @@ channel's note miniature. It edits the selected channel in the selected pattern.
 |---|---|
 | Six tool buttons | Draw, paint, delete, mute, select, slice |
 | **Slide**, **Porta** | The notes the draw and paint tools lay down are slide notes, or portamento notes (see [Portamento notes](#portamento-notes)). One at a time; with both off they lay down plain notes |
-| Snap box | The grid notes are drawn and moved on in the piano roll: **Main** (the default) follows the toolbar's snap and shows it, or pick a grid of its own (Line, Step, Beat, Bar or none) that leaves the toolbar and the playlist as they are |
+| Snap box | The grid notes are drawn and moved on in the piano roll: **Main** (the default) follows the toolbar's snap and shows it, or pick a grid of its own (Line, Step, Beat, Bar, none or Half beat) that leaves the toolbar and the playlist as they are |
 | Channel box | The channel being edited. Pick another without leaving the piano roll |
 | Root and scale boxes | The scale tinted on the keys and rows. Click for the next, right-click for the one before |
 | **Snap** | Notes drawn and moved land on the tinted scale |
@@ -49,6 +49,11 @@ With notes selected:
 
 - <kbd>Shift</kbd>+<kbd>Up</kbd> / <kbd>Down</kbd> moves them a semitone,
   <kbd>Ctrl</kbd>+<kbd>Up</kbd> / <kbd>Down</kbd> an octave.
+- <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd> rotates them a snap step
+  through the pattern's length: a note pushed past the end comes back in at the start, with its
+  pitch and length, and a note past a length you set stays where it is. With no notes selected it rotates those in the time selection (which then
+  become the selection), or else every note. Rotating the other way puts them back. The same keys
+  rotate with the keyboard on the grid.
 - <kbd>Ctrl</kbd>+<kbd>C</kbd>, <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Ctrl</kbd>+<kbd>V</kbd> copy, cut and
   paste. Paste puts the notes back where they were copied from, so move them afterwards.
 - <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates them right after themselves. With nothing selected it
@@ -107,7 +112,7 @@ With neither selection active, they edit every note.
 | Chord | Builds a chord on each note: major, minor, diminished, augmented, sus2, sus4, major 7, minor 7, dominant 7, power |
 | Flip | Mirrors the notes in time or in pitch |
 | Limit to scale | Moves notes onto the tinted scale |
-| Quantize…, Staccato…, Arpeggiate…, Strum…, Chop…, Thin out…, Randomize… (<kbd>Alt</kbd>+<kbd>R</kbd>), Humanize…, Scale levels…, LFO… | The same kind of tool with a dialog for its settings. Quantize's Lengths choice says what happens to each note's length as its start moves: Keep length, Keep end (the note still ends where it did), Snap length (to whole grid steps) or Snap end (onto the grid) |
+| Quantize…, Staccato…, Arpeggiate…, Strum…, Chop…, Thin out…, Randomize… (<kbd>Alt</kbd>+<kbd>R</kbd>), Humanize…, Scale levels…, LFO… | The same kind of tool with a dialog for its settings. Quantize's Lengths choice says what happens to each note's length as its start moves: Keep length, Keep end (the note still ends where it did), Snap length (to whole grid steps) or Snap end (onto the grid). Chop's Align to choice says where the cuts fall: Note restarts the grid at each note's start, Score cuts on the score's grid lines (so a short note that crosses one is cut too) |
 | Mute or unmute, Slide on or off, Portamento on or off | Per-note switches. A slide note glides the note it overlaps to its pitch; a portamento note glides in from the note before it |
 | Transpose, Length…, Fine pitch… | Semitones, a fixed length in ticks, cents |
 | Properties… | The note properties dialog |

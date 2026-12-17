@@ -77,7 +77,12 @@ pub(crate) const TOOLS: &[Tool] = &[
         command: "note.strum",
         fields: &[("amount", "Ticks apart", Input::Number(-TIMING, TIMING, 6.0, 1.0)), ("alternate", "Alternate", Input::Switch)],
     },
-    Tool { id: "chop", label: "Chop", command: "note.chop", fields: &[GRID, ("gate", "Gate", Input::Number(0.0, 1.0, 1.0, 0.05))] },
+    Tool {
+        id: "chop",
+        label: "Chop",
+        command: "note.chop",
+        fields: &[GRID, ("gate", "Gate", Input::Number(0.0, 1.0, 1.0, 0.05)), ("align", "Align to", Input::Choice(&["note", "score"]))],
+    },
     Tool {
         id: "claw",
         label: "Claw machine",

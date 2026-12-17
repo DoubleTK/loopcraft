@@ -11,8 +11,8 @@ use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{AudioProps, AutoPoint, AutomationClip, Clip, ClipSource, CurveMode, FadeCurve, MAX_POINTS, MAX_TICK, STEP, Target, Tick, sampler};
 use serde_json::{Value, json};
 
-use crate::arrange::{clip_at, clip_list, cut, piece, playhead};
-use crate::commands::{Command, cmd, fits_track, missing, num, tick};
+use crate::arrange::{clip_at, clip_list, cut, named_clips, piece, playhead};
+use crate::commands::{Command, cmd, fits_track, flag, missing, num, tick};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -24,7 +24,7 @@ pub const COMMANDS: &[Command] = &[
         "clips (indexes: those of them that overlap or meet) | clip (with its neighbours); curve? (linear|equalPower|sCurve; equalPower), len? (ticks two clips that only meet are made to overlap by, as far as their samples go on; a step)",
         crossfade,
     ),
-    cmd("playlist.split", "Split at playhead", "", "", "clips (indexes), tick? (the playhead)", split),
+    cmd("playlist.split", "Split at playhead", "", "", "clips (indexes), tick? (the playhead), alone? (only these, not the rest of their clip groups)", split),
     cmd("playlist.chop", "Chop at transients", "", "", "clip (an audio clip), sensitivity? (0–1: how faint a transient still cuts; 0.5)", chop),
     cmd(
         "playlist.stripSilence",
@@ -157,7 +157,8 @@ fn crossfade(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Cuts every one of the clips that lies across the playhead in two there.
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
-    let (list, at) = (clip_list(s, p)?, tick(p, "tick").unwrap_or_else(|| playhead(s)));
+    let list = if flag(p, "alone") == Some(true) { named_clips(s, p)? } else { clip_list(s, p)? };
+    let at = tick(p, "tick").unwrap_or_else(|| playhead(s));
     let across: Vec<usize> = list.iter().copied().filter(|i| s.project.clips.get(*i).is_some_and(|c| c.start < at && at < c.end())).collect();
     if across.is_empty() {
         return Err(Error::BadParam(format!("none of the clips lies across tick {at}: put the playhead inside one")));

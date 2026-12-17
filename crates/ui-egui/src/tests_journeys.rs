@@ -677,8 +677,9 @@ fn journey_5_recording_from_the_typing_keyboard() {
     // Step entry: with the song standing, each key is a note at the cursor a snap step long, a full stop a rest.
     menu(&mut rig, "options", "options.precount");
     menu(&mut rig, "options", "options.stepEdit");
-    rig.click("snap");
-    rig.click("snap");
+    for _ in 0..3 {
+        rig.click("snap");
+    }
     assert!(options(&rig).step_edit && !options(&rig).precount && rig.app().session.view.snap == loopcraft_engine::views::Snap::Beat);
     for key in ["Z", "C", "Period", "B"] {
         rig.key(key);
