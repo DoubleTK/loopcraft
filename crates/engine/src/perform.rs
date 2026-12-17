@@ -182,6 +182,8 @@ fn go(s: &mut Session, clips: &[(usize, usize)]) -> Option<f64> {
         let at = launches.iter().fold(None, |at, &(track, clip, mode)| r.launch(track, Some(clip), mode, quantize).or(at));
         if !r.playing {
             r.play();
+            // The launch is the input a song that waits for input waits for.
+            r.go();
         }
         at
     })
@@ -408,6 +410,8 @@ mod tests {
         let mut s = session();
         assert!(s.execute("perform.launch", &json!({"clip": 0})).is_err(), "not while performance mode is off");
         run(&mut s, "tools.performanceMode", json!({}));
+        // A launch does not wait for input: it is the input.
+        run(&mut s, "options.startOnInput", json!({}));
         let home = f64::from(2 * BAR);
         // The grid: tracks 0 and 1, columns at bars 1 and 2.
         let grid = Grid::of(&s.project);

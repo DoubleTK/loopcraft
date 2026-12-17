@@ -1699,7 +1699,7 @@ impl LoopcraftApp {
     /// else a key does while recording (starting a song that waits for input, step edit) is the
     /// engine's `record.key`.
     fn sound(&mut self, note: u8, on: bool, vel: Option<f32>) {
-        let (tick, rolling, now) = (self.transport.tick, self.rolling(), self.now);
+        let (tick, now) = (self.transport.tick, self.now);
         let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
         let key = |channel: usize| json!({"channel": channel, "key": note, "on": on, "vel": vel, "seconds": now, "grid": grid});
         match (on, self.held.iter().position(|h| h.0 == note)) {
@@ -1707,11 +1707,17 @@ impl LoopcraftApp {
                 let channel = self.session.channel;
                 self.exec("record.key", key(channel));
                 self.held.push((note, channel, tick, vel));
+                // The note ended the wait for input: the song rolls from here, and so does the pass,
+                // so a release in this same frame is recorded too.
+                if self.lead == LeadIn::Input && self.session.with_renderer(|r| r.playing && r.leading() == LeadIn::None) {
+                    self.lead = LeadIn::None;
+                    self.record_pass();
+                }
             }
             (false, Some(at)) => {
                 let (note, channel, start, vel) = self.held.remove(at);
                 self.exec("record.key", key(channel));
-                if self.recording && rolling {
+                if self.recording && self.rolling() {
                     if self.session.song_mode {
                         self.status = "Recording writes into a pattern: switch to pattern mode (L)".into();
                         return;
@@ -2305,7 +2311,7 @@ impl LoopcraftApp {
         if row.group(&p, "metronome") {
             for (id, glyph, label) in [
                 ("options.metronome", Icon::Metronome, "Metronome"),
-                ("options.startOnInput", Icon::Hourglass, "Start on input: recording waits for the first note or sound"),
+                ("options.startOnInput", Icon::Hourglass, "Start on input: Play waits for the first note (or, recording, a sound)"),
                 ("options.precount", Icon::Stopwatch, "Recording precount: a bar is counted in before recording"),
                 ("options.blendNotes", Icon::Blend, "Blend recorded notes: a new take adds to the notes already there"),
                 ("options.loopRecord", Icon::Loop, "Loop record: the pattern keeps looping while recording"),
@@ -3421,6 +3427,17 @@ mod tests {
         assert!(app.rolling() && app.transport.tick == 48.0);
         app.play(60, false, None);
         assert_eq!(notes(&app), [(0, 60, 48)]);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+
+        // A tap whose press and release arrive in one frame is recorded too.
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 4800);
+        assert!(app.lead == LeadIn::Input && !app.rolling());
+        app.play(62, true, None);
+        app.play(62, false, None);
+        advance(&mut app, 12000);
+        assert!(app.rolling() && notes(&app).iter().any(|n| n.0 == 0 && n.1 == 62), "{:?}", notes(&app));
         app.exec("transport.stop", json!({}));
         advance(&mut app, 0);
 
