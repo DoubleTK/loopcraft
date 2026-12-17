@@ -197,6 +197,7 @@ pub const CORE: &[Command] = &[
         note_edit,
     ),
     cmd("note.removeMany", "Delete notes", "", "", "channel?, pattern?, indexes? (all when omitted)", note_remove_many),
+    cmd("note.stacked", "Find stacked duplicates", "", "", "channel?, pattern?", note_stacked),
     cmd("note.duplicate", "Duplicate notes", "", "Ctrl+D", "channel?, pattern?, indexes?, offset? (ticks; the notes' own span when omitted)", note_duplicate),
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),
     cmd("edit.cut", "Cut", "Edit/Cut", "Ctrl+X", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, true)),
@@ -1304,6 +1305,17 @@ fn note_remove_many(s: &mut Session, p: &Value) -> Result<Value> {
         doomed.binary_search(&(i - 1)).is_err()
     });
     Ok(json!({"removed": doomed.len()}))
+}
+
+/// The extra notes of exact stacks, by index: every note with the key, start and length of an
+/// earlier one, so the first of each stack stays out. Reads only.
+fn note_stacked(s: &mut Session, p: &Value) -> Result<Value> {
+    let (ch, pat) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let notes = s.project.patterns.get(pat).ok_or_else(|| missing("pattern", pat))?.notes.get(&id);
+    let mut seen = std::collections::HashSet::new();
+    let extra: Vec<usize> = notes.into_iter().flatten().enumerate().filter(|(_, n)| !seen.insert((n.key, n.start, n.len))).map(|(i, _)| i).collect();
+    Ok(json!({"indexes": extra}))
 }
 
 fn note_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
