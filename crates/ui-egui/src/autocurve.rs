@@ -65,6 +65,19 @@ pub fn crossings(from: (f32, f32), to: (f32, f32), lines: impl Fn(u32) -> (u32, 
     crossed.into_iter().map(|line| (line, was + (now - was) * (line as f32 - a) / (b - a))).collect()
 }
 
+/// How many points a stroke may write over `from..=to` of a curve: what a curve holds, less the
+/// points it keeps outside that stretch.
+pub fn room(points: &[AutoPoint], from: u32, to: u32) -> usize {
+    let (from, to) = (from.min(to), from.max(to));
+    let kept = points.partition_point(|pt| pt.tick < from) + points.len().saturating_sub(points.partition_point(|pt| pt.tick <= to));
+    MAX_POINTS.saturating_sub(kept)
+}
+
+/// Says that a stroke stopped where the curve ran out of room: what it wrote up to there stays.
+pub fn full(app: &mut LoopcraftApp) {
+    app.status = format!("The curve is full: an automation clip holds at most {MAX_POINTS} points, and the stroke stops there");
+}
+
 /// What the playlist remembers of its curves between frames.
 #[derive(Default)]
 pub struct Picked {

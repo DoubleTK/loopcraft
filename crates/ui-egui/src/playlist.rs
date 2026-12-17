@@ -86,8 +86,8 @@ enum Drag {
     /// Dragging a point of an automation clip, or the handle that bends the stretch after one.
     Curve { clip: usize, automation: usize, hit: autocurve::Hit },
     /// Step drawing through an automation clip's curve: where the pointer was last (a song tick
-    /// and a level), and whether each level holds until the next point (Shift as it went down).
-    Step { clip: usize, automation: usize, hold: bool, tick: f32, level: f32 },
+    /// and a level).
+    Step { clip: usize, automation: usize, tick: f32, level: f32 },
     /// Rubber-band selection from this corner.
     Band { origin: Pos2 },
     /// Clips `step` ticks apart from the tick `origin`, laid wherever the pointer goes; `last` is
@@ -101,8 +101,8 @@ pub(crate) struct View {
     pub scroll: f32,
     pub scroll_y: f32,
     drag: Option<Drag>,
-    /// The levels a step drawing has written so far, by the curve's own ticks.
-    stroke: BTreeMap<u32, f32>,
+    /// What a step drawing has written so far.
+    stroke: StepStroke,
     /// A drag deleting the clips it crosses: the delete tool's, or the right button's with any tool.
     sweep: widgets::Sweep,
     /// The automation clip a click on the grid places, instead of the selected pattern.
@@ -143,7 +143,7 @@ impl Default for View {
             scroll: 0.0,
             scroll_y: 0.0,
             drag: None,
-            stroke: BTreeMap::new(),
+            stroke: StepStroke::default(),
             sweep: widgets::Sweep::default(),
             source: None,
             selected: Vec::new(),
@@ -320,19 +320,51 @@ fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve) ->
     (0..=steps).map(|step| pos2(corner + reach * at(step), floor + (top - floor) * shape.level(f64::from(at(step))) as f32)).collect()
 }
 
-/// What a step drawing writes: a point at each level, or with `hold`, each level held until the
-/// next point and jumped from there (two points on the tick).
-fn stroke_points(stroke: &BTreeMap<u32, f32>, hold: bool) -> Vec<[f64; 2]> {
-    let mut held = None;
-    let mut points = Vec::new();
-    for (tick, level) in stroke {
-        if let Some(was) = held.filter(|_| hold) {
-            points.push([f64::from(*tick), f64::from(was)]);
+/// A step drawing: the level written at each of the curve's ticks, with whether the stretch that
+/// arrives there holds the level before it (Shift as the line was crossed), and the points that
+/// makes.
+#[derive(Default)]
+struct StepStroke {
+    levels: BTreeMap<u32, (f32, bool)>,
+    len: usize,
+}
+
+impl StepStroke {
+    /// Writes `level` at `tick`, unless the points that makes would not fit in `room(from, to)`, what
+    /// the curve has for the stretch the stroke then spans. Whether it did.
+    fn add(&mut self, tick: u32, level: f32, hold: bool, room: impl Fn(u32, u32) -> usize) -> bool {
+        // A held line is two points (the level held, then the jump), but the first is one alone.
+        let takes = |held: bool, alone: bool| 1 + usize::from(held && !alone);
+        let alone = self.levels.range(..tick).next().is_none();
+        let (gain, loss) = match self.levels.get(&tick) {
+            Some(&(_, was)) => (takes(hold, alone), takes(was, alone)),
+            // A new first line gives the one that was first a level to hold from.
+            None if alone => (takes(hold, true) + self.levels.values().next().map_or(0, |&(_, held)| usize::from(held)), 0),
+            None => (takes(hold, false), 0),
+        };
+        let len = self.len + gain - loss;
+        let (lo, hi) = self.levels.keys().next().zip(self.levels.keys().next_back()).map_or((tick, tick), |(lo, hi)| (tick.min(*lo), tick.max(*hi)));
+        if len > room(lo, hi) {
+            return false;
         }
-        points.push([f64::from(*tick), f64::from(*level)]);
-        held = Some(*level);
+        self.levels.insert(tick, (level, hold));
+        self.len = len;
+        true
     }
-    points
+
+    /// The points: one at each level, and before a held one the level before it, on its tick.
+    fn points(&self) -> Vec<[f64; 2]> {
+        let mut before = None;
+        let mut points = Vec::with_capacity(self.len);
+        for (tick, &(level, hold)) in &self.levels {
+            if let Some(was) = before.filter(|_| hold) {
+                points.push([f64::from(*tick), f64::from(was)]);
+            }
+            points.push([f64::from(*tick), f64::from(level)]);
+            before = Some(level);
+        }
+        points
+    }
 }
 
 /// What `playlist.crossfade` is asked to cross over: one clip with its neighbours, or several with each other.
@@ -1525,14 +1557,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // Step drawing takes a drag that starts on an automation clip's curve, not its title bar or edges.
         let step = clip_at(origin).filter(|_| tool == Tool::Draw && !ctrl && app.session.view.arrange.step_draw).and_then(|(clip, cr, c)| match c.source {
             ClipSource::Automation { index } if edge_at(origin.x, cr).is_none() && origin.y > cr.top() + CLIP_TITLE => {
-                Some(Drag::Step { clip, automation: index, hold: shift, tick: tick_of(origin.x).max(0.0), level: curve_of(c, cr).level(origin.y) })
+                Some(Drag::Step { clip, automation: index, tick: tick_of(origin.x).max(0.0), level: curve_of(c, cr).level(origin.y) })
             }
             _ => None,
         });
         app.playlist.drag = match (tool, clip_at(origin)) {
             _ if point.is_some() => point.map(|(clip, automation, hit)| Drag::Curve { clip, automation, hit }),
             _ if step.is_some() => {
-                app.playlist.stroke.clear();
+                app.playlist.stroke = StepStroke::default();
                 step
             }
             (Tool::Paint, _) if !ctrl => {
@@ -1586,7 +1618,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     autocurve::drag(app, &curve_of(c, clip_rect(c)), automation, hit, pos, 1, &key);
                 }
             }
-            Drag::Step { clip, automation, hold, tick, level } => {
+            Drag::Step { clip, automation, tick, level } => {
                 if let Some(c) = project.clips.get(clip) {
                     // A point on each grid line crossed inside the clip, at the level the pointer's
                     // path had there: only the part of the path over the clip is walked, whole.
@@ -1596,15 +1628,21 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         (x, if to == tick { now } else { level + (now - level) * (x - tick) / (to - tick) })
                     };
                     let crossed = autocurve::crossings(over(tick), over(to), |at| bars.grid_lines(at, cell));
-                    let inside: Vec<(u32, f32)> = crossed.into_iter().filter(|(line, _)| (c.start..=c.end()).contains(line)).collect();
-                    for (line, at) in &inside {
-                        app.playlist.stroke.insert(line - c.start + c.offset, *at);
+                    // Shift as each line is crossed: the stretch arriving there holds the level before.
+                    let curve = app.session.project.automation.get(automation).map_or(&[][..], |auto| &auto.points);
+                    let (mut wrote, mut short) = (false, false);
+                    for (line, at) in crossed.into_iter().filter(|(line, _)| (c.start..=c.end()).contains(line)) {
+                        let fits = app.playlist.stroke.add(line - c.start + c.offset, at, shift, |a, b| autocurve::room(curve, a, b));
+                        (wrote, short) = (wrote || fits, short || !fits);
                     }
-                    if !inside.is_empty() {
+                    if wrote {
                         // The whole stroke each time, under one key: it replaces what it spans, and is one undo step.
-                        app.exec("automation.draw", json!({"automation": automation, "points": stroke_points(&app.playlist.stroke, hold), "drag": key}));
+                        app.exec("automation.draw", json!({"automation": automation, "points": app.playlist.stroke.points(), "drag": key}));
                     }
-                    app.playlist.drag = Some(Drag::Step { clip, automation, hold, tick: to, level: now });
+                    if short {
+                        autocurve::full(app);
+                    }
+                    app.playlist.drag = Some(Drag::Step { clip, automation, tick: to, level: now });
                 }
             }
             Drag::Move { clip, grab } => {
@@ -2440,9 +2478,34 @@ mod tests {
         // However many lines one move crosses, every one, up to what a curve holds.
         assert_eq!(autocurve::crossings((0.0, 0.0), (2000.0, 1.0), autocurve::every(1)).len(), 2000);
         assert_eq!(autocurve::crossings((0.0, 0.0), (1e6, 1.0), autocurve::every(1)).len(), loopcraft_project::MAX_POINTS);
-        let stroke = BTreeMap::from([(96, 0.25), (192, 0.5)]);
-        assert_eq!(stroke_points(&stroke, false), [[96.0, 0.25], [192.0, 0.5]]);
-        assert_eq!(stroke_points(&stroke, true), [[96.0, 0.25], [192.0, 0.25], [192.0, 0.5]]);
+    }
+
+    /// Each line of a step drawing holds or not as Shift was when it was crossed, and the stroke
+    /// counts its points as it goes: a line that would overfill the curve is not written.
+    #[test]
+    fn a_step_stroke_holds_line_by_line_and_keeps_to_the_room_it_has() {
+        let all = |_: u32, _: u32| usize::MAX;
+        let mut stroke = StepStroke::default();
+        assert!(stroke.add(96, 0.25, true, all) && stroke.add(192, 0.5, true, all) && stroke.add(288, 0.75, false, all));
+        // The first line has nothing before it to hold.
+        assert_eq!(stroke.points(), [[96.0, 0.25], [192.0, 0.25], [192.0, 0.5], [288.0, 0.75]]);
+        // A new first line gives the held one that was first a level to hold from; a line written
+        // again takes the new level and Shift.
+        assert!(stroke.add(0, 0.125, false, all) && stroke.add(288, 0.875, true, all));
+        assert_eq!(stroke.points(), [[0.0, 0.125], [96.0, 0.125], [96.0, 0.25], [192.0, 0.25], [192.0, 0.5], [288.0, 0.5], [288.0, 0.875]]);
+        assert_eq!(stroke.len, 7);
+        // The room asked for is the stretch the stroke would span; a line that does not fit is left out.
+        let spans = std::cell::Cell::new((0, 0));
+        assert!(!stroke.add(384, 1.0, true, |a, b| {
+            spans.set((a, b));
+            8
+        }));
+        assert_eq!((spans.get(), stroke.len, stroke.points().len()), ((0, 384), 7, 7));
+        assert!(stroke.add(384, 1.0, false, |_, _| 8));
+        assert_eq!(stroke.points().len(), 8);
+        // What a curve keeps outside a stretch leaves the rest of what it holds for a stroke there.
+        let curve = [0, 100, 150, 200].map(|tick| loopcraft_project::AutoPoint::at(tick, 0.5));
+        assert_eq!(autocurve::room(&curve, 150, 50), loopcraft_project::MAX_POINTS - 2);
     }
 
     /// With step drawing on, the pencil dragged up through a trimmed automation clip writes a point
@@ -2506,6 +2569,29 @@ mod tests {
         assert_eq!(points(&rig).iter().map(|p| p.0).collect::<Vec<_>>(), [0, 192, 288, 384, 768]);
         rig.run("edit.undo", json!({}));
         assert_eq!(points(&rig), flat);
+        // Shift is read as each line is crossed: pressed after the first, and let go before the
+        // last, it holds only the lines crossed while it was down. One undo takes the whole stroke.
+        let shift = |rig: &mut Rig, on: bool| rig.h.event(egui::Event::ModifiersChanged(if on { Modifiers::SHIFT } else { Modifiers::NONE }));
+        for (first, last) in [(false, true), (true, false)] {
+            rig.h.event(egui::Event::PointerMoved(from));
+            rig.h.event(button(from, true));
+            rig.frames(2);
+            rig.h.event(egui::Event::PointerMoved(from - vec2(0.0, 10.0)));
+            rig.frames(2);
+            for (beats, on) in [(1.0, first), (2.0, true), (3.0, last)] {
+                shift(&mut rig, on);
+                rig.h.event(egui::Event::PointerMoved(from + (to - from) * (beats / 3.0)));
+                rig.frames(2);
+            }
+            rig.h.event(button(to, false));
+            shift(&mut rig, false);
+            rig.frames(3);
+            let ticks: Vec<u32> = points(&rig).iter().map(|p| p.0).collect();
+            let held = if last { vec![0, 192, 288, 288, 384, 384, 768] } else { vec![0, 192, 288, 288, 384, 768] };
+            assert_eq!(ticks, held, "Shift at the first line {first}, at the last {last}");
+            rig.run("edit.undo", json!({}));
+            assert_eq!(points(&rig), flat);
+        }
         // With Shift each level holds until the next point, and jumps there.
         let held = stroke(&mut rig, true);
         assert_eq!(held.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 192, 288, 288, 384, 384, 768], "{held:?}");
