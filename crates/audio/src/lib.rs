@@ -1270,7 +1270,10 @@ impl Renderer {
     }
 
     fn move_playhead(&mut self, from: f64, to: f64, wrapped: bool) {
-        if self.playing && self.recording && self.mode == PlayMode::Song && from != to {
+        if self.playing && self.recording && self.lead.is_some() {
+            // Moved during the lead-in: the take begins where playback will.
+            self.recording_start = Some(to);
+        } else if self.playing && self.recording && self.mode == PlayMode::Song && from != to {
             let movement = self.recording_move.get_or_insert(RecordingMove { from, to, wrapped });
             movement.to = to;
             movement.wrapped &= wrapped;

@@ -1199,6 +1199,14 @@ mod tests {
     use super::*;
     use crate::rig::sandbox;
 
+    /// Record armed and the pattern playing from its start, as the app's frame sees it: the take is open.
+    fn start_take(app: &mut LoopcraftApp) {
+        app.exec("transport.record", json!({"on": true}));
+        app.recording = true;
+        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        app.record_pass();
+    }
+
     /// One frame of the keyboards in which `key` goes down and comes up again (else pressed once
     /// more it would be a repeat, which a shortcut cell does not take).
     fn press(app: &mut LoopcraftApp, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
@@ -1425,8 +1433,7 @@ mod tests {
         assert!(app.held.is_empty() && app.session.project.patterns[0].notes.is_empty(), "not recording: nothing written");
 
         // Record armed and the pattern playing: the note lands in it, as hard as it was struck.
-        app.recording = true;
-        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        start_take(&mut app);
         play(&mut app, "Keys", [0x91, 62, 64]);
         app.transport.tick = 48.0;
         play(&mut app, "Keys", [0x91, 62, 0]);
@@ -1466,8 +1473,7 @@ mod tests {
         app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"]}));
         app.exec("options.velocity", json!({"port": "Pads", "curve": "fixed", "amount": 1.0}));
         sync(&mut app, &ctx);
-        app.recording = true;
-        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        start_take(&mut app);
 
         // The pedal (on any port) holds a key let go until it lifts, and the note is recorded that long.
         play(&mut app, "Pads", [0x90, 60, 10]);
@@ -1548,8 +1554,7 @@ mod tests {
 
         // Linked while the wheel is bent and the pedal down, the wheel moves the tempo and the pedal the
         // channel's volume. Taking over, the wheel lets the bend go and the pedal what it held, recorded that long.
-        app.recording = true;
-        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        start_take(&mut app);
         play(&mut app, [0x90, 69, 127]);
         play(&mut app, [0xB0, 64, 127]);
         app.transport.tick = 24.0;

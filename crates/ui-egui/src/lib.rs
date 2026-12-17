@@ -1784,7 +1784,8 @@ impl LoopcraftApp {
                     self.lead = LeadIn::None;
                     self.record_pass();
                 }
-                let start = (self.recording && (self.rolling() || self.lead == LeadIn::Input)).then_some(tick);
+                // Only into an open take: not one a wrap ended earlier this frame (Loop record off).
+                let start = (self.recording && self.rolling() && self.session.live.recording_pass()).then_some(tick);
                 self.held.push((note, held, start, vel));
             }
             (false, Some(at)) => {
@@ -1796,6 +1797,7 @@ impl LoopcraftApp {
                 self.exec("record.key", key(index));
                 if self.recording
                     && rolling
+                    && self.session.live.recording_pass()
                     && let Some(start) = start
                 {
                     self.record_note(note, channel, start, tick, vel);
@@ -3938,6 +3940,65 @@ mod tests {
         let mut out = vec![0.0; 2 * 6000];
         app.session.with_renderer(|r| r.render(&mut out));
         assert!(out.iter().any(|s| s.abs() > 0.01), "it sounds where the song began");
+    }
+
+    #[test]
+    fn a_seek_during_the_lead_in_moves_where_the_take_begins() {
+        for precount in [false, true] {
+            let (mut app, _) = app("lead-in-seek");
+            let bar = app.session.project.bar_ticks();
+            app.exec("pattern.length", json!({"bars": 1}));
+            app.exec("note.add", json!({"key": 70, "start": 300}));
+            app.exec("playlist.addClip", json!({"start": 0}));
+            // A short clip prepared at bar 3, which the take is to grow.
+            app.exec("playlist.addClip", json!({"track": 3, "start": 2 * bar, "len": 48}));
+            app.exec("transport.mode", json!({"mode": "song"}));
+            app.exec("options.blendNotes", json!({"on": false}));
+            app.exec(if precount { "options.precount" } else { "options.startOnInput" }, json!({"on": true}));
+            app.exec("transport.record", json!({"on": true}));
+            let before = app.session.project.clone();
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 1000);
+            app.exec("transport.seek", json!({"tick": 2 * bar}));
+            advance(&mut app, 1000);
+            assert!(app.lead != LeadIn::None && !app.session.live.recording_pass());
+            if precount {
+                // Through what is left of the count bar.
+                advance(&mut app, 96000);
+            }
+            app.play(60, true, None);
+            app.play(60, false, None);
+            advance(&mut app, 12000);
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            assert_eq!(notes(&app), [(0, 60, STEP), (300, 70, STEP)], "precount: {precount}");
+            let clips: Vec<_> = app.session.project.clips.iter().map(|c| (c.track, c.start, c.len)).collect();
+            assert_eq!(clips, [(0, 0, bar), (3, 2 * bar, bar)], "precount: {precount}");
+            app.exec("edit.undo", json!({}));
+            assert_eq!(app.session.project, before);
+        }
+    }
+
+    #[test]
+    fn a_short_note_after_the_wrap_that_ends_the_take_is_not_written() {
+        let (mut app, _) = app("wrap-ended-take");
+        let bar = app.session.project.bar_ticks();
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("transport.loop", json!({"start": 0, "end": bar}));
+        app.exec("options.loopRecord", json!({"on": false}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        // The frame that sees the wrap ends the take, and the keys of its MIDI poll come after.
+        advance(&mut app, bar as usize * 250 + 1000);
+        assert!(app.recording && !app.session.live.recording_pass());
+        app.play(60, true, None);
+        app.play(60, false, None);
+        advance(&mut app, 6000);
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        assert!(app.session.project.patterns.iter().all(|p| p.notes.values().all(Vec::is_empty)));
+        assert!(app.session.project.clips.is_empty());
     }
 
     /// Record armed, the option on, and the transport as given: one frame of the recording logic.
