@@ -50,17 +50,21 @@ The point menu:
 
 ## Merging clips
 
-Select automation clips of one parameter that follow each other on a track, each starting where the
-one before ends, open the menu of one of them and choose **Merge selected clips**. One new clip takes
-their place: its curve is what each of them played, at the same song positions, and it drives the
-first clip's parameter. Where two clips meet at the same level the new curve has a single point.
+Select automation clips of one parameter that follow each other, each starting where the one before
+ends (on one track or on several), open the menu of one of them and choose **Merge selected clips**.
+One new clip takes their place on the first clip's track: its curve is what each of them played, at
+the same song positions, and it drives the first clip's parameter. Where two clips meet at the same
+level the new curve has a single point.
 
 The curves of the clips you merged stay as they were, so their other placements in the playlist play
 on unchanged. Undo brings the clips back. Clips with a gap between them, overlapping clips, clips of
-different parameters, a muted clip next to one that is not, and a clip with its LFO on are not merged.
-Neither is a clip that starts or ends inside a curved or stepped stretch of its curve (move that edge
-onto a point first), nor clips that another clip of the same parameter on another track plays over
-in one place and under in another, which one clip cannot reproduce.
+different parameters, a muted clip next to one that is not, clips on a muted track next to ones on a
+track that plays, and a clip with its LFO on are not merged. Neither is a clip that starts or ends
+inside a curved or stepped stretch of its curve (move that edge onto a point first), nor clips that
+another playing clip of the same parameter plays over in one place and under in another, which one
+clip cannot reproduce. Tempo clips are merged only when the song keeps its timing: a curved or
+stepped tempo stretch is timed in steps from its clip's start, so it may have to start a whole number
+of sixteenth notes after the first clip.
 
 ## The automation editor
 

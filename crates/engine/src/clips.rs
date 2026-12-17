@@ -6,9 +6,11 @@
 
 use std::sync::Arc;
 
-use loopcraft_audio::ticks_to_secs;
+use loopcraft_audio::{song_secs, ticks_to_secs};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{AudioProps, AutoPoint, AutomationClip, Clip, ClipSource, CurveMode, FadeCurve, MAX_POINTS, MAX_TICK, STEP, Tick, sampler};
+use loopcraft_project::{
+    AudioProps, AutoPoint, AutomationClip, Clip, ClipSource, CurveMode, FadeCurve, MAX_POINTS, MAX_TICK, Project, STEP, Target, Tick, sampler,
+};
 use serde_json::{Value, json};
 
 use crate::arrange::{clip_at, clip_list, cut, piece, playhead};
@@ -39,8 +41,8 @@ pub const COMMANDS: &[Command] = &[
         "Merge automation clips",
         "",
         "",
-        "clips (indexes: two or more automation clips of one parameter, each starting where the one before ends on one track): one new clip, with the first one's \
-         target, plays what they played; their own curves stay as they are for their other clips",
+        "clips (indexes: two or more automation clips of one parameter, each starting where the one before ends), inSight?: one new clip, on the first one's \
+         track with its target, plays what they played; their own curves stay as they are for their other clips",
         merge_automation,
     ),
 ];
@@ -290,8 +292,12 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
         if curve.target != head.target {
             return Err(Error::BadParam(format!("clip {j} drives another parameter than clip {at}")));
         }
-        if b.track != a.track || b.start != a.end() {
-            return Err(Error::BadParam(format!("clip {j} does not start where clip {i} ends on its track: only clips that meet are merged")));
+        if b.start != a.end() {
+            return Err(Error::BadParam(format!("clip {j} does not start where clip {i} ends: only clips that meet are merged")));
+        }
+        // The merged clip lies on the first one's track: one on a muted track would start or stop playing.
+        if project.track_audible(b.track) != project.track_audible(a.track) {
+            return Err(Error::BadParam(format!("clip {j} lies on a muted track and clip {i} does not, or the other way round")));
         }
         if b.muted != a.muted {
             return Err(Error::BadParam(format!("clip {j} is muted and clip {i} is not, or the other way round")));
@@ -302,9 +308,14 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("together the clips are {len} ticks long: a clip lasts at most {MAX_TICK}")));
     }
     // The merged clip goes before clip `q` of the list as it is: after every other clip of the parameter
-    // that one of them played over, and before every one that played over one of them.
+    // that one of them played over, and before every one that played over one of them. A clip that is
+    // muted, or on a muted track, plays over nothing.
     let (mut lo, mut hi) = (0, project.clips.len());
-    let of_target = |c: &Clip| matches!(c.source, ClipSource::Automation { index } if project.automation.get(index).is_some_and(|a| a.target == head.target));
+    let of_target = |c: &Clip| {
+        !c.muted
+            && project.track_audible(c.track)
+            && matches!(c.source, ClipSource::Automation { index } if project.automation.get(index).is_some_and(|a| a.target == head.target))
+    };
     for (u, other) in project.clips.iter().enumerate().filter(|(u, c)| list.binary_search(u).is_err() && of_target(c)) {
         for (k, ..) in chosen.iter().filter(|(_, clip, _)| other.start < clip.end() && clip.start < other.end()) {
             if u > *k {
@@ -349,20 +360,37 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
     let trimmed = len != len.max(project.bars().at(start).len);
     let placed = Clip { start, len, offset: 0, source, audio: AudioProps { automation_trimmed: Some(trimmed), ..AudioProps::default() }, ..first.clone() };
     let merged = AutomationClip { name: head.name.clone(), color: head.color, target: head.target.clone(), points, ..AutomationClip::default() };
-    let project = s.edit();
-    project.automation.push(merged);
-    let (mut placed, was) = (Some(placed), std::mem::take(&mut project.clips));
-    for (u, clip) in was.into_iter().enumerate() {
-        if u == q {
-            project.clips.extend(placed.take());
+    let (made, tempo) = (project.automation.len(), head.target == Target::Tempo);
+    let edges: Vec<f64> = chosen.iter().flat_map(|(_, clip, _)| [clip.start, clip.end()]).map(f64::from).collect();
+    let apply = |project: &mut Project| {
+        project.automation.push(merged);
+        let (mut placed, was) = (Some(placed), std::mem::take(&mut project.clips));
+        for (u, clip) in was.into_iter().enumerate() {
+            if u == q {
+                project.clips.extend(placed.take());
+            }
+            if list.binary_search(&u).is_err() {
+                project.clips.push(clip);
+            }
         }
-        if list.binary_search(&u).is_err() {
-            project.clips.push(clip);
+        project.clips.extend(placed);
+    };
+    if tempo {
+        // Song time follows a bent tempo curve in steps counted from its clip's start, which a merge moves:
+        // the curve's levels alone do not say the song keeps its timing.
+        let mut next = Project::clone(&s.project);
+        apply(&mut next);
+        if edges.iter().any(|at| (song_secs(&s.project, *at) - song_secs(&next, *at)).abs() > 1e-6) {
+            return Err(Error::BadParam(
+                "merging these tempo clips would change the song's timing: a stepped or curved stretch would be timed from another start".into(),
+            ));
         }
+        *s.edit() = next;
+    } else {
+        apply(s.edit());
     }
-    project.clips.extend(placed);
     let clip = q - list.iter().filter(|i| **i < q).count();
-    Ok(json!({"clips": [clip], "automation": project.automation.len() - 1}))
+    Ok(json!({"clips": [clip], "automation": made}))
 }
 
 #[cfg(test)]
@@ -692,6 +720,56 @@ mod tests {
         let before = s.project.clone();
         assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [1, 3]})).unwrap_err().to_string().contains("overlap"));
         assert_eq!(s.project, before);
+        // Muted, the copy plays over nothing: the ramps merge and sound as they did.
+        run(&mut s, "playlist.muteClips", json!({"clips": [2]}));
+        let heard = played(&s);
+        run(&mut s, "playlist.mergeAutomation", json!({"clips": [1, 3]}));
+        let apart = heard.iter().zip(&played(&s)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(apart < 1e-4, "{apart}");
+    }
+
+    #[test]
+    fn ramps_on_two_tracks_merge_onto_the_first_ones_track() {
+        let mut s = Session::default();
+        let volume = json!({"type": "insert-volume", "insert": 1});
+        run(&mut s, "automation.add", json!({"target": volume, "points": [[0, 0.2], [192, 0.6]]}));
+        run(&mut s, "automation.add", json!({"target": volume, "points": [[0, 0.6], [96, 1.0], [192, 0.3]]}));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "track": 0, "start": 0, "len": 192}));
+        run(&mut s, "playlist.addClip", json!({"automation": 1, "track": 1, "start": 192, "len": 192}));
+        let before = s.project.clone();
+        let heard: Vec<_> = (0..500).map(|pos| automated(&s, 0, pos).or(automated(&s, 1, pos))).collect();
+        assert_eq!(run(&mut s, "playlist.mergeAutomation", json!({"clips": [0, 1]}))["clips"], json!([0]));
+        let clip = &s.project.clips[0];
+        assert_eq!((s.project.clips.len(), clip.track, clip.start, clip.len), (1, 0, 0, 384));
+        assert!(plays(&s, 0, &heard));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
+        // Not when one of the tracks is muted: the merged clip would play where it did not.
+        run(&mut s, "playlist.track", json!({"track": 1, "muted": true}));
+        assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [0, 1]})).unwrap_err().to_string().contains("muted track"));
+    }
+
+    #[test]
+    fn a_tempo_merge_keeps_the_songs_timing_or_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.2], [100, 0.25]]}));
+        run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.25], [96, 0.5]]}));
+        run(&mut s, "automation.shape", json!({"automation": 1, "index": 0, "mode": "stairs", "steps": 4}));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "track": 0, "start": 0, "len": 100}));
+        run(&mut s, "playlist.addClip", json!({"automation": 1, "track": 0, "start": 100, "len": 96}));
+        // The stairs are timed in steps from their clip's start, which is off the merged clip's steps.
+        let before = s.project.clone();
+        assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [0, 1]})).unwrap_err().to_string().contains("timing"));
+        assert_eq!(s.project, before);
+        // On a step of the first clip's start the timing holds.
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 96}));
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 96}));
+        let was = s.project.clone();
+        run(&mut s, "playlist.mergeAutomation", json!({"clips": [0, 1]}));
+        for tick in (0..400).step_by(7) {
+            let (a, b) = (loopcraft_audio::song_secs(&was, f64::from(tick)), loopcraft_audio::song_secs(&s.project, f64::from(tick)));
+            assert!((a - b).abs() < 1e-6, "{tick}: {a} {b}");
+        }
     }
 
     #[test]
