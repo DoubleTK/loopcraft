@@ -1605,7 +1605,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     };
     let focused = ui.input(|i| i.focused);
-    let same_notes = |press: &EdgePress| press.within == (channel, pattern) && press.notes.0 == ch.id && press.notes.1 == *notes;
+    let same_press = |press: &EdgePress| press.within == (channel, pattern) && press.notes.0 == ch.id && press.notes.1 == *notes;
     // A press held on an edge and let go in this frame without resizing is done with first when
     // its release finishes a selection box (pressed with Ctrl and dragged, which egui may not have
     // reported as a drag if the first move came with the release), or when another press follows
@@ -1615,7 +1615,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let step = snap_with(up.alt);
             let crossed = !press.ctrl && (resp.drag_started_by(PointerButton::Primary) || nearest_on(to.x, step) != nearest_tick(press.tick, step));
             let boxed = press.ctrl && press.at.distance(to) > max_click_dist;
-            !escaped_held && focused && same_notes(press) && !crossed && (boxed || press_event.is_some())
+            !escaped_held && focused && same_press(press) && !crossed && (boxed || press_event.is_some())
         })
         && settle(&mut app.piano, press, to, up)
     {
@@ -1634,7 +1634,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // and whether Escape came during that press.
     let (released, escaped) = if press_event.is_some() && deferred.is_none() { (after, escaped_new) } else { (before, escaped_held) };
     if app.piano.edge_press.is_some() && !resizing {
-        let same = app.piano.edge_press.as_ref().is_some_and(same_notes);
+        let same = app.piano.edge_press.as_ref().is_some_and(same_press);
         if escaped || !same || !focused {
             (app.piano.edge_press, app.piano.resize_dropped) = (None, true);
         }
