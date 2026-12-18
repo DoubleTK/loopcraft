@@ -8,10 +8,10 @@ use serde_json::json;
 
 use crate::Session;
 
-/// The fingerprint of the demo song's offline render, last re-taken when the plucked string was
-/// tuned. Sines and exponentials come from the platform's maths library, so the last bit
+/// The fingerprint of the demo song's offline render, last re-taken when First Light's master
+/// became the Maximizer. Sines and exponentials come from the platform's maths library, so the last bit
 /// is only the same where it was taken.
-const DEMO: u64 = 0xa271_bac9_253a_b8d2;
+const DEMO: u64 = 0x9596_7d46_2757_c9be;
 const PINNED: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
 
 #[test]
@@ -19,6 +19,17 @@ fn the_demo_song_renders_what_it_did_bit_for_bit() {
     let out = render_offline(Arc::new(crate::demo::project()), Arc::new(SampleBank::new()), 22050, PlayMode::Song, 1.0);
     assert!(out.peak() > 0.1 && out.channels.iter().flatten().all(|s| s.is_finite()));
     assert!(!PINNED || fingerprint(&out) == DEMO, "{:#018x}", fingerprint(&out));
+}
+
+#[test]
+fn the_demo_song_is_not_clipped_by_its_master() {
+    // A master that clips flattens the loudest moments against its ceiling: many samples sit on
+    // the peak. A limiter that comes down in time leaves only the odd one there.
+    let out = render_offline(Arc::new(crate::demo::project()), Arc::new(SampleBank::new()), 44100, PlayMode::Song, 1.0);
+    let peak = out.peak();
+    let total = out.channels.iter().map(Vec::len).sum::<usize>();
+    let flat = out.channels.iter().flatten().filter(|s| s.abs() >= peak * 0.9999).count();
+    assert!(peak > 0.5 && flat * 2000 < total, "{flat} of {total} samples at the peak of {peak}");
 }
 
 #[test]

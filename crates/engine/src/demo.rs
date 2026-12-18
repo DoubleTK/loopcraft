@@ -187,7 +187,9 @@ pub fn project() -> Project {
         p.mixer[i + 1].name = name.into();
         p.mixer[i + 1].color = color;
     }
-    p.mixer[0].effects = vec![effect(PluginKind::Limiter, &[("gain", 3.0)])];
+    // The Maximizer, looking ahead, brings the song up without clipping it: the Limiter at 3 dB
+    // flattened more than one sample in a hundred against its ceiling.
+    p.mixer[0].effects = vec![effect(PluginKind::Maximizer, &[("gain", 3.0), ("ceiling", -1.0), ("lookahead", 5.0)])];
     p.mixer[2].effects = vec![effect(PluginKind::Reverb, &[("wet", 0.15), ("size", 0.4)])];
     p.mixer[4].effects = vec![effect(PluginKind::Compressor, &[]), effect(PluginKind::Distortion, &[("drive", 0.12), ("level", 0.9)])];
     p.mixer[5].effects = vec![effect(PluginKind::Eq, &[("low", -6.0), ("high", 3.0)]), effect(PluginKind::Reverb, &[("wet", 0.35), ("size", 0.8)])];
