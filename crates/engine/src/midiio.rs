@@ -1732,9 +1732,8 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                         porta: false,
                     });
                 }
-                // A cut note loses its settings only where it starts a note of its own: not once
-                // its gate has ended, nor where the piece before already carried it.
-                if into == 0.0 || !events.is_empty() {
+                // Count each setting once per written note that emits a new event.
+                if !events.is_empty() {
                     r.lost("note pans", usize::from(n.pan != 0.0));
                     r.lost("note fine pitches", usize::from(n.fine != 0.0));
                     r.lost("note filter cutoffs and resonances", usize::from(n.cutoff != 0.0 || n.resonance != 0.0));
