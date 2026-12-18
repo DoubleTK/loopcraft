@@ -1,7 +1,7 @@
 # Mixer
 
 What you can do here: set the level and pan of each mixer track, route tracks into one another,
-send part of a track to another, key a compressor from another track, and load up to ten effects on
+send part of a track to another, key a compressor from another track, and load up to 25 effects on
 each track.
 
 Open it with <kbd>F9</kbd>.
@@ -53,7 +53,9 @@ To duck one track under another without a compressor, put a
 
 ## Effects
 
-The rack at the right belongs to the selected track and has ten slots.
+The rack at the right belongs to the selected track and starts with ten slots. Once they fill, a
+new empty slot appears under the last effect, up to 25. When the slots run past the foot of the
+mixer, scroll the rack with the wheel or the bar at its right.
 
 ![The list of effects that opens from an empty slot, with a search field at its top](images/mixer-add-effect.png)
 
