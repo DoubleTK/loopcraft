@@ -1394,6 +1394,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             ("Insert silence", "playlist.insertSilence"),
             ("Insert time", "playlist.insertTime"),
             ("Loop", "playlist.loopSelection"),
+            ("Add markers", "playlist.markTime"),
             ("Select clips", "playlist.selectClipsInTime"),
             ("Zoom", "playlist.zoomSelection"),
             ("", ""),
@@ -2530,6 +2531,10 @@ mod tests {
         rig.run("edit.undo", json!({}));
         rig.pick(on_time, "playlist.ruler.menu", "insertSilence");
         assert_eq!(spans(&rig), [(0, 0, 768), (1, 1152, 384), (0, 1152, 768)], "the sustained clip in two");
+        rig.run("edit.undo", json!({}));
+        rig.pick(on_time, "playlist.ruler.menu", "addMarkers");
+        let marks = rig.app().session.project.markers.iter().map(|m| m.tick).collect::<Vec<_>>();
+        assert_eq!(marks, [768, 1152], "a marker at each end of the selection");
     }
 
     #[test]
