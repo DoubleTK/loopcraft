@@ -904,6 +904,13 @@ fn marker_add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A plain marker at each end of the range, in one step to undo.
 fn mark_time(s: &mut Session, p: &Value) -> Result<Value> {
+    for key in ["start", "end"] {
+        if let Some(n) = num(p, key)
+            && (n.fract() != 0.0 || !(0.0..=f64::from(MAX_TICK)).contains(&n))
+        {
+            return Err(Error::BadParam(format!("'{key}' must be a whole tick from 0 to {MAX_TICK}")));
+        }
+    }
     let (start, end) = time_range(s, p)?;
     marker_add(s, &json!({"tick": start}))?;
     marker_add(s, &json!({"tick": end}))?;
@@ -2134,6 +2141,22 @@ mod tests {
         run(&mut s, "playlist.selectTime", json!({}));
         run(&mut s, "playlist.markTime", json!({"start": 100, "end": 200}));
         assert_eq!(plain(&s)[..2], [(100, MarkerKind::Plain), (200, MarkerKind::Plain)]);
+    }
+
+    #[test]
+    fn mark_time_requires_exact_ticks() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.selectTime", json!({"start": 48, "end": 96}));
+        let before = s.project.clone();
+        for bad in
+            [json!({"start": -1, "end": 384}), json!({"start": 0.5, "end": 384}), json!({"start": 0, "end": 384.5}), json!({"start": 0, "end": MAX_TICK + 1})]
+        {
+            assert!(matches!(s.execute("playlist.markTime", &bad), Err(Error::BadParam(_))), "{bad}");
+            assert_eq!(s.project, before);
+            assert!(!s.can_undo());
+        }
+        run(&mut s, "playlist.markTime", json!({"start": 0.0, "end": MAX_TICK}));
+        assert_eq!(s.project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(), [0, MAX_TICK]);
     }
 
     #[test]
