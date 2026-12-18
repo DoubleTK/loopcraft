@@ -1156,13 +1156,10 @@ impl Played for Clap {
 
 impl Drop for Clap {
     fn drop(&mut self) {
-        // Stopped here only on a thread that renders (CLAP: stop_processing is [audio-thread]). A
-        // copy let go elsewhere, as an export's or one taken out of the song, is deactivated as it
-        // is: CLAP lets deactivation come whatever the processing state.
-        if AUDIO.with(std::cell::Cell::get) {
-            self.silence();
-        }
-        // Deactivated and destroyed on the main thread, where CLAP wants it.
+        // Not told to stop processing first: that call is [audio-thread], and a thread is the audio
+        // thread only during a block, which a copy is never let go in. CLAP lets deactivation come
+        // whatever the processing state. Deactivated and destroyed on the main thread, where CLAP
+        // wants it.
         if let Some(instance) = self.instance.take() {
             main_thread::post(move || drop(instance));
         }
