@@ -69,10 +69,14 @@ fn effect(kind: PluginKind) -> u64 {
 /// more in the list, and the stress project hands its tracks their effects by place in that list.
 /// With it left out of the list, the Lo-Fi's values still hold. The instruments' was re-taken
 /// when the Slicer's mode gained a third choice (Markers): a quarter of the way up its range now
-/// cuts at the transients rather than into equal parts (before, 0x1003_0e9d_02fe_bf92).
-const INSTRUMENTS: u64 = 0x6887_8695_1993_cf36;
+/// cuts at the transients rather than into equal parts (before, 0x1003_0e9d_02fe_bf92). The
+/// instruments' and the stress project's were re-taken when the Piano joined the instruments: it is
+/// one more in the list, and the stress project hands its channels their instruments by place in
+/// that list. With it left out of the list, the instruments' value before, 0x6887_8695_1993_cf36,
+/// still holds (the stress project's was 0x4c99_f9e5_a00a_c46f).
+const INSTRUMENTS: u64 = 0x9104_3fab_b770_5392;
 const EFFECTS: u64 = 0x482f_b354_a8f7_b577;
-const STRESS: u64 = 0x4c99_f9e5_a00a_c46f;
+const STRESS: u64 = 0x8334_e89e_fdd4_b288;
 
 #[test]
 fn every_instrument_and_effect_is_what_it_was_bit_for_bit() {

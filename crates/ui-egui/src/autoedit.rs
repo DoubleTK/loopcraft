@@ -28,9 +28,8 @@ const MARGIN: f32 = 9.0;
 const MAX_ZOOM: f32 = 64.0;
 /// The least a bar must span on screen to be marked, and to be numbered.
 const BAR_PX: (f32, f32) = (6.0, 34.0);
-/// How far apart the pencil's points are with snap off, and the most it writes in one frame.
+/// How far apart the pencil's points are with snap off.
 const PENCIL_STEP: u32 = STEP / 4;
-const PENCIL_BURST: u32 = 512;
 /// What Simplify may be set to let a point be off by, and what Scale levels offers.
 const TOLERANCES: [f32; 5] = [0.005, 0.01, 0.02, 0.05, 0.1];
 const SCALES: [f32; 6] = [0.25, 0.5, 0.75, 1.25, 1.5, 2.0];
@@ -97,6 +96,28 @@ fn slot(left: &mut f32, top: f32, width: f32) -> Rect {
     let key = Rect::from_min_size(pos2(*left, top), vec2(width, ROW));
     *left = key.right() + 4.0;
     key
+}
+
+/// What a stretch of the pencil's stroke writes, from where it last wrote to where it is: a point
+/// on every grid line `step` apart it crosses along the straight way, and one where it is. No more
+/// than `room(from, to)` allows over the stretch it replaces: it stops at the last that fits.
+/// Answers the points, where the stroke got to, and whether it was stopped short.
+fn pencil(from: (u32, f32), to: (u32, f32), step: u32, room: impl Fn(u32, u32) -> usize) -> (Vec<[f64; 2]>, (u32, f32), bool) {
+    let crossed = autocurve::crossings((from.0 as f32, from.1), (to.0 as f32, to.1), autocurve::every(step));
+    let mut way: Vec<(u32, f32)> = crossed.into_iter().filter(|(on, _)| *on != to.0).collect();
+    way.push(to);
+    let whole = way.len();
+    // With the point it starts from, unless the way ends on its tick.
+    let fits = |way: &[(u32, f32)]| way.last().is_some_and(|end| way.len() + usize::from(end.0 != from.0) <= room(from.0, end.0));
+    while !way.is_empty() && !fits(&way) {
+        way.pop();
+    }
+    let end = way.last().copied().unwrap_or(from);
+    let mut points: Vec<[f64; 2]> = way.iter().map(|(on, at)| [f64::from(*on), f64::from(*at)]).collect();
+    if !points.is_empty() && end.0 != from.0 {
+        points.push([f64::from(from.0), f64::from(from.1)]);
+    }
+    (points, end, way.len() < whole)
 }
 
 /// A tick as the song counts it: `bar 2 · beat 3 · +12`.
@@ -238,16 +259,16 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
                 }
             }
             Drag::Pencil(from, was) if (tick, level) != (from, was) => {
-                // A point on every grid line the pencil passed since it last wrote, along a straight line.
                 let step = if grid > 1 { grid } else { PENCIL_STEP };
-                let (lo, hi) = (from.min(tick), from.max(tick));
-                let passed = (lo / step + 1..hi.div_ceil(step)).take(PENCIL_BURST as usize).map(|n| n * step);
-                let along = |on: u32| was + (level - was) * (on as f32 - from as f32) / (tick as f32 - from as f32);
-                let mut points: Vec<[f64; 2]> = passed.map(|on| [f64::from(on), f64::from(along(on))]).collect();
-                points.extend((from != tick).then_some([f64::from(from), f64::from(was)]));
-                points.push([f64::from(tick), f64::from(level)]);
-                draw(app, json!(points));
-                ui.data_mut(|d| d.insert_temp(memory, Drag::Pencil(tick, level)));
+                let curve = app.session.project.automation.get(clip).map_or(&[][..], |auto| &auto.points);
+                let (points, end, short) = pencil((from, was), (tick, level), step, |a, b| autocurve::room(curve, a, b));
+                if !points.is_empty() {
+                    draw(app, json!(points));
+                }
+                ui.data_mut(|d| d.insert_temp(memory, Drag::Pencil(end.0, end.1)));
+                if short {
+                    autocurve::full(app);
+                }
             }
             Drag::Pencil(..) => {}
             Drag::Line(from, was) => {
@@ -520,6 +541,25 @@ mod tests {
             let frame = Frame { origin: clip.left(), ppt: clip.width() / 768.0, floor: clip.bottom() - 3.0, ceiling: clip.top() + 13.0 };
             pos2(frame.x(f64::from(tick)), frame.y(level))
         }
+    }
+
+    /// The pencil writes every grid line it crosses, however many in one move, and where it is;
+    /// short of room it writes what fits and stops at the last of it.
+    #[test]
+    fn the_pencil_writes_each_line_crossed_as_far_as_the_curve_has_room() {
+        let all = |_: u32, _: u32| loopcraft_project::MAX_POINTS;
+        let ticks = |points: &[[f64; 2]]| points.iter().map(|p| p[0] as u32).collect::<Vec<_>>();
+        let (points, end, short) = pencil((0, 0.0), (96, 1.0), 24, all);
+        assert_eq!((ticks(&points), end, short), (vec![24, 48, 72, 96, 0], (96, 1.0), false));
+        assert_eq!(points[1], [48.0, 0.5]);
+        // Far more than a frame used to take.
+        let (points, end, short) = pencil((0, 0.0), (2000, 1.0), 1, all);
+        assert_eq!((points.len(), end, short), (2001, (2000, 1.0), false));
+        // Room for three points over the stretch: two lines and the start; the stroke goes on from there.
+        let (points, end, short) = pencil((0, 0.0), (96, 1.0), 24, |a, b| if (a, b) == (0, 48) { 3 } else { 2 });
+        assert_eq!((ticks(&points), end, short), (vec![24, 48, 0], (48, 0.5), true));
+        let (points, end, short) = pencil((0, 0.0), (96, 1.0), 24, |_, _| 0);
+        assert_eq!((points.len(), end, short), (0, (0, 0.0), true));
     }
 
     fn close(a: f32, b: f32) -> bool {

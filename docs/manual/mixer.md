@@ -17,12 +17,12 @@ From top to bottom of a strip:
 
 | Control | What it does |
 |---|---|
-| Number and name | Click to select the track and see its effects. Double-click to rename it. Right-click for the track menu |
+| Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click) to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again, and so does moving, adding or deleting a mixer track, or an undo or redo. Double-click to rename it. Right-click for the track menu |
 | Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone |
 | Upper knob | Pan |
 | Lower knob | Stereo width. Drag from 0% (mono) to 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
 | Readout | The highest peak since the last reset, in dB. It turns red once the track has gone over 0 dB. Click to reset |
-| Fader and meter | Level. Drag; hold <kbd>Alt</kbd> for fine steps; double-click for 0 dB. Right-click for **Create automation clip**, **Link to controller…** and **Reset this track** |
+| Fader and meter | Level. Drag; hold <kbd>Alt</kbd> for fine steps; double-click for 0 dB. With several tracks selected, the fader of any of them sets them all to the same level, as one undo step. Right-click for **Create automation clip**, **Link to controller…** and **Reset this track** |
 | Small knob and light at the foot | Routing from the selected track: see below |
 
 The master stays in view while the other strips scroll with the bar underneath. In a short mixer

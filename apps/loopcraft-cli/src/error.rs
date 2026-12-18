@@ -11,6 +11,9 @@ pub(crate) enum CliError {
     /// A command of `run -c` or a `--script` file.
     #[error("{source_name}: {source}")]
     Step { source_name: String, source: EngineError },
+    /// What is wrong with a JSON-lines script or a cue sheet, or the step of one that failed.
+    #[error("{0}")]
+    Script(String),
     /// What a running app (`control`, `mcp --bridge`) or the engine's control channel answered.
     #[error("{0}")]
     Remote(String),

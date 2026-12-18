@@ -2,11 +2,14 @@
 //! string; what clap can't say alone is a [`UsageError`], printed and exited like clap's own.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use clap::error::ErrorKind;
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+
+use crate::craft::Bounce;
+use crate::paths::{same_target, save_path};
 
 /// The end of `--help` of every command.
 const EXIT_STATUS: &str = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
@@ -26,6 +29,20 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// List every command with its parameters
     Commands(CommandsArgs),
+    /// Print one command as JSON, with a JSON line to fill in
+    Describe(DescribeArgs),
+    /// Run a script on a new project (or --project), and bounce or save the result
+    ///
+    /// A .jsonl file holds one {"id", "params"} object per line (# comments allowed); any other is
+    /// a script as `run --script` takes it (see docs/manual/scripts.md). The song is bounced when
+    /// there is an arrangement, else (or with --pattern) the selected pattern.
+    Script(ScriptArgs),
+    /// Build a score whose sections land on the bars of a cue sheet
+    ///
+    /// The sheet is JSON: {"bpm", "beats_per_bar", "shots": [{"name", "bars"}]}. The score has its
+    /// tempo and time signature, drums, bass and a pad, one pattern and marker per shot, and a
+    /// final hit. --emit writes it as a JSON-lines script, to edit and run again with `script`.
+    Score(ScoreArgs),
     /// Print a project's state as JSON
     #[command(after_help = DEMOS_NOTE)]
     Info(SourceArgs),
@@ -68,9 +85,114 @@ pub(crate) enum Command {
 
 #[derive(Args, Debug)]
 pub(crate) struct CommandsArgs {
+    /// List only the commands whose id or label contains this
+    #[arg(value_name = "FILTER")]
+    pub(crate) filter: Option<String>,
     /// Print the list as JSON
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DescribeArgs {
+    /// A command's id, such as `transport.tempo`
+    #[arg(value_name = "COMMAND")]
+    pub(crate) id: String,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ScriptArgs {
+    /// The script: .jsonl, or a .loopscript
+    #[arg(value_name = "FILE")]
+    pub(crate) file: PathBuf,
+    /// Run it on this project instead of a new one
+    #[arg(long, value_name = "PROJECT")]
+    pub(crate) project: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) made: MadeArgs,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ScoreArgs {
+    /// The cue sheet
+    #[arg(long, value_name = "SHEET.tempo.json")]
+    pub(crate) from_tempo: PathBuf,
+    /// The MIDI key of the tonic
+    #[arg(long, value_name = "KEY", default_value_t = 45, value_parser = clap::value_parser!(u8).range(0..=127))]
+    pub(crate) root: u8,
+    /// Write the score as a JSON-lines script
+    #[arg(long, value_name = "FILE.jsonl")]
+    pub(crate) emit: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) made: MadeArgs,
+}
+
+/// What `script` and `score` write of the project they made.
+#[derive(Args, Debug)]
+pub(crate) struct MadeArgs {
+    /// Render to this file: .wav, .flac, .mp3 or .ogg
+    #[arg(long, value_name = "FILE")]
+    pub(crate) bounce: Option<PathBuf>,
+    /// Sample rate of the bounce in Hz (48000)
+    #[arg(long, value_name = "HZ", requires = "bounce")]
+    pub(crate) rate: Option<u32>,
+    /// Bits per sample of the bounce: 16, 24 or (WAV) 32-bit float
+    #[arg(long, value_name = "BITS", requires = "bounce", value_parser = wav_bits)]
+    pub(crate) bits: Option<u8>,
+    /// Seconds effects may ring on after the end (at most 60), `cut` or `wrap`, as for `render`
+    #[arg(long, value_name = "SECONDS|cut|wrap", requires = "bounce")]
+    pub(crate) tail: Option<TailArg>,
+    /// Bring the peak of the bounce to this level in dBFS (-60 to 0)
+    #[arg(long, value_name = "DBFS", requires = "bounce", allow_negative_numbers = true, value_parser = peak_level)]
+    pub(crate) normalize: Option<f32>,
+    /// Bounce the selected pattern, not the song
+    #[arg(long, requires = "bounce")]
+    pub(crate) pattern: bool,
+    /// Save the project, to another file than any that was read
+    #[arg(long, value_name = "PATH")]
+    pub(crate) save: Option<PathBuf>,
+    /// Do not print the result of each command
+    #[arg(long)]
+    pub(crate) quiet: bool,
+}
+
+impl MadeArgs {
+    /// The bounce, when there is one.
+    pub(crate) fn bounce(&self) -> Option<Bounce<'_>> {
+        let path = self.bounce.as_deref()?;
+        Some(Bounce { path, rate: self.rate, bits: self.bits, tail: self.tail, normalize: self.normalize, pattern: self.pattern })
+    }
+
+    /// Refuses what the exporter would refuse or change, and any output that would replace one of
+    /// `inputs` or another output, before anything runs or is written.
+    fn check(&self, inputs: &[(&'static str, &Path)], emit: Option<&Path>) -> Result<(), UsageError> {
+        if let Some(bounce) = self.bounce() {
+            bounce.params().map_err(UsageError::Bounce)?;
+        }
+        let save = self.save.as_deref().map(|path| save_path(path).ok_or_else(|| UsageError::NotAFile(path.to_owned()))).transpose()?;
+        let mut taken = inputs.to_vec();
+        for (output, path) in [("--emit", emit), ("--bounce", self.bounce.as_deref()), ("--save", save.as_deref())] {
+            let Some(path) = path else { continue };
+            if let Some((input, _)) = taken.iter().find(|(_, other)| same_target(path, other)) {
+                return Err(UsageError::WouldReplace { output, input, path: path.to_owned(), in_place_helps: false });
+            }
+            taken.push((output, path));
+        }
+        Ok(())
+    }
+}
+
+impl ScriptArgs {
+    pub(crate) fn check(&self) -> Result<(), UsageError> {
+        let inputs: Vec<_> = std::iter::once(("script", self.file.as_path())).chain(self.project.as_deref().map(|p| ("project", p))).collect();
+        self.made.check(&inputs, None)
+    }
+}
+
+impl ScoreArgs {
+    pub(crate) fn check(&self) -> Result<(), UsageError> {
+        self.made.check(&[("--from-tempo", &self.from_tempo)], self.emit.as_deref())
+    }
 }
 
 /// What a subcommand works on: a demo song, a project file, or (for `run`, `mcp`) a new project.
@@ -363,6 +485,10 @@ pub(crate) enum UsageError {
     FlagNotUsed { flag: &'static str, for_what: &'static str, this: &'static str },
     #[error("{output} {} is the {input} file, which it would replace: choose another file{}", path.display(), if *in_place_helps { ", or pass --in-place" } else { "" })]
     WouldReplace { output: &'static str, input: &'static str, path: PathBuf, in_place_helps: bool },
+    #[error("--bounce: {0}")]
+    Bounce(String),
+    #[error("--save needs a project file name, not '{}'", .0.display())]
+    NotAFile(PathBuf),
 }
 
 /// Whether two paths name the same existing file, through links and `.` and `..`.
@@ -502,6 +628,8 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
             run.check().map_err(|e| e.into_clap("run"))?;
             run.steps = steps(sub, run);
         }
+        (Command::Script(script), _) => script.check().map_err(|e| e.into_clap("script"))?,
+        (Command::Score(score), _) => score.check().map_err(|e| e.into_clap("score"))?,
         (Command::Render(render), _) => render.check().map_err(|e| e.into_clap("render"))?,
         (Command::Convert(convert), _) => convert.check().map_err(|e| e.into_clap("convert"))?,
         _ => {}

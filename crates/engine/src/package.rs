@@ -18,7 +18,7 @@ use crate::{Error, Result, Session};
 
 /// The parameters of every export command: `path` and the fields of [`RenderOptions`].
 pub(crate) const EXPORT_PARAMS: &str = "path (a folder when split), format? (wav|flac|mp3|ogg|midi), mode? (song|pattern|loop), sample_rate? (MP3 32000|44100|48000), \
-     bits? (16|24|32; FLAC 16|24), bitrate? (MP3 kbit/s: 128|160|192|256|320 and the format's others; Ogg Vorbis 64–500, about), dither? (at 16 bits), tail_mode? (cut|leave|wrap), tail? (seconds), normalize? (peak in dBFS, -60–0), split? (single|tracks|channels|lanes), \
+     bits? (16|24|32; FLAC 16|24), bitrate? (MP3 kbit/s: 128|160|192|256|320 and the format's others; Ogg Vorbis 64–500, about), dither? (at 16 bits), tail_mode? (cut|leave|wrap), tail? (seconds), normalize? (peak in dBFS, -60–0), channels? (WAV: stereo|mono|left|right), split? (single|tracks|channels|lanes), \
      include_master? (include the full mix with mixer tracks, default true), master_fx? (false bypasses the master effects), \
      insert_fx? (false bypasses the effects of every insert but the master), \
      expand? (MIDI: true writes what is heard), one_track? (MIDI: true writes one track for all channels), background? (true answers at once with {job}: see job.list)";
@@ -92,6 +92,20 @@ pub enum Split {
     Lanes,
 }
 
+/// The channels of an exported WAV file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channels {
+    #[default]
+    Stereo,
+    /// One channel: the two sides mixed at half level each.
+    Mono,
+    /// One channel: the left side only.
+    Left,
+    /// One channel: the right side only.
+    Right,
+}
+
 /// How an export renders. One struct for every export command, the export dialog and the CLI; as
 /// JSON its fields are the commands' parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,6 +125,8 @@ pub struct RenderOptions {
     pub tail: f32,
     /// Peak level each file is brought to, in dBFS; `None` leaves the level as mixed.
     pub normalize: Option<f32>,
+    /// The channels of a WAV file; other formats are written in stereo.
+    pub channels: Channels,
     pub split: Split,
     /// Off renders without the master insert's effects.
     pub master_fx: bool,
@@ -137,6 +153,7 @@ impl Default for RenderOptions {
             tail_mode: Tail::Leave,
             tail: 4.0,
             normalize: None,
+            channels: Channels::Stereo,
             split: Split::Single,
             master_fx: true,
             insert_fx: true,
@@ -157,12 +174,14 @@ pub(crate) fn choice<T: serde::de::DeserializeOwned>(p: &Value, key: &str, defau
 
 impl RenderOptions {
     /// These options with the ones in a command's parameters laid over them. Rates and tails are
-    /// brought into range; anything else that is off is refused.
-    fn with(mut self, p: &Value) -> Result<Self> {
+    /// brought into range; anything else that is off is refused. Public so that a caller with work
+    /// to do before the export (the CLI) can have its options refused first.
+    pub fn with(mut self, p: &Value) -> Result<Self> {
         self.format = choice(p, "format", self.format)?;
         self.mode = choice(p, "mode", self.mode)?;
         self.tail_mode = choice(p, "tail_mode", self.tail_mode)?;
         self.split = choice(p, "split", self.split)?;
+        self.channels = choice(p, "channels", self.channels)?;
         self.sample_rate = num(p, "sample_rate").map_or(self.sample_rate, |r| r.clamp(8000.0, 384_000.0) as u32);
         self.tail = num(p, "tail").map_or(self.tail, |t| t.clamp(0.0, 60.0) as f32);
         self.bits = num(p, "bits").map_or(self.bits, |b| b as u8);
@@ -223,8 +242,8 @@ impl RenderOptions {
         if self.tail_mode == Tail::Cut { 0.0 } else { self.tail }
     }
 
-    /// A rendered range, of which `body` frames are the range itself, with the tail and level
-    /// these options ask for.
+    /// A rendered range, of which `body` frames are the range itself, with the tail, channels and
+    /// level these options ask for.
     pub(crate) fn shape(&self, mut audio: AudioBuffer, body: usize) -> AudioBuffer {
         if self.tail_mode == Tail::Wrap && body > 0 {
             for channel in &mut audio.channels {
@@ -236,6 +255,20 @@ impl RenderOptions {
                     }
                 }
             }
+        }
+        if self.format == Format::Wav && self.channels != Channels::Stereo {
+            // A render is stereo; a mono one stands for both sides.
+            let mut sides = std::mem::take(&mut audio.channels).into_iter();
+            let (mut left, right) = (sides.next().unwrap_or_default(), sides.next());
+            let one = match (self.channels, right) {
+                (Channels::Right, Some(right)) => right,
+                (Channels::Mono, Some(right)) => {
+                    left.iter_mut().zip(right).for_each(|(l, r)| *l = (*l + r) * 0.5);
+                    left
+                }
+                _ => left,
+            };
+            audio.channels = vec![one];
         }
         let peak = audio.peak();
         let gain = self.normalize.filter(|_| peak > 1e-9).map_or(1.0, |target| db_to_gain(target) / peak);
@@ -882,6 +915,102 @@ mod tests {
     }
 
     #[test]
+    fn wav_channels_keep_both_sides_mix_them_or_keep_one_in_mixes_and_stems() {
+        let dir = temp("channels");
+        let mut s = Session::default();
+        // A low tone hard left on insert 1 at the start, a high one hard right on insert 2 half a bar on.
+        for (name, hz, step, pan, insert) in [("low", 220.0, 0, -1.0, 1), ("high", 880.0, 8, 1.0, 2)] {
+            s.add_sample(name, tone(hz));
+            sampler(&mut s, name, step);
+            let channel = s.project.channels.len() - 1;
+            run(&mut s, "channel.set", json!({"channel": channel, "pan": pan, "insert": insert}));
+        }
+        let mut project = (*s.project).clone();
+        project.mixer.iter_mut().for_each(|insert| insert.effects.clear());
+        s.replace_project(project, None);
+        let base = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 22050, "bits": 16});
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        // The loudest sample of each channel in the first half of the file (the low tone) and in the second (the high one).
+        let halves = |audio: &AudioBuffer| {
+            let half = audio.frames() / 2;
+            let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            audio
+                .channels
+                .iter()
+                .map(|c| (peak(&c[..half]) > 0.05, peak(&c[half..]) > 0.05, peak(&c[..half]) < 1e-4 || peak(&c[half..]) < 1e-4))
+                .collect::<Vec<_>>()
+        };
+        // The size of a WAV file's audio data, as its data chunk gives it.
+        let data = |bytes: &[u8]| {
+            let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 4;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        // The files at `path` (one, or a folder of stems), by name.
+        let written = |path: std::path::PathBuf| {
+            let mut files: Vec<_> = if path.is_dir() { std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()).collect() } else { vec![path] };
+            files.sort();
+            files.into_iter().map(|f| (f.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&f).unwrap())).collect::<Vec<_>>()
+        };
+        // Exports `name` at once and in the background: the two write the same files.
+        std::fs::create_dir_all(dir.join("background")).unwrap();
+        s.jobs.sliced = true;
+        let both = |s: &mut Session, name: &str, more: Value| {
+            export(s, "file.export", &dir.join(name), &[base.clone(), more.clone()]);
+            export(s, "file.export", &dir.join("background").join(name), &[base.clone(), more, json!({"background": true})]);
+            while s.jobs.busy() {
+                s.poll_jobs();
+            }
+            assert!(s.jobs.finished.last().is_some_and(|ended| ended.result.is_ok()), "{name}");
+            let files = written(dir.join(name));
+            assert!(files == written(dir.join("background").join(name)), "{name}: the background export differs");
+            files
+        };
+        // Per layout, what each channel of the mix (or master), insert 1 and insert 2 holds: stereo keeps
+        // the sides apart, merged mono holds both tones, each side only its own, and a stem whose side is
+        // silent is still written, silent.
+        let (low, high, silent, both_tones) = ((true, false, true), (false, true, true), (false, false, true), (true, true, false));
+        let layouts = [
+            ("stereo", [vec![low, high], vec![low, silent], vec![silent, high]]),
+            ("mono", [vec![both_tones], vec![low], vec![high]]),
+            ("left", [vec![low], vec![low], vec![silent]]),
+            ("right", [vec![high], vec![silent], vec![high]]),
+        ];
+        // Per layout, the frames and audio data size of the mix and of each stem.
+        let mut sizes = Vec::new();
+        for (layout, holds) in layouts {
+            let mix = both(&mut s, &format!("{layout}.wav"), json!({"channels": layout}));
+            let stems = both(&mut s, layout, json!({"channels": layout, "split": "tracks"}));
+            let names: Vec<&str> = stems.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["00 Master.wav", "01 Insert 1.wav", "02 Insert 2.wav"], "{layout}: every audible insert has a file");
+            let want = std::iter::once(&holds[0]).chain(&holds);
+            sizes.push(
+                mix.iter()
+                    .chain(&stems)
+                    .zip(want)
+                    .map(|((name, bytes), want)| {
+                        let audio = loopcraft_audiofile::decode(bytes.clone(), Some("wav")).unwrap();
+                        assert_eq!(halves(&audio), *want, "{layout}: {name}");
+                        (audio.frames(), data(bytes))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // A one-channel file is as long as its stereo counterpart, with half its audio data.
+        let stereo = &sizes[0];
+        assert!(stereo.iter().all(|&(frames, data)| frames > 0 && data == frames * 4), "{stereo:?}");
+        for one in &sizes[1..] {
+            assert_eq!(*one, stereo.iter().map(|&(frames, data)| (frames, data / 2)).collect::<Vec<_>>());
+        }
+        // Normalising comes after the channels are chosen: the one side left reaches the peak asked for.
+        let out = export(&mut s, "file.export", &dir.join("loud.wav"), &[base.clone(), json!({"channels": "right", "normalize": -1.0, "bits": 32})]);
+        assert!((read(&at("loud.wav")).peak() - db_to_gain(-1.0)).abs() < 1e-4, "{out}");
+        // Other formats stay stereo.
+        export(&mut s, "file.exportFlac", &dir.join("still.flac"), &[base.clone(), json!({"channels": "mono"})]);
+        assert_eq!(read(&at("still.flac")).channels.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn stems_add_up_to_the_mix() {
         let (mut s, dir) = demo();
         // No effects, a master too quiet to clip, and two channels on one insert.
@@ -1211,6 +1340,7 @@ mod tests {
             ("file.export", json!({"normalize": 3})),
             ("file.export", json!({"normalize": -200})),
             ("file.export", json!({"normalize": "loud"})),
+            ("file.export", json!({"channels": "surround"})),
             ("file.export", json!({"format": "midi", "mode": "loop"})),
         ] {
             let mut p = options.clone();

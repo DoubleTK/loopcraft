@@ -755,7 +755,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             if graph_kind.bipolar() {
                 p.line_segment([inner.left_center(), inner.right_center()], t::line(t::TEXT_DIM().gamma_multiply(0.45)));
             }
-            let Some(note) = notes.iter().find(|n| n.start / STEP == step) else { continue };
+            let Some(note) = steps::in_cell(notes, step).and_then(|at| notes.get(at)) else { continue };
             let frac = graph_kind.frac(note);
             let (y, base) = (inner.bottom() - frac * inner.height(), if graph_kind.bipolar() { inner.center().y } else { inner.bottom() });
             let color = widgets::tint(if beats.alt(step) { t::STEP_B_ON() } else { t::STEP_A_ON() }, 0.2 * widgets::hover(&p, &resp));

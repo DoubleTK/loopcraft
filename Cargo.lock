@@ -2463,9 +2463,11 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-atomic",
  "loopcraft-audiofile",
  "loopcraft-automation",
  "loopcraft-engine",
+ "same-file",
  "serde_json",
  "thiserror 2.0.21",
 ]

@@ -68,7 +68,7 @@ pub const CORE: &[Command] = &[
     )),
     no_history(cmd("file.open", "Open…", "File/Open…", "Ctrl+O", "path", file_open)),
     cmd("file.save", "Save", "File/Save", "Ctrl+S", "path?", file_save),
-    cmd("file.saveAs", "Save as…", "File/Save as…", "Ctrl+Shift+S", "path", file_save),
+    cmd("file.saveAs", "Save as…", "File/Save as…", "Ctrl+Shift+S", "path", file_save_as),
     cmd("file.export", "WAV file…", "File/Export/WAV file…", "Ctrl+R", EXPORT_PARAMS, |s, p| export(s, p, Format::Wav, Split::Single)),
     cmd("file.saveNewVersion", "Save new version", "File/Save new version", "Ctrl+Alt+S", "", file_save_new_version),
     no_history(cmd("file.revert", "Revert to saved", "File/Revert to saved", "", "", file_revert)),
@@ -115,6 +115,18 @@ pub const CORE: &[Command] = &[
         s.typing_keyboard = flag(p, "on").unwrap_or(!s.typing_keyboard);
         Ok(json!({"on": s.typing_keyboard}))
     }),
+    cmd(
+        "options.playCutNotes",
+        "Play cut-off notes in clips",
+        "Options/Play cut-off notes in clips",
+        "",
+        "on? (toggles when omitted): a pattern clip that starts inside a note plays what is left of it",
+        |s, p| {
+            let on = flag(p, "on").unwrap_or(!s.project.play_cut_notes);
+            s.edit().play_cut_notes = on;
+            Ok(json!({"on": on}))
+        },
+    ),
     cmd("transport.swing", "Set swing", "", "", "amount (0–1)", |s, p| {
         s.edit().swing = (need(p, "amount")? as f32).clamp(0.0, 1.0);
         Ok(json!({"amount": s.project.swing}))
@@ -263,10 +275,17 @@ pub const CORE: &[Command] = &[
         "Mixer track settings",
         "",
         "",
-        "insert?, name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), width? (stereo width 0–2: 0 = mono, 1 = as it comes), muted?, solo?, color?",
+        "insert?, inserts? (more tracks set alike, as one step), name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), width? (stereo width 0–2: 0 = mono, 1 = as it comes), muted?, solo?, color?",
         mixer_set,
     ),
-    cmd("mixer.select", "Select mixer track", "", "", "insert", mixer_select),
+    cmd(
+        "mixer.select",
+        "Select mixer track",
+        "",
+        "",
+        "insert, inserts? (tracks selected with it, whose faders move together; selecting one alone ends that)",
+        mixer_select,
+    ),
     cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id)", mixer_add_effect),
     cmd("mixer.removeEffect", "Remove effect", "", "", "insert?, slot", mixer_remove_effect),
     cmd(
@@ -452,11 +471,18 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"warnings": warnings}))
 }
 
+/// Never falls back to the open project's own file, as [`file_save`] does without a path.
+fn file_save_as(s: &mut Session, p: &Value) -> Result<Value> {
+    path_of(p)?;
+    file_save(s, p)
+}
+
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut path = text(p, "path")
-        .map(str::to_string)
-        .or_else(|| s.path.clone())
-        .ok_or_else(|| Error::BadParam("'path' is required for a project that was never saved".into()))?;
+    let mut path = match p.get("path") {
+        None | Some(Value::Null) => s.path.clone().ok_or_else(|| Error::BadParam("'path' is required for a project that was never saved".into()))?,
+        // A path that is given but is none is an error, not a save in place.
+        Some(_) => path_of(p)?.to_string(),
+    };
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
@@ -493,6 +519,11 @@ fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
         }
         r.playing
     });
+    if !playing && s.record.disarm_on_stop {
+        s.live.armed = false;
+        // A record marker passed before this Stop must not arm Record again on the next frame.
+        s.with_renderer(|r| r.take_record());
+    }
     Ok(json!({"playing": playing}))
 }
 
@@ -1012,27 +1043,48 @@ fn playlist_track_height(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- mixer ----
 
-fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
-    let ins = insert_mut(s, p)?;
-    set_common(p, &mut ins.name, &mut ins.color, &mut ins.muted)?;
-    set_f32(p, "volume", &mut ins.volume, 0.0, 2.0);
-    set_f32(p, "pan", &mut ins.pan, -1.0, 1.0);
-    set_f32(p, "width", &mut ins.width, 0.0, 2.0);
-    if let Some(solo) = flag(p, "solo") {
-        ins.solo = solo;
+/// The mixer tracks `p` names: `insert` (the selected one when omitted) and every one in
+/// `inserts`, ascending and each once. All of them must be there.
+fn insert_list(s: &Session, p: &Value) -> Result<Vec<usize>> {
+    let more = match p.get("inserts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(list)) => {
+            list.iter().map(whole).collect::<Option<_>>().ok_or_else(|| Error::BadParam("'inserts' must be mixer track indexes".into()))?
+        }
+        Some(_) => return Err(Error::BadParam("'inserts' must be a list of mixer track indexes".into())),
+    };
+    let mut list: Vec<usize> = more.into_iter().chain([index(p, "insert", s.insert)?]).collect();
+    list.sort_unstable();
+    list.dedup();
+    match list.iter().find(|i| **i >= s.project.mixer.len()) {
+        Some(&i) => Err(missing("mixer track", i)),
+        None => Ok(list),
     }
-    if let Some(invert) = flag(p, "invert") {
-        ins.invert = invert;
+}
+
+fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
+    // Several tracks in one command: the renderer takes them all at once, and undo restores them together.
+    for i in insert_list(s, p)? {
+        let ins = insert_mut(s, &json!({"insert": i}))?;
+        set_common(p, &mut ins.name, &mut ins.color, &mut ins.muted)?;
+        set_f32(p, "volume", &mut ins.volume, 0.0, 2.0);
+        set_f32(p, "pan", &mut ins.pan, -1.0, 1.0);
+        set_f32(p, "width", &mut ins.width, 0.0, 2.0);
+        if let Some(solo) = flag(p, "solo") {
+            ins.solo = solo;
+        }
+        if let Some(invert) = flag(p, "invert") {
+            ins.invert = invert;
+        }
     }
     Ok(Value::Null)
 }
 
 fn mixer_select(s: &mut Session, p: &Value) -> Result<Value> {
     let i = need(p, "insert")? as usize;
-    if i >= s.project.mixer.len() {
-        return Err(missing("mixer track", i));
-    }
+    let list = insert_list(s, p)?;
     s.insert = i;
+    s.together = if list.len() > 1 { list } else { Vec::new() };
     Ok(Value::Null)
 }
 
