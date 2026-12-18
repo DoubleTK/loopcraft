@@ -437,7 +437,7 @@ impl Instance {
         // A plugin that crashed may still call the host from a thread of its own: what the host
         // is made of is left for it, never let go of.
         let leave = |host: Box<clap_host>, data: Box<HostData>, code| {
-            std::mem::forget((host, data));
+            let _left = ManuallyDrop::new((host, data));
             stopped(code)
         };
         // SAFETY: the factory is the file's; `host` and `cid` outlive the call, and the host

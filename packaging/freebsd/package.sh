@@ -32,9 +32,16 @@ done
 # FreeBSD's uname says amd64; release file names use x86_64 like the Linux and Windows ones.
 MACHINE="$(uname -m)"
 case "$MACHINE" in
-  amd64 | x86_64) ARCH=x86_64 ;;
-  arm64 | aarch64) ARCH=aarch64 ;;
+  amd64 | x86_64) HOST_ARCH=x86_64 ;;
+  arm64 | aarch64) HOST_ARCH=aarch64 ;;
   *) echo "unsupported architecture $MACHINE" >&2; exit 2 ;;
+esac
+# The release workflow cross-compiles aarch64 in an x86_64 VM by setting CARGO_BUILD_TARGET, which
+# cargo reads itself: the archive is named after the target, not the host.
+case "${CARGO_BUILD_TARGET:-}" in
+  "") ARCH="$HOST_ARCH" ;;
+  x86_64-unknown-freebsd | aarch64-unknown-freebsd) ARCH="${CARGO_BUILD_TARGET%%-*}" ;;
+  *) echo "unsupported CARGO_BUILD_TARGET $CARGO_BUILD_TARGET" >&2; exit 2 ;;
 esac
 if [ "$DRY_RUN" = 0 ] && [ "$(uname -s)" != FreeBSD ]; then
   echo "error: build on FreeBSD (or pass --dry-run to check the tree layout)" >&2
@@ -48,21 +55,24 @@ echo "==> LoopCraft $VERSION for FreeBSD $ARCH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 # The man-and-completions example writes loopcraft-cli's man pages and shell completions below. It
 # is built in its own cargo run: built with the binaries, its dev-dependencies' features would be
-# unified into them.
+# unified into them. It runs below, so it is built for this machine, not for CARGO_BUILD_TARGET.
 if [ "$SKIP_BUILD" = 0 ]; then
   (cd "$ROOT" && cargo build --release --locked -p loopcraft -p loopcraft-cli)
-  (cd "$ROOT" && cargo build --release --locked -p loopcraft-cli --example man-and-completions)
+  (cd "$ROOT" && env -u CARGO_BUILD_TARGET cargo build --release --locked -p loopcraft-cli --example man-and-completions)
 fi
 WORK="$CARGO_TARGET_DIR/freebsd-package"
 STAGE="$WORK/$BASENAME"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-BIN="$CARGO_TARGET_DIR/release"
+# cargo puts a build for an explicit target under target/<triple>/release.
+BIN="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
+HOST_BIN="$CARGO_TARGET_DIR/release"
 OUT_DIR="$DIST"
 if [ "$DRY_RUN" = 1 ]; then
   # Stub binaries, and the tarball stays in the work dir so dist/ only ever holds real builds.
   BIN="$WORK/stub-bin"
+  HOST_BIN="$BIN"
   OUT_DIR="$WORK"
   mkdir -p "$BIN"
   for b in loopcraft loopcraft-cli; do
@@ -97,8 +107,8 @@ copy_docs "$STAGE/share/doc/loopcraft"
 # loopcraft-cli's man pages and shell completions, from its clap definition, written by the example
 # built above (a --skip-build run needs it built too). Under /usr/local, man pages go in man/ and
 # the completions in the directories bash, zsh and fish read there.
-CLI_DOCS="$BIN/examples/man-and-completions"
-if [ ! -x "$CLI_DOCS" ]; then
+CLI_DOCS="$HOST_BIN/examples/man-and-completions"
+if [[ ! -x "$CLI_DOCS" ]]; then
   echo "error: $CLI_DOCS is not built (cargo build --release -p loopcraft-cli --example man-and-completions)" >&2
   exit 1
 else
@@ -124,7 +134,11 @@ mkdir -p "$OUT_DIR"
 tar -C "$WORK" -czf "$OUT_DIR/$BASENAME.tar.gz" "$BASENAME"
 echo "wrote $OUT_DIR/$BASENAME.tar.gz"
 
-"$STAGE/bin/loopcraft-cli" --version
+if [[ "$ARCH" = "$HOST_ARCH" ]]; then
+  "$STAGE/bin/loopcraft-cli" --version
+else
+  echo "skipping loopcraft-cli --version: $ARCH binaries do not run on this $HOST_ARCH host"
+fi
 if [ "$DRY_RUN" = 1 ]; then
   echo "==> dry run: tarball contents"
   tar -tzvf "$OUT_DIR/$BASENAME.tar.gz"
