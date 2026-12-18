@@ -1000,6 +1000,9 @@ fn browse(app: &mut LoopcraftApp, st: &mut State, path: &str) {
             None => break None,
         };
         if next == target {
+            if !next.is_file() {
+                break None;
+            }
             if truncated && listed.last().is_some_and(|(name, _, _)| name.to_lowercase() == file_name(&full).to_lowercase()) {
                 neighbours(listed, &next);
             }
@@ -1450,7 +1453,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         let max_offset = (nodes.len() as f32 * ROW - body.height()).max(0.0);
         area = area.vertical_scroll_offset(offset.clamp(0.0, max_offset));
     }
-    area.show_rows(&mut inner, ROW, nodes.len(), |ui, rows| {
+    let scroll = area.show_rows(&mut inner, ROW, nodes.len(), |ui, rows| {
         // Bring the keyboard or Back destination into view even when its row is off screen.
         if let Some(to) = reveal_row.filter(|_| !centre).or(match key {
             Some((to, Act::Arrive)) => Some(to),
@@ -1490,6 +1493,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         }
         st.selected.clone_from(&node.id);
         apply(app, &mut st, node, act);
+        if st.reveal {
+            // The folder can be much longer than the results. Discard their scroll bounds and momentum.
+            egui::scroll_area::State::default().store(ui.ctx(), scroll.id);
+        }
     }
     ui.data_mut(|d| d.insert_temp(State::id(), st));
 }
@@ -1836,6 +1843,17 @@ mod tests {
         assert_eq!((st.query.as_str(), st.selected), ("kick", row.clone()));
         assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
 
+        // The other cached kick is now a directory with the very same path.
+        std::fs::remove_file(&first).unwrap();
+        std::fs::create_dir(&first).unwrap();
+        let replaced = format!("browser.found.{first}");
+        rig.send("ui.click", json!({"id": replaced, "button": "secondary"}));
+        rig.click(&format!("{replaced}.menu.openContainingFolder"));
+        assert!(rig.app().status.contains("no longer in your folders"));
+        let st = state(&rig);
+        assert_eq!((st.query.as_str(), &st.selected), ("kick", &replaced));
+        assert!(!rig.has(&replaced));
+
         // Searched for, then its folder opened from the result.
         let open = |rig: &mut crate::rig::Rig, query: &str, path: &str| {
             rig.run("tools.browserFind", json!({"query": query}));
@@ -1884,7 +1902,16 @@ mod tests {
         for name in ["zclap.wav", "zrim.wav", "zsnare.wav"] {
             crate::tests_journeys::write_wav(&big.join(name), 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
         }
-        open(&mut rig, "zrim", &text(big.join("zrim.wav")));
+        // A scrollable search with the target near the top and its file row near the end of the folder.
+        let extra = big.join("More");
+        std::fs::create_dir(&extra).unwrap();
+        for n in 0..64 {
+            std::fs::write(extra.join(format!("zrim{n:02}.wav")), b"").unwrap();
+        }
+        let rim = text(big.join("zrim.wav"));
+        open(&mut rig, "zrim", &rim);
+        rig.frames(90);
+        assert!(rig.has(&format!("browser.file.{rim}")), "the selected row stays in view after scrolling settles");
         for name in ["zclap.wav", "zsnare.wav"] {
             let neighbour = text(big.join(name));
             rig.click(&format!("browser.file.{neighbour}"));
