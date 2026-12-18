@@ -193,9 +193,9 @@ pub const COMMANDS: &[Command] = &[
         "at? (ticks; the playhead when omitted), track? (where the topmost clip lands; its own when omitted), inSight? (refused when a clip would land on a folded group's track)",
         paste_clips,
     ),
-    cmd("playlist.insertTrack", "Insert track", "", "", "track (the new, empty track takes this place; later ones move down)", insert_track),
-    cmd("playlist.deleteTrack", "Delete track", "", "", "track (its clips go with it; later tracks move up)", delete_track),
-    cmd("playlist.moveTrack", "Move track", "", "", "track, to (index; its clips move with it)", move_track),
+    cmd("playlist.insertTrack", INSERT_TRACK, "", "", "track (the new, empty track takes this place; later ones move down)", insert_track),
+    cmd("playlist.deleteTrack", DELETE_TRACK, "", "", "track (its clips go with it; later tracks move up)", delete_track),
+    cmd("playlist.moveTrack", MOVE_TRACK, "", "", "track, to (index; its clips move with it)", move_track),
     cmd(
         "playlist.groupTracks",
         "Group tracks",
@@ -555,10 +555,17 @@ pub(crate) fn track_at(s: &Session, p: &Value) -> Result<usize> {
     if i < s.project.tracks.len() { Ok(i) } else { Err(missing("track", i)) }
 }
 
+/// The labels of the steps that insert, delete and move playlist tracks.
+const INSERT_TRACK: &str = "Insert track";
+const DELETE_TRACK: &str = "Delete track";
+const MOVE_TRACK: &str = "Move track";
+
 /// Renumbers the tracks the clips are on: `to` says where a track went, `None` that it is gone,
-/// and its clips with it.
-fn retrack(project: &mut Project, to: impl Fn(usize) -> Option<usize>) {
-    project.clips.retain_mut(|clip| to(clip.track).map(|track| clip.track = track).is_some());
+/// and its clips with it. The armed track goes along, and is disarmed when it is gone.
+fn retrack(s: &mut Session, to: impl Fn(usize) -> Option<usize>) {
+    s.edit().clips.retain_mut(|clip| to(clip.track).map(|track| clip.track = track).is_some());
+    s.view.arrange.armed = s.view.arrange.armed.and_then(&to);
+    s.track_edits = s.track_edits.wrapping_add(1);
 }
 
 fn insert_track(s: &mut Session, p: &Value) -> Result<Value> {
@@ -575,7 +582,7 @@ fn insert_track(s: &mut Session, p: &Value) -> Result<Value> {
     // A track inserted inside a group's run joins it.
     let group = joined(&project.tracks, i.checked_sub(1), Some(i));
     project.tracks.insert(i, Track { group, ..Track::default() });
-    retrack(project, |track| Some(if track >= i { track.saturating_add(1) } else { track }));
+    retrack(s, |track| Some(if track >= i { track.saturating_add(1) } else { track }));
     Ok(json!({"track": i}))
 }
 
@@ -586,9 +593,9 @@ fn delete_track(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let project = s.edit();
     project.tracks.remove(i);
-    retrack(project, |track| if track == i { None } else { Some(if track > i { track - 1 } else { track }) });
     // (A group whose last track this was goes with it.)
     settle_groups(&mut project.tracks, &mut project.track_groups);
+    retrack(s, |track| if track == i { None } else { Some(if track > i { track - 1 } else { track }) });
     Ok(Value::Null)
 }
 
@@ -610,7 +617,7 @@ fn move_track(s: &mut Session, p: &Value) -> Result<Value> {
         project.tracks.insert(to, track);
         settle_groups(&mut project.tracks, &mut project.track_groups);
         // The tracks between the two places each step one towards where it came from.
-        retrack(project, |track| {
+        retrack(s, |track| {
             Some(if track == i {
                 to
             } else if (i..=to).contains(&track) {
@@ -2010,6 +2017,149 @@ mod tests {
         assert_eq!(s.project, before);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(pasted(&mut s), [ClipSource::Pattern { index: 1 }]);
+    }
+
+    #[test]
+    fn the_armed_track_follows_its_track_and_a_track_step_undone_disarms() {
+        let mut s = Session::default();
+        let armed = |s: &Session| s.view.arrange.armed;
+        run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
+        // A track inserted above moves it down; one below leaves it.
+        run(&mut s, "playlist.insertTrack", json!({"track": 1}));
+        assert_eq!(armed(&s), Some(4));
+        run(&mut s, "playlist.insertTrack", json!({"track": 6}));
+        assert_eq!(armed(&s), Some(4));
+        // A track deleted above moves it up.
+        run(&mut s, "playlist.deleteTrack", json!({"track": 0}));
+        assert_eq!(armed(&s), Some(3));
+        // Moved, it goes along; another moved past it steps it one way or the other.
+        run(&mut s, "playlist.moveTrack", json!({"track": 3, "to": 7}));
+        assert_eq!(armed(&s), Some(7));
+        run(&mut s, "playlist.moveTrack", json!({"track": 1, "to": 9}));
+        assert_eq!(armed(&s), Some(6));
+        run(&mut s, "playlist.moveTrack", json!({"track": 8, "to": 2}));
+        assert_eq!(armed(&s), Some(7));
+        // An undo of another step leaves it; of a track step, or a redo of one, disarms.
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(armed(&s), Some(7));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((armed(&s), s.history().1.first().copied()), (None, Some("Move track")));
+        run(&mut s, "playlist.armTrack", json!({"track": 2, "on": true}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((armed(&s), s.history().0.last().copied()), (None, Some("Move track")));
+        // Deleting the armed track disarms.
+        run(&mut s, "playlist.armTrack", json!({"track": 2, "on": true}));
+        run(&mut s, "playlist.deleteTrack", json!({"track": 2}));
+        assert_eq!(armed(&s), None);
+    }
+
+    #[test]
+    fn moving_the_armed_track_among_tracks_like_it_is_a_step_its_undo_disarms() {
+        let mut s = Session::default();
+        let empty = |s: &Session, t: usize| s.project.tracks.get(t).cloned() == Some(Track::default()) && s.project.clips.iter().all(|c| c.track != t);
+        assert!(empty(&s, 20) && empty(&s, 22));
+        run(&mut s, "playlist.armTrack", json!({"track": 20, "on": true}));
+        let project = s.project.clone();
+        run(&mut s, "playlist.moveTrack", json!({"track": 20, "to": 22}));
+        // The project is as it was, but the arm went along: Move track is a step.
+        assert_eq!((*s.project == *project, s.view.arrange.armed, s.history().0.last().copied()), (true, Some(22), Some("Move track")));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.view.arrange.armed, s.history().1.first().copied()), (None, Some("Move track")));
+        run(&mut s, "playlist.armTrack", json!({"track": 20, "on": true}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.view.arrange.armed, None);
+    }
+
+    #[test]
+    fn a_scripts_track_edits_keep_the_arm_on_its_track_and_its_undo_or_failure_too() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.track", json!({"track": 3, "name": "Vox"}));
+        run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
+        let vox = |s: &Session| s.view.arrange.armed.and_then(|t| s.project.tracks.get(t)).map(|t| t.name.clone());
+        run(&mut s, "script.run", json!({"text": "playlist.insertTrack {\"track\": 0}"}));
+        assert_eq!((vox(&s), s.view.arrange.armed, s.history().0.last().copied()), (Some("Vox".into()), Some(4), Some(crate::scripts::LABEL)));
+        // The script's step undone or redone disarms, every time.
+        for step in ["edit.undo", "edit.redo", "edit.undo", "edit.redo"] {
+            let row = if step == "edit.undo" { 4 } else { 3 };
+            run(&mut s, "playlist.armTrack", json!({"track": row, "on": true}));
+            run(&mut s, step, json!({}));
+            assert_eq!(s.view.arrange.armed, None, "{step}");
+        }
+        // One that leaves the tracks where they were keeps it.
+        run(&mut s, "playlist.armTrack", json!({"track": 4, "on": true}));
+        run(&mut s, "script.run", json!({"text": "transport.tempo {\"bpm\": 100}"}));
+        for step in ["edit.undo", "edit.redo"] {
+            run(&mut s, step, json!({}));
+            assert_eq!(vox(&s), Some("Vox".into()), "{step}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        // A script that fails after a track edit leaves the tracks and the arm as they were.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "playlist.armTrack", json!({"track": 3, "on": true}));
+        let project = s.project.clone();
+        let failing = "playlist.insertTrack {\"track\": 0}\nplaylist.moveTrack {\"track\": 9999, \"to\": 0}";
+        assert!(s.execute("script.run", &json!({"text": failing})).is_err());
+        assert_eq!((*s.project == *project, s.view.arrange.armed, vox(&s)), (true, Some(3), Some("Vox".into())));
+    }
+
+    fn vox(s: &Session) -> Option<String> {
+        s.view.arrange.armed.and_then(|t| s.project.tracks.get(t)).map(|t| t.name.clone())
+    }
+
+    fn arm(s: &mut Session, track: usize) {
+        run(s, "playlist.armTrack", json!({"track": track, "on": true}));
+    }
+
+    fn script(s: &mut Session, text: &str) -> crate::Result<Value> {
+        s.execute("script.run", &json!({"text": text}))
+    }
+
+    #[test]
+    fn a_failed_script_brings_back_the_step_before_it_still_disarming() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.track", json!({"track": 3, "name": "Vox"}));
+        arm(&mut s, 3);
+        // A script that inserts above Vox, then one that starts a new project and fails: its
+        // rollback brings back the first one's step, which still disarms.
+        script(&mut s, "playlist.insertTrack {\"track\": 0}").unwrap();
+        assert_eq!((s.view.arrange.armed, vox(&s)), (Some(4), Some("Vox".into())));
+        assert!(script(&mut s, "file.new {}\nplaylist.moveTrack {\"track\": 9999, \"to\": 0}").is_err());
+        assert_eq!((s.view.arrange.armed, vox(&s)), (Some(4), Some("Vox".into())));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.view.arrange.armed, None, "the insert went back: the arm must not stay on row 4");
+    }
+
+    #[test]
+    fn a_tempo_script_after_a_track_script_undone_keeps_the_arm() {
+        // A script that moves the armed track among tracks like it, disarmed by hand and undone:
+        // a tempo-only script after it is not taken for it.
+        let mut s = Session::default();
+        arm(&mut s, 20);
+        script(&mut s, "playlist.moveTrack {\"track\": 20, \"to\": 22}").unwrap();
+        assert_eq!(s.view.arrange.armed, Some(22));
+        run(&mut s, "playlist.armTrack", json!({"track": 22, "on": false}));
+        run(&mut s, "edit.undo", json!({}));
+        arm(&mut s, 20);
+        script(&mut s, "transport.tempo {\"bpm\": 100}").unwrap();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.view.arrange.armed, Some(20), "a tempo change undone keeps the arm");
+    }
+
+    #[test]
+    fn a_script_that_undoes_a_track_step_disarms_when_undone_or_redone() {
+        // A script that undoes a track insert made from the playlist: its own undo and redo put
+        // the inserted track back and take it away again, so each disarms.
+        let mut s = Session::default();
+        run(&mut s, "playlist.track", json!({"track": 3, "name": "Vox"}));
+        run(&mut s, "playlist.insertTrack", json!({"track": 0}));
+        script(&mut s, "edit.undo {}").unwrap();
+        for (step, row) in [("edit.undo", 3), ("edit.redo", 4)] {
+            arm(&mut s, row);
+            assert_eq!(vox(&s), Some("Vox".into()), "{step}");
+            run(&mut s, step, json!({}));
+            assert_eq!(s.view.arrange.armed, None, "{step} from row {row}");
+        }
     }
 
     #[test]

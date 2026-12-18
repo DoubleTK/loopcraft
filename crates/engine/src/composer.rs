@@ -402,7 +402,7 @@ fn riff_machine(s: &mut Session, p: &Value) -> Result<Value> {
         // the sitting if that is missed.
         let preview = text(p, "drag").map(|drag| format!("tools.riffMachine:{drag}"));
         let previewed = preview.is_some() && preview == s.last_drag;
-        if previewed && let Some((before, _)) = s.undo.pop() {
+        if previewed && let Some((before, ..)) = s.undo.pop() {
             s.project = before;
         }
         s.view.composer.riff = None;

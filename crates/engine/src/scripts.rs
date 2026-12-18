@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use crate::commands::{Command, cmd, flag, no_history, text, toggle};
 use crate::{Error, Result, Session, UNDO_LIMIT, autosave, userpresets};
 
-const LABEL: &str = "Run script";
+pub(crate) const LABEL: &str = "Run script";
 
 pub const COMMANDS: &[Command] = &[
     no_history(cmd(
@@ -486,6 +486,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
+    let (armed, track_edits) = (s.view.arrange.armed, s.track_edits);
     let (path, dirty) = (s.path.clone(), s.dirty);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
@@ -504,10 +505,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let stopped = match outcome {
         Ok(stopped) => stopped,
         Err(fault) => {
-            // All or nothing: the project goes back to what it was, with its file and its history.
-            // Saved or opened on the way, it may differ from its file now: it counts as unsaved.
+            // All or nothing: the project goes back to what it was, with its file, its history and
+            // the track armed on it. Saved or opened on the way, it may differ from its file now:
+            // it counts as unsaved.
             s.dirty |= dirty || !Arc::ptr_eq(&before, &s.project);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (before, selected, undo, redo, None, path);
+            s.view.arrange.armed = armed;
             s.sync();
             return Err(failed(s, fault));
         }
@@ -515,10 +518,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     // One undo step for all the script did, unless it says otherwise, or it took the project to
     // another file (opened one, saved it under another name): what is undone stays with its file.
     if !script.each && s.path == path {
-        let changed = !Arc::ptr_eq(&before, &s.project) && *before != *s.project;
+        // A script that only took the armed track elsewhere among tracks like it changed it too.
+        let changed = !Arc::ptr_eq(&before, &s.project) && (*before != *s.project || s.view.arrange.armed != armed);
         (s.undo, s.last_drag) = (undo, None);
         if changed {
-            s.undo.push((before, LABEL));
+            // Its undo or redo disarms if it put tracks elsewhere, its own undo or redo of a step
+            // that did included.
+            s.undo.push((before, LABEL, s.track_edits != track_edits));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);
             }

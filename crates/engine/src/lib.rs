@@ -324,9 +324,14 @@ pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0;
 
 pub struct Session {
     pub project: Arc<Project>,
-    /// Earlier states, oldest first, each with the label of the command that left it.
-    undo: Vec<(Arc<Project>, &'static str)>,
-    redo: Vec<(Arc<Project>, &'static str)>,
+    /// Earlier states, oldest first, each with the label of the command that left it and whether
+    /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
+    /// track, as the history keeps projects, not where each track went.
+    undo: Vec<(Arc<Project>, &'static str, bool)>,
+    redo: Vec<(Arc<Project>, &'static str, bool)>,
+    /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
+    /// move) or by an undo or redo of such a step. A command or script that changed it is one.
+    pub(crate) track_edits: u64,
     /// Shared with the audio callback.
     pub renderer: Arc<Mutex<Renderer>>,
     bank: Arc<SampleBank>,
@@ -410,6 +415,7 @@ impl Session {
             project,
             undo: Vec::new(),
             redo: Vec::new(),
+            track_edits: 0,
             bank,
             restretch: Arc::default(),
             pattern: 0,
@@ -656,11 +662,18 @@ impl Session {
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((p, label)) = from.pop() else { return false };
+        let Some((p, label, moves_tracks)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
-        to.push((std::mem::replace(&mut self.project, p), label));
+        // The armed track is an index too, but a step that put tracks elsewhere does not say
+        // where: a take must not land on a track that was not armed. Stepping over it puts tracks
+        // elsewhere again, which a script that undoes or redoes it is told by the count.
+        if moves_tracks {
+            self.view.arrange.armed = None;
+            self.track_edits = self.track_edits.wrapping_add(1);
+        }
+        to.push((std::mem::replace(&mut self.project, p), label, moves_tracks));
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
         // same in either order: the tracks selected together may be others now.
         self.together.clear();
@@ -720,11 +733,13 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
-        let (before, selected) = (self.project.clone(), (self.pattern, self.channel, self.insert));
+        let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
+        let track_edits = self.track_edits;
         let result = (cmd.run)(self, params);
         if result.is_err() {
-            // The selection goes back with the project: it may name what the command made before it failed.
-            (self.project, (self.pattern, self.channel, self.insert)) = (before, selected);
+            // The selection and the armed track go back with the project: they may name what the
+            // command made or moved before it failed.
+            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
             return result;
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
@@ -738,20 +753,25 @@ impl Session {
         // undo step, no unsaved work. (The whole project is compared, but only after the copy the
         // edit made of it anyway, and only as far as the first difference.) Effects that are the
         // same but not the same ones (a paste over its like, a copy moved past its original) are
-        // a change: the renderer tells them apart.
-        if !Arc::ptr_eq(&before, &self.project) && *before == *self.project && loopcraft_project::same_effects(&before, &self.project) {
+        // a change: the renderer tells them apart. So is a track that took the armed one elsewhere
+        // among tracks like it: an undo of the step disarms.
+        if !Arc::ptr_eq(&before, &self.project)
+            && *before == *self.project
+            && loopcraft_project::same_effects(&before, &self.project)
+            && self.view.arrange.armed == armed
+        {
             self.project = before.clone();
         }
         if !Arc::ptr_eq(&before, &self.project) {
             if cmd.history {
                 let drag = pass.or_else(|| params.get("drag").and_then(Value::as_str).map(|d| format!("{id}:{d}")));
                 if drag.is_none() || drag != self.last_drag {
-                    self.undo.push((before, cmd.label));
+                    self.undo.push((before, cmd.label, self.track_edits != track_edits));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
                     self.last_drag = drag;
-                } else if self.undo.last().is_some_and(|(began, _)| **began == *self.project) {
+                } else if self.undo.last().is_some_and(|(began, ..)| **began == *self.project) {
                     // The gesture is back where it began: its step would undo nothing. What it
                     // does next starts a step again.
                     self.undo.pop();
