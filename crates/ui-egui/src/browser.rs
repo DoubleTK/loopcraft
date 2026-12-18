@@ -921,12 +921,46 @@ pub(crate) fn reveal(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Reads a folder on disk into the tree; one that cannot be read closes.
-fn list(app: &mut LoopcraftApp, path: &str) {
-    match app.exec("browser.list", json!({"path": path})) {
-        Some(listed) => app.browser_listing.edit().insert(path.to_string(), entries(&listed["entries"])),
-        None => app.browser_listing.edit().remove(path),
+/// Reads a folder into the tree and reports whether its listing was truncated. An unreadable folder closes.
+fn list(app: &mut LoopcraftApp, path: &str) -> bool {
+    let Some(listed) = app.exec("browser.list", json!({"path": path})) else {
+        app.browser_listing.edit().remove(path);
+        return false;
     };
+    app.browser_listing.edit().insert(path.to_string(), entries(&listed["entries"]));
+    listed["truncated"] == true
+}
+
+/// Extend a truncated listing with the playable or loadable files immediately around the target.
+/// Keep only the closest file on each side while scanning, regardless of the folder's size.
+fn neighbours(listed: &mut Vec<Entry>, target: &Path) {
+    let Some(parent) = target.parent() else { return };
+    let Ok(files) = std::fs::read_dir(parent) else { return };
+    let target_name = target.file_name().unwrap_or_default().to_string_lossy();
+    let target_key = (target_name.to_lowercase(), target_name.into_owned());
+    let (mut before, mut after) = (None, None);
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let order = (name.to_lowercase(), name);
+        let slot = match order.cmp(&target_key) {
+            std::cmp::Ordering::Less if before.as_ref().is_none_or(|(best, _)| order > *best) => &mut before,
+            std::cmp::Ordering::Greater if after.as_ref().is_none_or(|(best, _)| order < *best) => &mut after,
+            _ => continue,
+        };
+        let path = file.path();
+        let kind = library::kind_of(&path);
+        if !order.1.starts_with('.') && kind != "other" && path.is_file() {
+            *slot = Some((order, (path.to_string_lossy().into_owned(), kind.to_owned())));
+        }
+    }
+    let Some(at) = listed.iter().position(|(_, path, _)| Path::new(path) == target) else { return };
+    for (index, neighbour) in [(at + 1, after), (at, before)] {
+        if let Some(((_, name), (full, kind))) = neighbour
+            && !listed.iter().any(|(_, path, _)| path == &full)
+        {
+            listed.insert(index, (name, full, kind));
+        }
+    }
 }
 
 /// Opens the folder `path` is in, in the Files tree: the search and the tags are cleared, the
@@ -934,12 +968,18 @@ fn list(app: &mut LoopcraftApp, path: &str) {
 /// A file gone, or no longer in any added folder, leaves the browser as it is and says so.
 fn browse(app: &mut LoopcraftApp, st: &mut State, path: &str) {
     let target = Path::new(path);
-    let mut dir = library::folders().into_iter().find(|root| target.starts_with(root));
+    let mut dir = library::folders().into_iter().filter(|root| target.starts_with(root)).max_by_key(|root| Path::new(root).components().count());
+    if let Some(rest) = dir.as_ref().and_then(|root| target.strip_prefix(root).ok())
+        && rest.components().count() > MAX_DEPTH + 1
+    {
+        app.status = format!("{BROWSE}: add a folder closer to {} on the Files tab", file_name(path));
+        return;
+    }
     // Down the tree, a folder at a time, by the paths the listings give (the rows' ids are made of them).
     let row = loop {
         let Some(at) = dir.take() else { break None };
         // A folder that cannot be read any more is closed, and the walk ends there.
-        list(app, &at);
+        let truncated = list(app, &at);
         // The step from this folder towards the file: a folder, or the file itself.
         let Some(next) = target.strip_prefix(&at).ok().and_then(|rest| rest.components().next()).map(|step| Path::new(&at).join(step)) else {
             break None;
@@ -960,6 +1000,9 @@ fn browse(app: &mut LoopcraftApp, st: &mut State, path: &str) {
             None => break None,
         };
         if next == target {
+            if truncated && listed.last().is_some_and(|(name, _, _)| name.to_lowercase() == file_name(&full).to_lowercase()) {
+                neighbours(listed, &next);
+            }
             break Some(full);
         }
         dir = Some(full);
@@ -1813,19 +1856,40 @@ mod tests {
         open(&mut rig, "tom", &text(deep.join("tom.wav")));
         rig.click(&format!("browser.file.{conga}"));
         assert_eq!(state(&rig).info.map(|(of, _)| of), Some(conga));
+        // A favourite below the tree's depth limit stays visible with directions to reach it.
+        let ninth = deep.join("Level 9");
+        std::fs::create_dir_all(&ninth).unwrap();
+        let bell = text(ninth.join("bell.wav"));
+        std::fs::write(&bell, b"").unwrap();
+        rig.run("browser.favorite", json!({"path": bell, "on": true}));
+        rig.click("browser.tab.favorites");
+        let favorite = format!("browser.favorite.{bell}");
+        rig.send("ui.click", json!({"id": favorite, "button": "secondary"}));
+        rig.click(&format!("{favorite}.menu.openContainingFolder"));
+        assert_eq!(rig.app().browser_tab, FAVOURITES);
+        assert_eq!(state(&rig).selected, favorite);
+        assert!(rig.has(&favorite));
+        assert!(rig.app().status.contains("add a folder closer"), "{}", rig.app().status);
+        rig.run("browser.addFolder", json!({"path": text(ninth)}));
+        rig.send("ui.click", json!({"id": favorite, "button": "secondary"}));
+        rig.click(&format!("{favorite}.menu.openContainingFolder"));
+        assert_eq!(state(&rig).selected, format!("browser.file.{bell}"));
+        assert!(rig.has(&format!("browser.file.{bell}")));
         // In a folder longer than a listing shows, past its end.
         let big = root.join("Big");
         std::fs::create_dir_all(&big).unwrap();
-        for n in 0..1999 {
+        for n in 0..2000 {
             std::fs::write(big.join(format!("a{n:04}.wav")), b"").unwrap();
         }
-        let neighbour = big.join("a1999.wav");
-        crate::tests_journeys::write_wav(&neighbour, 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
-        std::fs::write(big.join("zrim.wav"), b"").unwrap();
+        for name in ["zclap.wav", "zrim.wav", "zsnare.wav"] {
+            crate::tests_journeys::write_wav(&big.join(name), 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
+        }
         open(&mut rig, "zrim", &text(big.join("zrim.wav")));
-        let neighbour = text(neighbour);
-        rig.click(&format!("browser.file.{neighbour}"));
-        assert_eq!(state(&rig).info.map(|(of, _)| of), Some(neighbour));
+        for name in ["zclap.wav", "zsnare.wav"] {
+            let neighbour = text(big.join(name));
+            rig.click(&format!("browser.file.{neighbour}"));
+            assert_eq!(state(&rig).info.map(|(of, _)| of), Some(neighbour));
+        }
         assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
         let _ = std::fs::remove_dir_all(dir);
     }
