@@ -340,9 +340,10 @@ carried out"`. It is never carried out later. Make the window visible and send i
 that was taken on may take up to 30 s to answer. The headless MCP server (`loopcraft-cli mcp`
 without `--bridge`) has no window and is not affected.
 
-- `ui.click` takes `"double": true` for a double-click: a fader goes to 0 dB, a knob to its default,
-  a mixer strip's head, a playlist track's name and a time marker ask for a name, an automation
-  clip opens in its editor, a note opens its properties, the title bar maximises the window.
+- `ui.click` takes `"double": true` for a double-click. A fader goes to 0 dB and a knob returns to
+  its default. A mixer strip's head and a playlist track's name ask for a name. A time marker
+  selects its section. An automation clip opens in its editor, a note opens its properties, and
+  the title bar maximises the window.
 - `ui.move` puts the pointer over a control or a point without pressing: its hint, a tool's cursor.
   The headless snapshot example takes `--stdin` to be driven a request at a time the same way.
 - `ui.key` takes `"action": "down"` or `"up"` for a key that is held (a note of the typing keyboard,
