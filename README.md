@@ -288,9 +288,10 @@ The installers aren't code-signed yet, so Windows asks before the first launch.
 
 ### FreeBSD
 
-| Build | File |
-|---|---|
-| x86_64 | `loopcraft-<ver>-freebsd-x86_64.tar.gz` |
+| Format | x86_64 | aarch64 (ARM64) | Notes |
+|---|---|---|---|
+| Package | `loopcraft-<ver>-freebsd-x86_64.pkg` | `loopcraft-<ver>-freebsd-aarch64.pkg` | FreeBSD 15 |
+| Tarball | `loopcraft-<ver>-freebsd-x86_64.tar.gz` | `loopcraft-<ver>-freebsd-aarch64.tar.gz` | A `/usr/local`-style tree |
 
 ### Web (WebAssembly)
 

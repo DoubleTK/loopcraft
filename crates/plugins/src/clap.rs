@@ -83,7 +83,8 @@ impl Library {
     pub fn open(path: &Path) -> Result<Arc<Library>, String> {
         let mut open = LIBRARIES.lock().unwrap_or_else(PoisonError::into_inner);
         open.retain(|(_, lib)| lib.strong_count() > 0);
-        if let Some(lib) = open.iter().find(|(at, _)| at == path).and_then(|(_, lib)| lib.upgrade()) {
+        // Its last copy may be let go of on another thread meanwhile: any one still held will do.
+        if let Some(lib) = open.iter().filter(|(at, _)| at == path).find_map(|(_, lib)| lib.upgrade()) {
             return Ok(lib);
         }
         // SAFETY: loading a plugin runs its initialisers: that is what loading it means. It runs

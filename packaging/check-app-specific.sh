@@ -25,7 +25,10 @@ cp -R "$target/freebsd-package/stub-bin/examples" "$target/release/"
 for b in loopcraft loopcraft-cli; do
   printf '#!/bin/sh\necho "error: ran the cross-built %s" >&2\nexit 1\n' "$b" >"$cross/$b"
 done
-printf '#!/bin/sh\ncase "$1" in -s) echo FreeBSD ;; *) echo amd64 ;; esac\n' >"$target/fake-bin/uname"
+cat >"$target/fake-bin/uname" <<'EOF'
+#!/bin/sh
+case "$1" in -s) echo FreeBSD ;; *) echo amd64 ;; esac
+EOF
 chmod 755 "$cross"/* "$target/fake-bin/uname"
 PATH="$target/fake-bin:$PATH" CARGO_TARGET_DIR="$target" DIST="$target/dist" \
   CARGO_BUILD_TARGET=aarch64-unknown-freebsd bash packaging/freebsd/package.sh --skip-build
