@@ -912,6 +912,9 @@ fn mark_time(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let (start, end) = time_range(s, p)?;
+    if end <= start {
+        return Err(Error::BadParam("the time selection must end after it starts".into()));
+    }
     marker_add(s, &json!({"tick": start}))?;
     marker_add(s, &json!({"tick": end}))?;
     Ok(json!({"start": start, "end": end}))
@@ -2141,6 +2144,21 @@ mod tests {
         run(&mut s, "playlist.selectTime", json!({}));
         run(&mut s, "playlist.markTime", json!({"start": 100, "end": 200}));
         assert_eq!(plain(&s)[..2], [(100, MarkerKind::Plain), (200, MarkerKind::Plain)]);
+    }
+
+    #[test]
+    fn mark_time_rejects_a_selection_collapsed_by_paste() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.selectTime", json!({"start": 0, "end": 384}));
+        run(&mut s, "playlist.copyTime", json!({}));
+        run(&mut s, "playlist.pasteTime", json!({"at": MAX_TICK}));
+        assert_eq!(s.view.arrange.time, Some((MAX_TICK, MAX_TICK)));
+
+        let before = s.project.clone();
+        let undo = s.undo.len();
+        assert!(matches!(s.execute("playlist.markTime", &json!({})), Err(Error::BadParam(_))));
+        assert_eq!(s.project, before);
+        assert_eq!(s.undo.len(), undo);
     }
 
     #[test]
