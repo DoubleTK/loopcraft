@@ -62,16 +62,34 @@ pub struct Reader<'a> {
 /// the whole archive an error.
 pub fn open(bytes: &[u8]) -> Result<Reader<'_>, Error> {
     let mut archive = archive(bytes)?;
-    let names: Vec<String> = archive.names().filter(|name| !name.ends_with('/')).map(|name| name.into_owned()).collect();
+    if archive.has_duplicate_names() {
+        return Err(Error::Zip("cannot read the ZIP file: duplicate entry names".into()));
+    }
+    let mut names: Vec<String> = archive.names().map(|name| name.into_owned()).collect();
+    if names.len() != archive.len() {
+        return Err(Error::Zip("cannot read the ZIP file: invalid entry name".into()));
+    }
     for name in &names {
-        if !is_safe(name) {
+        if !is_safe(name.strip_suffix('/').unwrap_or(name)) {
             return Err(Error::Zip(format!("cannot read the ZIP file: the entry name '{name}' is not a safe relative path")));
         }
         if archive.is_stored(name) != Some(true) {
             return Err(Error::Zip(format!("cannot read the ZIP file: the entry '{name}' is compressed")));
         }
     }
+    names.retain(|name| !name.ends_with('/'));
     Ok(Reader { archive, names, size: bytes.len() as u64 })
+}
+
+/// Checks every file's checksum and combined size before a caller starts extracting files.
+pub fn open_validated(bytes: &[u8]) -> Result<Reader<'_>, Error> {
+    let reader = open(bytes)?;
+    // A clone shares the immutable archive but counts this pass against its own budget.
+    let mut check = reader.archive.clone();
+    for name in reader.names() {
+        check.read(name, reader.size).map_err(|e| Error::Zip(e.to_string()))?;
+    }
+    Ok(reader)
 }
 
 impl Reader<'_> {
@@ -180,6 +198,13 @@ mod tests {
         let Err(Error::Zip(message)) = open(&bomb) else { panic!("a compressed entry was accepted") };
         assert!(message.contains("samples/bomb.wav") && message.contains("compressed"), "{message}");
         assert!(read(&bomb).is_err());
+    }
+
+    #[test]
+    fn compressed_directory_is_rejected_at_open() {
+        let mut writer = CraftZipWriter::new();
+        writer.add("samples/", b"", Compression::Deflated).unwrap();
+        assert!(matches!(open(&writer.finish().unwrap()), Err(Error::Zip(message)) if message.contains("compressed")));
     }
 
     #[test]
