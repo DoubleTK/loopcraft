@@ -15,7 +15,7 @@ use loopcraft_project::{Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, apply_note, cmd, flag, need, notes_mut, text};
+use crate::commands::{Command, apply_note, cmd, flag, index, need, notes_mut, text};
 use crate::{Error, Result, Session};
 
 macro_rules! addressed {
@@ -104,10 +104,22 @@ pub const COMMANDS: &[Command] = &[
         "Chop notes",
         "",
         "",
-        addressed!(", grid? (ticks, default 24; notes longer than it become repeated notes this far apart), gate? (0–1 of each piece that sounds, default 1)"),
+        addressed!(
+            ", grid? (ticks, default 24: how far apart the cuts are; a note the cuts cross becomes repeated notes), gate? (0–1 of each piece that sounds, default 1), align? (note: cuts a grid step apart from each note's start, the default; score: cuts on the score's grid lines)"
+        ),
         chop,
     ),
     cmd("note.flip", "Flip notes", "", "", addressed!(", axis (time|pitch)"), flip),
+    cmd(
+        "note.rotate",
+        "Rotate notes",
+        "",
+        "",
+        addressed!(
+            ", by (ticks; negative is left), span? (ticks they go round; default the pattern's length, answered as span): a note pushed past the end comes in at the start keeping its key and length, and one starting past the span stays"
+        ),
+        rotate,
+    ),
     cmd(
         "note.claw",
         "Claw machine",
@@ -146,6 +158,16 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("note.slice", "Slice notes", "", "", addressed!(", tick"), slice),
     cmd("note.glue", "Glue notes", "", "", addressed!(""), glue),
+    cmd(
+        "note.stretch",
+        "Stretch notes",
+        "",
+        "",
+        addressed!(
+            ", end (ticks: where the notes' phrase is to end; its gaps and lengths scale alike from its earliest start), shortest? (ticks: the least the phrase lasts, default 1)"
+        ),
+        stretch_phrase,
+    ),
     cmd(
         "pianoRoll.insertSpace",
         "Insert space in the score",
@@ -404,6 +426,72 @@ fn legato(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// The `notes` (a phrase, from its earliest start to its last end) stretched to end at the tick
+/// `end`: every note's start and end are scaled alike from the earliest start, so notes that met
+/// still meet and the last end lands on `end`. The phrase is never shorter than `shortest`, no
+/// note shorter than a tick, and nothing ends past [`loopcraft_project::MAX_TICK`].
+pub fn stretched(notes: &[Note], end: Tick, shortest: Tick) -> Vec<Note> {
+    let last_end = notes.iter().map(|n| n.start.saturating_add(n.len)).max();
+    let (Some(anchor), Some(last)) = (notes.iter().map(|n| n.start).min(), last_end) else { return Vec::new() };
+    let max = loopcraft_project::MAX_TICK;
+    let room = i64::from(max.saturating_sub(anchor)).max(1);
+    let span = (i64::from(end) - i64::from(anchor)).max(i64::from(shortest.max(1))).min(room);
+    let ratio = span as f64 / f64::from(last.saturating_sub(anchor).max(1));
+    let at = |tick: Tick| anchor.saturating_add((f64::from(tick.saturating_sub(anchor)) * ratio).round() as Tick).min(max);
+    // Every start and end the notes have, in order, each placed once (so notes that met still meet)
+    // where rounding puts it, but squeezed no closer than keeps each note a tick long: no later than
+    // leaves every note from it room before the target, no earlier than a tick past every note to
+    // it. Only a phrase with fewer ticks than notes end to end runs past the target.
+    let mut ticks: Vec<Tick> = notes.iter().flat_map(|n| [n.start, n.start.saturating_add(n.len)]).collect();
+    ticks.sort_unstable();
+    ticks.dedup();
+    let index = |tick: Tick| ticks.binary_search(&tick).unwrap_or(0);
+    let (mut ends_of, mut starts_of) = (vec![Vec::new(); ticks.len()], vec![Vec::new(); ticks.len()]);
+    for n in notes {
+        let (from, to) = (index(n.start), index(n.start.saturating_add(n.len)));
+        if from < to {
+            ends_of[from].push(to);
+            starts_of[to].push(from);
+        }
+    }
+    let top = ticks.len().saturating_sub(1);
+    let mut latest = vec![ticks.last().map_or(anchor, |t| at(*t)); ticks.len()];
+    for i in (0..top).rev() {
+        latest[i] = ends_of[i].iter().fold(latest[i + 1], |most, &to| most.min(latest[to].saturating_sub(1)));
+    }
+    let mut placed: Vec<Tick> = Vec::with_capacity(ticks.len());
+    for (i, tick) in ticks.iter().enumerate() {
+        let earliest = starts_of[i].iter().fold(placed.last().copied().unwrap_or(anchor), |least, &from| least.max(placed[from].saturating_add(1)));
+        placed.push(at(*tick).min(latest[i]).max(earliest));
+    }
+    let place = |tick: Tick| placed.get(index(tick)).copied().unwrap_or(anchor);
+    notes
+        .iter()
+        .map(|n| {
+            let start = place(n.start);
+            let len = place(n.start.saturating_add(n.len)).saturating_sub(start).clamp(1, max.saturating_sub(start).max(1));
+            Note { start, len, ..n.clone() }
+        })
+        .collect()
+}
+
+/// The longest `shortest` a stretch takes: the longest bar a time signature makes (32/1), so the
+/// bar snap of every time signature is a floor it accepts.
+const MAX_SHORTEST: f64 = (PPQ * 4 * 32) as f64;
+
+fn stretch_phrase(s: &mut Session, p: &Value) -> Result<Value> {
+    let end = ranged(p, "end", 0.0, MAX_TICK as f64, None)? as Tick;
+    let shortest = ranged(p, "shortest", 1.0, MAX_SHORTEST, Some(1.0))? as Tick;
+    let (notes, indexes) = picked(s, p)?;
+    let held: Vec<Note> = indexes.iter().filter_map(|i| notes.get(*i).cloned()).collect();
+    let mut now = stretched(&held, end, shortest).into_iter();
+    Ok(change(notes, &indexes, |n| {
+        if let Some(to) = now.next() {
+            (n.start, n.len) = (to.start, to.len);
+        }
+    }))
+}
+
 fn staccato(s: &mut Session, p: &Value) -> Result<Value> {
     let factor = ranged(p, "factor", 0.0, 1.0, Some(0.5))?;
     let (notes, indexes) = picked(s, p)?;
@@ -560,6 +648,24 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// Moves the picked notes `by` ticks round the first `span` ticks of the pattern, by default its
+/// length as it plays. A note that starts past the span is not in the loop and stays where it is.
+/// The span is answered: a rotation may change an automatic length (a note brought round from the
+/// last bar), so a run of rotations passes the first one's span on to stay reversible.
+fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
+    let by = ranged(p, "by", -(MAX_TICK as f64), MAX_TICK as f64, None)? as i64;
+    let length = f64::from(s.project.pattern_len(index(p, "pattern", s.pattern)?));
+    let span = ranged(p, "span", 1.0, MAX_TICK as f64, Some(length))? as i64;
+    let (notes, indexes) = picked(s, p)?;
+    let mut out = change(notes, &indexes, |n| {
+        if i64::from(n.start) < span {
+            n.start = to_tick((i64::from(n.start) + by).rem_euclid(span));
+        }
+    });
+    out["span"] = json!(span);
+    Ok(out)
+}
+
 /// The key of the scale nearest to `key`; the lower one when two are equally near.
 pub fn nearest_in_scale(key: u8, root: u8, tones: &[u8]) -> u8 {
     let at = i16::from(key);
@@ -661,20 +767,30 @@ fn chop(s: &mut Session, p: &Value) -> Result<Value> {
     let grid = ranged(p, "grid", 1.0, MAX_GRID, Some(f64::from(STEP)))? as u32;
     let gate = ranged(p, "gate", 0.0, 1.0, Some(1.0))?;
     let sounding = |len: u32| to_len((f64::from(len) * gate).round() as i64);
+    let score = choice(p, "align", &[("note", false), ("score", true)], Some(false))?;
     let (notes, indexes) = picked(s, p)?;
     let from = notes.len();
     for i in indexes {
-        let Some(whole) = notes.get(i).filter(|n| n.len > grid).cloned() else { continue };
-        let pieces = whole.len.div_ceil(grid);
+        let Some(whole) = notes.get(i).cloned() else { continue };
+        let end = whole.start.saturating_add(whole.len);
+        // The first cut: a grid line of the score, or a grid step past the note's own start.
+        let first = if score { (whole.start / grid).saturating_add(1).saturating_mul(grid) } else { whole.start.saturating_add(grid) };
+        // Only cuts a note may start at count; past the last one the final piece keeps the rest.
+        let cuts_end = end.min(TICK_END + 1);
+        if first >= cuts_end {
+            continue;
+        }
+        let pieces = (cuts_end - first).div_ceil(grid) + 1;
         if (notes.len() - from).saturating_add(pieces as usize) > MAX_NEW {
             return Err(bad(format!("'grid' {grid} would make more than {MAX_NEW} notes; use a coarser grid")));
         }
-        // The first piece is the note itself, so it keeps its place among the others.
-        let piece = |nth: u32| Note {
-            start: whole.start.saturating_add(nth * grid).min(loopcraft_project::MAX_TICK),
-            len: sounding(grid.min(whole.len - nth * grid)),
-            ..whole.clone()
+        let bound = |nth: u32| match nth {
+            0 => whole.start,
+            _ if nth == pieces => end,
+            _ => first + (nth - 1) * grid,
         };
+        // The first piece is the note itself, so it keeps its place among the others.
+        let piece = |nth: u32| Note { start: bound(nth), len: sounding(bound(nth + 1) - bound(nth)), ..whole.clone() };
         if let Some(n) = notes.get_mut(i) {
             *n = piece(0);
         }
@@ -1169,6 +1285,68 @@ mod tests {
     }
 
     #[test]
+    fn stretch_scales_a_phrase_from_its_earliest_start_in_one_step() {
+        let source = [(24, 12, 60), (72, 24, 64), (192, 24, 67)];
+        let mut s = session(&source);
+        let (steps, revision) = (s.history().0.len(), s.revision);
+        assert_eq!(run(&mut s, "note.stretch", json!({"indexes": [1, 0], "end": 168}))["changed"], 2);
+        assert_eq!(notes(&s), [(24, 24, 60), (120, 48, 64), (192, 24, 67)], "twice as long from 24; the note left out stays");
+        assert_eq!((s.history().0.len() - steps, s.revision - revision), (1, 1), "one undo step, one update");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source);
+        // Squeezed, the phrase stops at the shortest asked for; bad ends are refused.
+        run(&mut s, "note.stretch", json!({"indexes": [0, 1], "end": 0, "shortest": 24}));
+        assert_eq!(notes(&s)[..2], [(24, 4, 60), (40, 8, 64)]);
+        for bad in [json!({}), json!({"end": -1}), json!({"end": 96, "shortest": 0}), json!({"end": 96, "indexes": [9]})] {
+            assert!(s.execute("note.stretch", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_squeezed_phrase_keeps_its_last_note_inside_the_target() {
+        // Rounding brings both ends of the last note to 24: the boundary they share moves back a tick.
+        let source = [(0, 95, 60), (95, 1, 64)];
+        let mut s = session(&source);
+        run(&mut s, "note.stretch", json!({"end": 24, "shortest": 24}));
+        assert_eq!(notes(&s), [(0, 23, 60), (23, 1, 64)], "still adjacent, ending on 24");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source);
+        // Two starts a tick apart round together: the note that ends at the second still meets it.
+        let source = [(0, 4, 60), (4, 92, 64), (5, 91, 67)];
+        let mut s = session(&source);
+        run(&mut s, "note.stretch", json!({"end": 24, "shortest": 24}));
+        assert_eq!(notes(&s), [(0, 1, 60), (1, 23, 64), (1, 23, 67)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source);
+    }
+
+    #[test]
+    fn a_bar_of_the_longest_time_signature_is_a_floor_a_stretch_takes() {
+        let mut s = session(&[(0, 24, 60), (24, 24, 64)]);
+        run(&mut s, "pattern.timeSignature", json!({"name": "32/1"}));
+        let bar = s.project.bar_ticks();
+        run(&mut s, "note.stretch", json!({"end": 0, "shortest": bar}));
+        assert_eq!(notes(&s), [(0, bar / 2, 60), (bar / 2, bar / 2, 64)]);
+        assert!(s.execute("note.stretch", &json!({"end": 0, "shortest": bar + 1})).is_err(), "longer than the longest bar");
+    }
+
+    #[test]
+    fn stretched_notes_that_met_still_meet_and_the_phrase_ends_on_the_target() {
+        let note = |start, len| Note { start, len, ..Note::default() };
+        let places = |notes: &[Note], end, shortest| stretched(notes, end, shortest).iter().map(|n| (n.start, n.len)).collect::<Vec<_>>();
+        // 0..32 made 0..48: the shared boundary at 7 goes to 11 for both notes.
+        assert_eq!(places(&[note(0, 7), note(7, 25)], 48, 24), [(0, 11), (11, 37)]);
+        let phrase = [note(72, 24), note(24, 12)];
+        assert_eq!(places(&phrase, 168, 24), [(120, 48), (24, 24)]);
+        assert_eq!(places(&phrase, 60, 24), [(48, 12), (24, 6)]);
+        // No note is shorter than a tick; one note alone is resized from its start; nothing ends past the last tick.
+        assert_eq!(places(&[note(0, 96), note(95, 1)], 1, 1), [(0, 1), (0, 1)], "two notes in one tick share it");
+        assert_eq!(places(&phrase[1..], 72, 24), [(24, 48)]);
+        assert_eq!(places(&phrase[1..], u32::MAX, 24), [(24, loopcraft_project::MAX_TICK - 24)]);
+        assert!(stretched(&[], 96, 24).is_empty());
+    }
+
+    #[test]
     fn strum_staggers_a_chord_and_keeps_its_end() {
         let mut s = session(&[(0, 96, 67), (0, 96, 60), (0, 4, 64)]);
         assert_eq!(run(&mut s, "note.strum", json!({"amount": 6}))["changed"], 2);
@@ -1210,6 +1388,32 @@ mod tests {
         }
         // No amounts: nothing moves.
         assert_eq!(run(&mut a, "note.randomize", json!({}))["changed"], 0);
+    }
+
+    #[test]
+    fn rotate_wraps_round_the_score_and_back() {
+        let mut s = session(&[(0, 48, 60), (336, 48, 64)]);
+        run(&mut s, "note.rotate", json!({"by": 48}));
+        assert_eq!(notes(&s), [(48, 48, 60), (0, 48, 64)]);
+        run(&mut s, "note.rotate", json!({"by": -48}));
+        assert_eq!(notes(&s), [(0, 48, 60), (336, 48, 64)]);
+        // An automatic two-bar length becomes one as the last note comes round: passing the
+        // answered span on keeps going round two bars, and left undoes right.
+        let mut s = session(&[(0, 48, 60), (720, 48, 64)]);
+        let span = run(&mut s, "note.rotate", json!({"by": 48}))["span"].clone();
+        assert_eq!((notes(&s), span.clone()), (vec![(48, 48, 60), (0, 48, 64)], json!(768)));
+        run(&mut s, "note.rotate", json!({"by": -48, "span": span}));
+        assert_eq!(notes(&s), [(0, 48, 60), (720, 48, 64)]);
+        // A set length is the span, whatever starts later (here on another channel, and on this
+        // one, which stays put); only the selection moves, one undo step.
+        let mut s = session(&[(0, 24, 60), (96, 24, 62), (500, 24, 64)]);
+        run(&mut s, "note.add", json!({"channel": 1, "start": 1000, "key": 60}));
+        run(&mut s, "pattern.length", json!({"bars": 1}));
+        let undo = s.undo.len();
+        let out = run(&mut s, "note.rotate", json!({"indexes": [1, 2], "by": -192}));
+        assert_eq!((notes(&s), s.undo.len(), out), (vec![(0, 24, 60), (288, 24, 62), (500, 24, 64)], undo + 1, json!({"changed": 1, "span": 384})));
+        assert!(s.execute("note.rotate", &json!({})).is_err() && s.execute("note.rotate", &json!({"by": 24, "indexes": [9]})).is_err());
+        assert!(s.execute("note.rotate", &json!({"by": 24, "span": 0})).is_err());
     }
 
     #[test]
@@ -1356,7 +1560,7 @@ mod tests {
     #[test]
     fn empty_selections_and_empty_patterns_change_nothing() {
         let params = |extra: Value| {
-            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major"});
+            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major", "end": 96, "by": 24});
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             p
         };
@@ -1615,6 +1819,39 @@ mod tests {
         let mut s = session(&[(0, u32::MAX / 2, 60)]);
         assert!(matches!(s.execute("note.chop", &json!({"grid": 1})), Err(Error::BadParam(_))));
         assert_eq!(notes(&s).len(), 1);
+    }
+
+    #[test]
+    fn chop_cuts_on_the_score_grid_or_from_each_notes_start() {
+        let id = |s: &Session| s.project.channels[s.channel].id;
+        let velocity = |s: &Session| s.project.patterns[s.pattern].notes[&id(s)].iter().map(|n| n.vel).collect::<Vec<_>>();
+        let mut s = session(&[(10, 60, 60)]);
+        let (channel, pattern) = (id(&s), s.pattern);
+        if let Some(n) = s.edit().patterns[pattern].notes.get_mut(&channel).and_then(|ns| ns.first_mut()) {
+            n.vel = 0.5;
+        }
+        run(&mut s, "note.chop", json!({"align": "score"}));
+        assert_eq!(notes(&s), [(10, 14, 60), (24, 24, 60), (48, 22, 60)]);
+        assert_eq!(velocity(&s), [0.5; 3]);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "note.chop", json!({"align": "note"}));
+        assert_eq!(notes(&s), [(10, 24, 60), (34, 24, 60), (58, 12, 60)]);
+        assert_eq!(velocity(&s), [0.5; 3]);
+        // A short note that crosses a grid line is cut on the score's grid; one inside a step is left.
+        let mut s = session(&[(20, 10, 60), (0, 24, 62)]);
+        assert_eq!(run(&mut s, "note.chop", json!({"align": "score"}))["indexes"], json!([2]));
+        assert_eq!(notes(&s), [(20, 4, 60), (0, 24, 62), (24, 6, 60)]);
+        assert!(matches!(s.execute("note.chop", &json!({"align": "bar"})), Err(Error::BadParam(_))));
+        // Cuts past the last tick a note may start at are left out; the last piece keeps the rest.
+        let last = loopcraft_project::MAX_TICK;
+        for align in ["score", "note"] {
+            let mut s = session(&[(last - 1, 20, 60)]);
+            run(&mut s, "note.chop", json!({"align": align}));
+            assert_eq!(notes(&s), [(last - 1, 20, 60)], "{align}");
+        }
+        let mut s = session(&[(last - 30, 60, 60)]);
+        run(&mut s, "note.chop", json!({"align": "score"}));
+        assert_eq!(notes(&s), [(last - 30, 23, 60), (last - 7, 37, 60)]);
     }
 
     #[test]

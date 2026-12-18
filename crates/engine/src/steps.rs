@@ -104,7 +104,8 @@ fn select_many(s: &mut Session, p: &Value) -> Result<Value> {
 fn group(s: &mut Session, p: &Value) -> Result<Value> {
     // `name` is what the menu's prompt hands over.
     let name = text(p, "group").or_else(|| text(p, "name")).ok_or_else(|| Error::BadParam("'group' (a name; empty is unsorted) is required".into()))?;
-    let name: String = name.trim().chars().take(32).collect();
+    // Cut to 32 characters, then trim again so a cut never leaves a trailing space.
+    let name = name.trim().chars().take(32).collect::<String>().trim_end().to_string();
     let list = targets(s, p)?;
     for &i in &list {
         s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?.group.clone_from(&name);
@@ -141,7 +142,14 @@ pub const COMMANDS: &[Command] = &[
         "channels (indexes; [] leaves only the focused one), channel? (the one to focus)",
         select_many,
     )),
-    cmd("channel.group", "Move channels to group", "", "", "channel?, channels?, group (a name; empty is unsorted; a new name makes the group)", group),
+    cmd(
+        "channel.group",
+        "Move channels to group",
+        "",
+        "",
+        "channel?, channels?, group (a name, cut to 32 characters; empty is unsorted; a new name makes the group)",
+        group,
+    ),
     no_history(cmd(
         "channel.filter",
         "Show channel group",
@@ -166,8 +174,15 @@ pub const COMMANDS: &[Command] = &[
     cmd("step.pasteRow", "Paste steps", "", "", "channel?, pattern? (replaces the row's steps)", paste_row),
 ];
 
-fn is_step(n: &Note) -> bool {
+pub(crate) fn is_step(n: &Note) -> bool {
     n.len <= STEP
+}
+
+/// Where the note the rack edits as step `step` is in `notes`: the step in that cell, else the
+/// first note that starts in it.
+pub fn in_cell(notes: &[Note], step: u32) -> Option<usize> {
+    let cell = |n: &Note| n.start / STEP == step;
+    notes.iter().position(|n| cell(n) && is_step(n)).or_else(|| notes.iter().position(cell))
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -176,7 +191,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("'step' must be a whole number from 0 to 4096, not {step}")));
     }
     let step = step as u32;
-    let note = notes_mut(s, p)?.iter_mut().find(|n| n.start / STEP == step).ok_or_else(|| Error::NotFound(format!("step {step} has no note")))?;
+    let notes = notes_mut(s, p)?;
+    let note = in_cell(notes, step).and_then(|at| notes.get_mut(at)).ok_or_else(|| Error::NotFound(format!("step {step} has no note")))?;
     set_f32(p, "velocity", &mut note.vel, 0.0, 1.0);
     set_f32(p, "pan", &mut note.pan, -1.0, 1.0);
     if let Some(pitch) = num(p, "pitch") {
@@ -424,6 +440,15 @@ mod tests {
         assert_eq!((names(&s), s.channel), (vec!["Kick", "Harp", "Clap", "Hat", "Snare"], 1));
         assert_eq!(run(&mut s, "channel.add", json!({"name": "End", "at": 99}))["channel"], 5);
         assert!(s.execute("channel.add", &json!({"at": -1})).is_err());
+    }
+
+    #[test]
+    fn a_long_group_name_is_cut_without_a_trailing_space() {
+        let mut s = Session::default();
+        // 32 characters end on the space after "never": the cut must not keep it.
+        let got = run(&mut s, "channel.group", json!({"channel": 0, "group": "warm pads and plucks that never quite sit"}));
+        assert_eq!(got["group"], "warm pads and plucks that never");
+        assert_eq!(s.project.channels[0].group, "warm pads and plucks that never");
     }
 
     #[test]

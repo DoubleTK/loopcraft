@@ -42,9 +42,12 @@ goes into the user data folder instead, so save early.
   disk, a lost drive or a crash in the middle of a save leaves the previous file as it was. The
   same goes for packages, channel and mixer states, presets and the preferences.
 - **Backups.** Each save keeps the version it replaces, in the backup folder, named with the
-  project's name and the time. **Options ▸ File settings** shows the folder, sets how many are kept
-  for each project (ten unless you change it) and lists them, newest first; click one to open it as
-  a new, unsaved project.
+  project's name and the time. Once a project has been saved, each recovery copy of a change since
+  is kept there too, so an earlier unsaved state can still be opened after later edits.
+  **Options ▸ File settings** shows the folder, sets how many are kept for each project (ten unless
+  you change it) and lists them, newest first; click one to open it as a new, unsaved project.
+  Projects of the same name in different folders each keep their own, and only backups LoopCraft
+  made are ever removed: other files in the folder are left alone.
 - **Recovery copy.** While a project has unsaved changes, a copy is written to the user data folder
   every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
   removes it. If it is still there at the next start, LoopCraft offers to recover it.
@@ -138,13 +141,15 @@ a preview tone.)
 | Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does. A file with no tempo at all leaves a project it is added to at its own tempo; a new project for it is at 120 BPM, as the file plays on its own |
 | Quantize | Off, 1/64, 1/32, 1/16, 1/8 | Moves the start of every note to the nearest line of that grid |
 | Take | All parts, or one of them | Into pattern only, for a file of more than one import part (tracks or channels, as Channels splits it): click to go round them |
+| MIDI channels | 1 to 16, each on or off | Into pattern only: only the notes on the lit MIDI channels of the file are taken, whichever track they are on and whatever Take is set to. All are lit when the dialog opens; with none lit, or none of the taken part's channels, Import brings in nothing and says so |
 
 From the browser a MIDI file can also be dragged: onto the **channel rack** or the **playlist** it
 is added to the project at once (on the playlist its clips start on the track and at the bar under
 the pointer), and the project keeps its tempo; onto the **piano roll** its notes go into the pattern
 shown, for the channel shown, the file's start on the snap line at or before the pointer. A file
 that splits into more than one import part (by default one part per MIDI channel for a format 0
-file, one per track for the other formats) opens the dialog set to Into pattern and to that place,
+file, one per track for the other formats), or into one part that plays on more than one MIDI
+channel, opens the dialog set to Into pattern and to that place,
 to choose one or all. While it is open it keeps to the pattern and the channel it was dropped on,
 wherever they are moved in their lists; deleting either of them, an undo or a redo closes the dialog.
 
@@ -192,6 +197,7 @@ A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.
 | Include master | on, off | With Mixer tracks, also write the full mix (normally `00 Master.wav`). Master effects applies to that file alone in this mode |
 | Sample rate | 44.1, 48, 88.2, 96 kHz | MP3: 44.1 or 48 kHz |
 | Bit depth | 16 bit, 24 bit, 32 bit float | FLAC: 16 or 24. MP3 and OGG show **Bitrate** instead: 128, 160, 192, 256 or 320 kbit/s |
+| Channels | Stereo, Mono, Left only, Right only | WAV only. Mono mixes both sides into one channel; Left only and Right only keep one side. A one-channel file is half the size. Applies to each file of a split export, before Normalise and Dither. A split export writes the same files as in stereo, so a track whose sound is all on the other side gets a silent file |
 | Dither | on, off | A trace of noise that hides the rounding to 16 bits |
 | Tail | Cut at the end, Ring out, Wrap to the start | What happens to sound past the last bar. Wrap mixes it into the start for a seamless loop |
 | Longest tail | 1, 2, 4, 8, 16 s | A ringing tail ends at silence, or after this long |

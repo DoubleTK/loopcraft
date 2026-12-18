@@ -4,14 +4,14 @@
 //! background: the dialog closes, and the render strip (`jobs.rs`) shows the export from there.
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
-use loopcraft_engine::package::{Format, Range, RenderOptions, Split, Tail};
+use loopcraft_engine::package::{Channels, Format, Range, RenderOptions, Split, Tail};
 use serde_json::json;
 
 use crate::theme as t;
 use crate::widgets;
 use crate::{FileDialog, LoopcraftApp};
 
-const SIZE: egui::Vec2 = vec2(500.0, 436.0 + 3.0 * ROW);
+const SIZE: egui::Vec2 = vec2(500.0, 436.0 + 4.0 * ROW);
 const PAD: f32 = 12.0;
 const ROW: f32 = 30.0;
 const LABEL_W: f32 = 112.0;
@@ -126,9 +126,12 @@ impl Rows {
         let pitch = (rect.width() + 4.0) / choices.len() as f32;
         for (n, (choice, id, name)) in choices.iter().enumerate() {
             let at = Rect::from_min_size(rect.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, rect.height()));
-            if widgets::text_button(app, ui, &format!("{}.{key}.{id}", self.prefix), at, name, choice == value, hint) {
+            let id = format!("{}.{key}.{id}", self.prefix);
+            if widgets::text_button(app, ui, &id, at, name, choice == value, hint) {
                 *value = *choice;
             }
+            // A screen reader hears which choice is lit, as the eye sees it.
+            widgets::access(app, ui, egui::Id::unique(&id), |node| node.set_selected(choice == value));
         }
     }
 
@@ -153,9 +156,10 @@ fn estimate(app: &LoopcraftApp, o: &RenderOptions) -> Result<String, &'static st
         return Ok(length);
     }
     let rings = o.tail_mode == Tail::Leave && o.tail > 0.0;
-    // An MP3 or Ogg Vorbis file is its bitrate (kilobits, so 125 bytes, a second); the others two channels of samples.
+    // An MP3 or Ogg Vorbis file is its bitrate (kilobits, so 125 bytes, a second); the others their channels of samples.
+    let channels = if o.format == Format::Wav && o.channels != Channels::Stereo { 1.0 } else { 2.0 };
     let rate =
-        if matches!(o.format, Format::Mp3 | Format::Ogg) { f64::from(o.bitrate) * 125.0 } else { f64::from(o.sample_rate) * 2.0 * f64::from(o.bits / 8) };
+        if matches!(o.format, Format::Mp3 | Format::Ogg) { f64::from(o.bitrate) * 125.0 } else { f64::from(o.sample_rate) * channels * f64::from(o.bits / 8) };
     let megabytes = (seconds + if rings { f64::from(o.tail) } else { 0.0 }) * rate / 1e6;
     // A tail ends when it is silent, and lossless packing depends on the music: both only shrink the file.
     Ok(format!(
@@ -237,6 +241,21 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, o: &mut RenderOptions) -> bool {
         let depths = depths.get(..if o.format == Format::Flac { 2 } else { 3 }).unwrap_or_default();
         rows.pick(app, u, "bits", "Bit depth", &mut o.bits, depths, "16 bit for release; 24 bit or float to work on further");
     }
+    let layouts = [
+        (Channels::Stereo, "stereo", "Stereo"),
+        (Channels::Mono, "mono", "Mono"),
+        (Channels::Left, "left", "Left only"),
+        (Channels::Right, "right", "Right only"),
+    ];
+    rows.pick(
+        app,
+        when(o.format == Format::Wav),
+        "channels",
+        "Channels",
+        &mut o.channels,
+        &layouts,
+        "WAV: both sides, the two mixed into one channel, or one side alone",
+    );
     // Dither is for 16 bits only: at other depths its light is out, and the choice kept.
     let dithers = audio && !lossy && o.bits == 16;
     let mut dither = o.dither && dithers;
@@ -336,6 +355,13 @@ mod tests {
         assert_eq!((options.format, options.split, options.sample_rate), (Format::Wav, Split::Channels, 8000), "another item keeps what was set");
         assert!(asked.borrow().is_empty() && !open(&mut app, "file.exportZip"));
         assert_eq!(estimate(&app, &options).unwrap(), "Length 0:01.8, 0.1 MB per file");
+        // A WAV file of one channel is half the size; other formats stay stereo.
+        let big = RenderOptions { sample_rate: 96000, bits: 32, ..options };
+        let sized = |format, channels| estimate(&app, &RenderOptions { format, channels, ..big }).unwrap();
+        assert_eq!(
+            [sized(Format::Wav, Channels::Stereo), sized(Format::Wav, Channels::Left), sized(Format::Flac, Channels::Mono)],
+            ["Length 0:01.8, 1.4 MB per file", "Length 0:01.8, 0.7 MB per file", "Length 0:01.8, up to 1.4 MB per file"]
+        );
         assert!(
             estimate(&app, &RenderOptions { mode: Range::Loop, ..options }).is_err()
                 && estimate(&app, &RenderOptions { mode: Range::Song, ..options }).is_err()
@@ -388,6 +414,41 @@ mod tests {
         rig.click("export.masterFx");
         rig.click("export.insertFx");
         assert_eq!(effects(&rig), Some((true, false)));
+    }
+
+    #[test]
+    fn wav_channels_are_picked_in_the_dialog_and_out_of_reach_for_other_formats() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        let channels = |rig: &crate::rig::Rig| rig.app().session.view.export.map(|o| o.channels);
+        rig.h.state_mut().invoke("file.export");
+        rig.frames(2);
+        assert_eq!(channels(&rig), Some(Channels::Stereo));
+        rig.click("export.channels.right");
+        assert_eq!(channels(&rig), Some(Channels::Right));
+        rig.click("export.format.flac");
+        rig.click("export.channels.mono");
+        assert_eq!(channels(&rig), Some(Channels::Right), "kept, and out of reach");
+        rig.click("export.format.wav");
+        rig.click("export.channels.mono");
+        assert_eq!(channels(&rig), Some(Channels::Mono));
+    }
+
+    #[test]
+    fn a_screen_reader_hears_which_wav_layout_is_selected() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.h.state_mut().invoke("file.export");
+        rig.frames(2);
+        let selected = |rig: &crate::rig::Rig| {
+            ["Stereo", "Mono", "Left only", "Right only"].map(|label| rig.h.get_by_role_and_label(Role::Button, label).accesskit_node().is_selected())
+        };
+        assert_eq!(selected(&rig), [Some(true), Some(false), Some(false), Some(false)]);
+        rig.h.get_by_role_and_label(Role::Button, "Right only").click_accesskit();
+        rig.frames(4);
+        assert_eq!(rig.app().session.view.export.map(|o| o.channels), Some(Channels::Right));
+        assert_eq!(selected(&rig), [Some(false), Some(false), Some(false), Some(true)]);
     }
 
     #[test]
