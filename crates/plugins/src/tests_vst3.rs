@@ -621,6 +621,21 @@ fn a_copy_that_goes_lets_its_processor_go_before_its_component() {
 }
 
 #[test]
+fn the_last_copy_to_go_lets_its_plugin_go_before_its_bundle() {
+    let _noting = NOTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    RELEASED.lock().unwrap().clear();
+    let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory { noted: true }).to_com_ptr().unwrap();
+    let module = Module::with_factory(factory, Path::new("last.vst3"), None).unwrap();
+    remember(&module);
+    let split = load(Path::new("last.vst3"), &hex(&SPLIT.map(|b| b as std::ffi::c_char)), &[], 48000.0, 512).unwrap();
+    // The copy holds the bundle on its own now.
+    drop(module);
+    assert!(RELEASED.lock().unwrap().is_empty());
+    drop(split);
+    assert_eq!(*RELEASED.lock().unwrap(), ["processor", "component", "factory"]);
+}
+
+#[test]
 fn class_id_bytes_with_the_high_bit_set_read_as_themselves() {
     let cid: TUID = [0xFF, 0x80, 0x7F, 0, 1, 0xFE, 0xAB, 0xCD, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x81_u8].map(|b| b as std::ffi::c_char);
     assert_eq!(hex(&cid), "FF807F0001FEABCD1020304050607081");

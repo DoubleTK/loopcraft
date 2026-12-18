@@ -814,9 +814,8 @@ pub(crate) struct Editor {
 /// One copy of a plugin, set up to play at one rate.
 ///
 /// Its fields are let go in the order they are declared: the processor before the component it
-/// is part of, as VST3 wants.
+/// is part of, as VST3 wants, and its bundle last.
 pub struct Instance {
-    module: Arc<Module>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
@@ -840,6 +839,9 @@ pub struct Instance {
     /// each had then.
     params: Vec<Param>,
     values: Vec<ParamValue>,
+    /// Last: the bundle's exit and the closing of its library must come after everything it made
+    /// is released.
+    module: Arc<Module>,
 }
 
 /// The most parameters read of one plugin.
