@@ -53,7 +53,9 @@ Click a key at the left to hear it.
 
 ## Selection and clipboard
 
-Drag with the Select tool or hold <kbd>Ctrl</kbd> and drag to replace the selection with the notes inside the box.
+With the Select tool, drag from empty grid space to replace the selection with the notes inside the box.
+Dragging a note's body moves it. Dragging its right edge resizes it.
+You can also hold <kbd>Ctrl</kbd> and drag to draw a replacement selection box.
 Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag another box to add its notes to the selection.
 
 With notes selected:
