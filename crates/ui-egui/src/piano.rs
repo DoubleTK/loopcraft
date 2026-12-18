@@ -1286,7 +1286,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if took {
         app.piano.held.keep(&now);
     }
-    let notes: &Vec<Note> = if took { now.patterns.get(pattern).and_then(|pat| pat.notes.get(&ch.id)).unwrap_or(&no_notes) } else { notes };
+    // Pointer gestures use the notes left by both the grid's keyboard edits and the sweep.
+    let notes = channel_notes(&now, pattern, ch.id).unwrap_or(&no_notes);
     let note_at = |pos: Pos2| notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(pos));
     // Whether a slice at `tick` cuts `n` in two (a note that ends or starts there keeps its length).
     let cuts = |tick: u32, n: &Note| n.start < tick && tick < n.start.saturating_add(n.len);
@@ -2964,6 +2965,28 @@ mod tests {
         release(&mut h, path[1], modifiers);
         assert!(h.state_mut().note_tool("note.transpose", json!({"semitones": 1})));
         assert_eq!(notes(&h), [(96, 48, 72), (192, 48, 73)]);
+    }
+
+    #[test]
+    fn a_band_released_after_keyboard_deletion_leaves_surviving_notes_unselected() {
+        let mut h = harness();
+        for start in [0, 96, 192, 288, 384] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": 72, "len": 48}));
+        }
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![0];
+        let path = [cell(&h, 180.0, 79), cell(&h, 250.0, 70)];
+        hold_through(&mut h, &path, Modifiers::COMMAND | Modifiers::SHIFT);
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("piano.grid")));
+        h.run_steps(1);
+        assert_eq!(h.state().piano.selected, [0, 2]);
+
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.key_down(Key::Delete);
+        h.run_steps(1);
+        release(&mut h, path[1], Modifiers::NONE);
+        assert_eq!(notes(&h), [(96, 48, 72), (288, 48, 72), (384, 48, 72)]);
+        assert!(h.state().piano.selected.is_empty());
     }
 
     #[test]
