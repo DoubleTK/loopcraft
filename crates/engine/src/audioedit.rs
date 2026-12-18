@@ -108,6 +108,14 @@ pub const COMMANDS: &[Command] = &[
         "a new Slicer channel, in Markers mode, on a new file of the sample as the editor plays it (its edits, under its gain envelope) with the editor's markers written in: a slice starts at each marker; the edits stay in the editor",
         markers_to_slicer,
     ),
+    cmd(
+        "audio.toPlaylist",
+        "Send to playlist",
+        "",
+        "",
+        "channel?, pad?, from?, to? (frames: the selection, else the whole sample), tick? (the song position), track? (the first one with no clips): a new sampler channel and an audio clip of it, on a new file of that audio as the editor plays it (its edits, under its gain envelope); the edits stay in the editor",
+        to_playlist,
+    ),
     no_history(cmd(
         "audio.measure",
         "Measure audio",
@@ -389,6 +397,12 @@ fn audio(s: &Session, i: usize, pad: usize) -> Result<Arc<AudioBuffer>> {
     s.sample(file).cloned().ok_or_else(|| Error::NotFound(format!("channel {i} has no sample loaded")))
 }
 
+/// [`audio`] as it is heard: under the editor's gain envelope, when it is open on it. What applying would write.
+fn heard(s: &Session, i: usize, pad: usize, buf: Arc<AudioBuffer>) -> Arc<AudioBuffer> {
+    let points = &s.view.audio_editor.envelope;
+    if shown(s, i, pad) && !points.is_empty() { Arc::new(edit::envelope(&buf, points)) } else { buf }
+}
+
 /// A chain of edits for pad `pad` of channel `i`, starting from its file.
 fn new_work(s: &Session, i: usize, pad: usize) -> Result<Work> {
     let channel = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?;
@@ -516,12 +530,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"playing": false}));
     }
     let (i, pad) = target(s, p)?;
-    let mut buf = audio(s, i, pad)?;
-    // What is heard is what applying would write: under the gain envelope.
-    let points = &s.view.audio_editor.envelope;
-    if shown(s, i, pad) && !points.is_empty() {
-        buf = Arc::new(edit::envelope(&buf, points));
-    }
+    let buf = heard(s, i, pad, audio(s, i, pad)?);
     let frames = buf.frames();
     let (from, to) = range(s, p, i, pad, frames);
     let to = if to == from { frames } else { to };
@@ -967,17 +976,17 @@ pub(crate) fn float_wav_bytes(frames: usize, channels: usize, cues: usize) -> u6
 /// Why a float WAV of `frames` frames of `channels` channels with `cues` cue points could not be
 /// loaded again, if it could not: more frames than the decoder takes, or more bytes than a sample
 /// file may have.
-pub(crate) fn slices_file_unfit(frames: usize, channels: usize, cues: usize) -> Option<String> {
+pub(crate) fn float_wav_unfit(frames: usize, channels: usize, cues: usize) -> Option<String> {
     let advice = "make the sample shorter, mono or of a lower rate first";
     if frames > loopcraft_audiofile::MAX_FRAMES {
         return Some(format!(
-            "the slices file would hold {frames} frames, more than the {} a sample can have to load again: {advice}",
+            "the WAV file would hold {frames} frames, more than the {} a sample can have to load again: {advice}",
             loopcraft_audiofile::MAX_FRAMES
         ));
     }
     let (bytes, mb) = (float_wav_bytes(frames, channels, cues), |n: u64| n.div_ceil(1 << 20));
     (bytes > crate::MAX_FILE_BYTES)
-        .then(|| format!("the slices file would be {} MB, more than the {} MB a sample can be to load again: {advice}", mb(bytes), mb(crate::MAX_FILE_BYTES)))
+        .then(|| format!("the WAV file would be {} MB, more than the {} MB a sample can be to load again: {advice}", mb(bytes), mb(crate::MAX_FILE_BYTES)))
 }
 
 /// A Slicer on the editor's sample, cut at its markers. The sample as it is heard in the editor
@@ -1000,7 +1009,7 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("a Slicer plays {} slices at most: keep {most} markers inside the sample, not {}", most + 1, markers.len())));
     }
     // A file that cannot be loaded again would leave the saved Slicer silent: nothing is made.
-    if let Some(why) = slices_file_unfit(frames, heard.channels.len(), markers.len()) {
+    if let Some(why) = float_wav_unfit(frames, heard.channels.len(), markers.len()) {
         return Err(Error::BadParam(why));
     }
     let audio = edit::envelope(&heard, &editor.envelope);
@@ -1017,6 +1026,41 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
         s.edit().add_channel(Channel { name: format!("{stem} slices"), plugin, group, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
     s.channel = channel;
     Ok(json!({"channel": channel, "slices": slices, "path": path}))
+}
+
+/// The selection (else the whole sample) as the editor plays it, written as a new file and placed
+/// as a take (`record.import`): a sampler channel of its own and an audio clip
+/// at the song position. The edits stay in the editor, and the channel it is open on keeps its file.
+fn to_playlist(s: &mut Session, p: &Value) -> Result<Value> {
+    let (i, pad) = target(s, p)?;
+    let buf = audio(s, i, pad)?;
+    let frames = buf.frames();
+    let (from, to) = range(s, p, i, pad, frames);
+    if from == to {
+        return Err(Error::BadParam("there is no audio in that range".into()));
+    }
+    if let Some(why) = float_wav_unfit(to - from, buf.channels.len(), 0) {
+        return Err(Error::BadParam(why));
+    }
+    // Refused before anything is written: a full rack leaves no file behind.
+    crate::commands::room_in_rack(s, 1)?;
+    let stem = edit_stem(file_at(s, i, pad).unwrap_or("")).to_string();
+    let heard = heard(s, i, pad, buf);
+    let out = if (from, to) == (0, frames) { Arc::unwrap_or_clone(heard) } else { edit::cut(&heard, from, to) };
+    let path = s.keep_marked_wav(&out, &[], WavFormat::Float32, |n| format!("{stem} clip {n}.wav"))?;
+    let bank = s.bank();
+    s.add_sample(&path, out);
+    let mut take = json!({"path": path, "tick": tick(p, "tick").unwrap_or_else(|| crate::arrange::playhead(s))});
+    if let Some(track) = p.get("track") {
+        take["track"] = track.clone();
+    }
+    // A take turned away (a track locked to patterns) leaves no file behind either.
+    let mut placed = crate::bounce::sub(s, "record.import", &take).inspect_err(|_| {
+        s.bank = bank;
+        let _ = std::fs::remove_file(&path);
+    })?;
+    (placed["from"], placed["to"], placed["frames"]) = (json!(from), json!(to), json!(to - from));
+    Ok(placed)
 }
 
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
