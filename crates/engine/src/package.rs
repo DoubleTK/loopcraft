@@ -3,6 +3,7 @@
 //! sampler sample under `samples/`, with the sample paths in the packaged project pointing at
 //! those entries, so it opens on a machine that has none of the original files.
 
+use std::io::Read;
 use std::path::Path;
 
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
@@ -27,14 +28,16 @@ pub const COMMANDS: &[Command] = &[
     cmd("file.exportFlac", "FLAC file…", "File/Export/FLAC file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Flac, Split::Single)),
     cmd("file.exportMp3", "MP3 file…", "File/Export/MP3 file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Mp3, Split::Single)),
     cmd("file.exportOgg", "OGG file…", "File/Export/OGG file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Ogg, Split::Single)),
-    cmd("file.exportZip", "Zipped loop package…", "File/Export/Zipped loop package…", "", "path", export_zip),
-    no_history(cmd("file.openZip", "Open zipped loop package…", "File/Open zipped loop package…", "", "path", open_zip)),
+    cmd("file.exportZip", "Zipped loop package…", "File/Export/Zipped loop package…", "", "path", |s, p| export_zip(s, p, MAX_PACKAGE_BYTES)),
+    no_history(cmd("file.openZip", "Open zipped loop package…", "File/Open zipped loop package…", "", "path", |s, p| open_zip(s, p, MAX_PACKAGE_BYTES))),
 ];
 
 /// The project inside a package (`project.` + [`crate::PROJECT_EXTENSION`]).
 const PROJECT_ENTRY: &str = "project.loopproj";
 /// Where a package keeps its samples. Only entries below it are ever unpacked.
 const SAMPLES: &str = "samples/";
+// A stored entry can take as much memory as the package while its checksum is checked.
+const MAX_PACKAGE_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -413,7 +416,7 @@ fn samplers(project: &mut Project) -> impl Iterator<Item = &mut String> {
     project.plugins_mut().flat_map(Plugin::files_mut)
 }
 
-fn export_zip(s: &mut Session, p: &Value) -> Result<Value> {
+fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let mut path = path_of(p)?.to_string();
     if Path::new(&path).extension().is_none() {
         path += ".zip";
@@ -470,34 +473,52 @@ fn export_zip(s: &mut Session, p: &Value) -> Result<Value> {
         *json = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
     }
     let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     // Atomic: a failed export never truncates an existing package.
     craft_atomic::atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(json!({"path": path, "samples": entries.len() - 1, "bytes": bytes.len(), "warnings": warnings}))
 }
 
-fn open_zip(s: &mut Session, p: &Value) -> Result<Value> {
+fn check_package_size(size: u64, limit: u64) -> std::io::Result<()> {
+    if size > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("package exceeds {limit} bytes")));
+    }
+    Ok(())
+}
+
+fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file"));
+    }
+    check_package_size(meta.len(), limit)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // Bound the read even if the file grows after the metadata check.
+    std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    check_package_size(bytes.len() as u64, limit)?;
+    Ok(bytes)
+}
+
+fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
-    let bytes = crate::read_file(path).map_err(|e| io(&e))?;
-    // The reader rejects archives with entry names that are not plain relative paths.
-    let entries = zip::read(&bytes).map_err(|e| io(&e))?;
-    let json = entries
-        .iter()
-        .find(|(name, _)| name == PROJECT_ENTRY)
-        .ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?
-        .1
-        .clone();
+    let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
+    let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
+    let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
     let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
+    drop(json);
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
     let folder = Path::new(path).with_file_name(format!("{stem}_unpacked"));
     let mut unpacked = 0;
-    for (name, data) in entries.iter().filter(|(name, _)| name.starts_with(SAMPLES)) {
-        // Nothing but samples the project uses is written, and only below `folder`.
-        let target = folder.join(name);
-        let mut users = samplers(&mut project).filter(|sample| *sample == name).peekable();
+    let names: Vec<String> = archive.names().iter().filter(|name| name.starts_with(SAMPLES)).cloned().collect();
+    for name in names {
+        // Only unpack samples the project uses.
+        let target = folder.join(&name);
+        let mut users = samplers(&mut project).filter(|sample| **sample == name).peekable();
         if users.peek().is_none() {
             continue;
         }
+        let data = archive.read(&name).map_err(|e| io(&e))?.unwrap_or_default();
         target
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -506,6 +527,8 @@ fn open_zip(s: &mut Session, p: &Value) -> Result<Value> {
         users.for_each(|sample| *sample = target.to_string_lossy().into_owned());
         unpacked += 1;
     }
+    drop(archive);
+    drop(bytes);
     // Save asks for a place: the package itself is not a project file to overwrite.
     let warnings = s.replace_project(project, None);
     Ok(json!({"folder": folder.to_string_lossy(), "samples": unpacked, "warnings": warnings}))
@@ -686,6 +709,53 @@ mod tests {
     }
 
     #[test]
+    fn export_and_open_share_the_inclusive_package_size_limit() {
+        let dir = temp("package-size");
+        let path = dir.join("sample.zip");
+        let params = json!({"path": path});
+        let mut s = Session::default();
+        s.add_sample("tone", tone(220.0));
+        sampler(&mut s, "tone", 0);
+        run(&mut s, "file.exportZip", params.clone());
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        assert_eq!(export_zip(&mut s, &params, size).unwrap()["bytes"], size);
+        let mut opened = Session::default();
+        assert_eq!(open_zip(&mut opened, &params, size).unwrap()["samples"], 1);
+        assert!(open_zip(&mut opened, &params, size - 1).unwrap_err().to_string().contains("exceeds"));
+
+        std::fs::write(&path, b"previous destination").unwrap();
+        assert!(export_zip(&mut s, &params, size - 1).unwrap_err().to_string().contains("exceeds"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous destination");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_later_and_unused_entries_preserve_unpacked_files() {
+        let dir = temp("unpack-checksums");
+        let folder = dir.join("song_unpacked/samples");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("first.wav"), b"previous unpack").unwrap();
+        let path = dir.join("song.zip");
+        for used in [true, false] {
+            let mut project = Project::default();
+            for name in ["samples/first.wav", "samples/last.wav"].into_iter().take(if used { 2 } else { 1 }) {
+                project.add_channel(Channel { plugin: Plugin { sample: name.into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
+            }
+            let json = serde_json::to_vec(&project).unwrap();
+            let mut bytes =
+                zip::write(&[(PROJECT_ENTRY, json.as_slice()), ("samples/first.wav", b"new sample"), ("samples/last.wav", b"last payload")]).unwrap();
+            let at = bytes.windows(12).position(|w| w == b"last payload").unwrap();
+            bytes[at] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(Session::default().execute("file.openZip", &json!({"path": path})).is_err());
+            assert_eq!(std::fs::read(folder.join("first.wav")).unwrap(), b"previous unpack");
+            assert!(!folder.join("last.wav").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn malformed_and_hostile_packages_are_errors_and_write_nothing() {
         let dir = temp("hostile").join("inner");
         std::fs::create_dir_all(&dir).unwrap();
@@ -705,7 +775,12 @@ mod tests {
         let at = corrupt.windows(4).position(|w| w == b"RIFF").unwrap();
         corrupt[at + 60] ^= 1;
         let absolute = dir.join("evil.wav");
+        // A sample that deflates a thousandfold: refused, never expanded in memory.
+        let mut bomb = zip::CraftZipWriter::new();
+        bomb.add(PROJECT_ENTRY, &project("samples/a.wav"), zip::Compression::Stored).unwrap();
+        bomb.add("samples/a.wav", &vec![0u8; 16 << 20], zip::Compression::Deflated).unwrap();
         let cases = [
+            ("compressed", bomb.finish().unwrap()),
             ("garbage", vec![0x42; 5000]),
             ("empty", Vec::new()),
             ("truncated", good[..good.len() / 2].to_vec()),

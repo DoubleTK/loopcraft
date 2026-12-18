@@ -43,46 +43,79 @@ fn is_safe(name: &str) -> bool {
     !name.contains(['\\', ':']) && !name.chars().any(char::is_control) && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// Reads the entries of a ZIP file as `(name, bytes)`, the bytes borrowed from `bytes`. Folder
-/// entries are skipped. Compressed or encrypted entries, unsafe names, bad checksums and anything
-/// pointing outside the file are errors.
-pub fn read(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    let limits = craft_zip::Limits { max_entries: 65_535, max_total_bytes: u64::MAX };
-    let mut archive = CraftZipArchive::open(bytes, limits).map_err(|e| Error::Zip(e.to_string()))?;
-
-    // Collect names first (two passes: validate, then read).
-    let names: Vec<String> = archive
-        .names()
-        .filter_map(|name| {
-            if name.ends_with('/') {
-                None
-            } else if !is_safe(&name) {
-                Some(Err(Error::Zip(format!("cannot read the ZIP file: the entry name '{name}' is not a safe relative path"))))
-            } else {
-                Some(Ok(name.into_owned()))
-            }
-        })
-        .collect::<Result<Vec<String>, Error>>()?;
-
-    let mut entries = Vec::new();
-    for name in names {
-        // Read the full entry content. Stored entries have no compression, so declared == actual size.
-        let data = archive.read(&name, u64::MAX).map_err(|e| Error::Zip(e.to_string()))?;
-        if let Some(data) = data {
-            entries.push((name, data));
-        }
-    }
-    Ok(entries)
+/// Opens `bytes` as an archive whose entries together may expand to no more than the archive
+/// itself: stored entries never take more room than the file, so anything beyond is a lie.
+fn archive(bytes: &[u8]) -> Result<CraftZipArchive<'_>, Error> {
+    let limits = craft_zip::Limits { max_entries: 65_535, max_total_bytes: bytes.len() as u64 };
+    CraftZipArchive::open(bytes, limits).map_err(|e| Error::Zip(e.to_string()))
 }
 
-/// Returns an iterator over entry names in a ZIP archive. Folder entries (ending with `/`) are skipped.
+/// An opened ZIP file whose entries are read one at a time, so a caller holds no more than one
+/// expanded entry besides the archive. Every name is checked when it is opened.
+pub struct Reader<'a> {
+    archive: CraftZipArchive<'a>,
+    names: Vec<String>,
+    size: u64,
+}
+
+/// Opens a ZIP file for [`Reader::read`]. Unsafe names and compressed entries anywhere in it make
+/// the whole archive an error.
+pub fn open(bytes: &[u8]) -> Result<Reader<'_>, Error> {
+    let mut archive = archive(bytes)?;
+    if archive.has_duplicate_names() {
+        return Err(Error::Zip("cannot read the ZIP file: duplicate entry names".into()));
+    }
+    let mut names: Vec<String> = archive.names().map(|name| name.into_owned()).collect();
+    if names.len() != archive.len() {
+        return Err(Error::Zip("cannot read the ZIP file: invalid entry name".into()));
+    }
+    for name in &names {
+        if !is_safe(name.strip_suffix('/').unwrap_or(name)) {
+            return Err(Error::Zip(format!("cannot read the ZIP file: the entry name '{name}' is not a safe relative path")));
+        }
+        if archive.is_stored(name) != Some(true) {
+            return Err(Error::Zip(format!("cannot read the ZIP file: the entry '{name}' is compressed")));
+        }
+    }
+    names.retain(|name| !name.ends_with('/'));
+    Ok(Reader { archive, names, size: bytes.len() as u64 })
+}
+
+/// Checks every file's checksum and combined size before a caller starts extracting files.
+pub fn open_validated(bytes: &[u8]) -> Result<Reader<'_>, Error> {
+    let reader = open(bytes)?;
+    // A clone shares the immutable archive but counts this pass against its own budget.
+    let mut check = reader.archive.clone();
+    for name in reader.names() {
+        check.read(name, reader.size).map_err(|e| Error::Zip(e.to_string()))?;
+    }
+    Ok(reader)
+}
+
+impl Reader<'_> {
+    /// The names of the entries, folders left out, in archive order.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The bytes of the entry called `name`, or `None` when there is none. Bad checksums, and an
+    /// entry or the entries read so far together growing past the archive's size, are errors.
+    pub fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.archive.read(name, self.size).map_err(|e| Error::Zip(e.to_string()))
+    }
+}
+
+/// Reads the entries of a ZIP file as `(name, bytes)`. Folder entries are skipped. Compressed or
+/// encrypted entries, unsafe names, bad checksums and anything pointing outside the file are errors.
+pub fn read(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let mut reader = open(bytes)?;
+    let names = std::mem::take(&mut reader.names);
+    names.into_iter().filter_map(|name| reader.read(&name).map(|data| data.map(|data| (name, data))).transpose()).collect()
+}
+
+/// Returns the entry names in a ZIP archive. Folder entries (ending with `/`) are skipped.
 pub fn entry_names(bytes: &[u8]) -> Result<Vec<String>, Error> {
-    let limits = craft_zip::Limits { max_entries: 65_535, max_total_bytes: u64::MAX };
-    let archive = CraftZipArchive::open(bytes, limits).map_err(|e| Error::Zip(e.to_string()))?;
-
-    let names: Vec<String> = archive.names().filter_map(|name| if name.ends_with('/') { None } else { Some(name.into_owned()) }).collect();
-
-    Ok(names)
+    Ok(archive(bytes)?.names().filter(|name| !name.ends_with('/')).map(|name| name.into_owned()).collect())
 }
 
 #[cfg(test)]
@@ -152,6 +185,45 @@ mod tests {
             bad[at] ^= 0xFF;
             let _ = read(&bad);
         }
+    }
+
+    #[test]
+    fn compressed_entries_are_rejected_not_expanded() {
+        // 16 MiB of zeros deflate to a few KiB: a small file that would expand a thousandfold.
+        let mut writer = CraftZipWriter::new();
+        writer.add("project.loopproj", b"{}", Compression::Stored).unwrap();
+        writer.add("samples/bomb.wav", &vec![0u8; 16 << 20], Compression::Deflated).unwrap();
+        let bomb = writer.finish().unwrap();
+        assert!(bomb.len() < 1 << 20);
+        let Err(Error::Zip(message)) = open(&bomb) else { panic!("a compressed entry was accepted") };
+        assert!(message.contains("samples/bomb.wav") && message.contains("compressed"), "{message}");
+        assert!(read(&bomb).is_err());
+    }
+
+    #[test]
+    fn compressed_directory_is_rejected_at_open() {
+        let mut writer = CraftZipWriter::new();
+        writer.add("samples/", b"", Compression::Deflated).unwrap();
+        assert!(matches!(open(&writer.finish().unwrap()), Err(Error::Zip(message)) if message.contains("compressed")));
+    }
+
+    #[test]
+    fn a_reader_reads_one_entry_at_a_time() {
+        let zip = sample();
+        let mut reader = open(&zip).unwrap();
+        assert_eq!(reader.names(), ["project.loopproj", "samples/kick drum \u{e9}.wav", "samples/empty.wav"]);
+        assert_eq!(reader.read("samples/kick drum \u{e9}.wav").unwrap(), Some(vec![1, 2, 3, 250]));
+        assert_eq!(reader.read("missing.wav").unwrap(), None);
+        assert_eq!(reader.read("project.loopproj").unwrap(), Some(b"{}".to_vec()));
+    }
+
+    #[test]
+    fn reads_never_add_up_to_more_than_the_archive() {
+        // Each read is charged; reading one entry again and again soon passes the archive's size.
+        let zip = write(&[("a.wav", vec![7u8; 4096])]).unwrap();
+        let mut reader = open(&zip).unwrap();
+        assert!(reader.read("a.wav").unwrap().is_some());
+        assert!(reader.read("a.wav").is_err());
     }
 
     #[test]
