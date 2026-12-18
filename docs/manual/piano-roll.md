@@ -45,6 +45,9 @@ Click a key at the left to hear it.
 
 ## Selection and clipboard
 
+Drag with the Select tool or hold <kbd>Ctrl</kbd> and drag to replace the selection with the notes inside the box.
+Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag another box to add its notes to the selection.
+
 With notes selected:
 
 - <kbd>Shift</kbd>+<kbd>Up</kbd> / <kbd>Down</kbd> moves them a semitone,
