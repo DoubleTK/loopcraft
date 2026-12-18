@@ -78,6 +78,8 @@ matches in the project, the plugins and your folders. <kbd>Esc</kbd> or the cros
 | A sound, a pattern or an automation clip | A playlist track's header (its name or anywhere else on it) | The same, on that track at the playhead (in pattern mode, at the start of the song) |
 | An instrument | The rack | A new channel |
 | An effect | A mixer strip | The effect in that track's next free slot |
+| An effect | A linked playlist track's header | The effect in the linked mixer insert's next free slot |
+| An effect | An unlinked track header or the playlist grid | The project stays unchanged |
 | A MIDI file | The rack or the playlist grid | A channel for each of its tracks, with their patterns and clips (the project keeps its tempo) |
 | A MIDI file | The piano roll's grid | Its notes for the channel shown, in the pattern shown, from the snap line at or before the pointer; a file of more than one import part asks which |
 | A pattern (PROJECT tab) | The piano roll's grid | Its notes for the channel shown, pasted into the pattern shown with its start on the snap line at or before the pointer (a pattern with none for that channel cannot be dropped) |
