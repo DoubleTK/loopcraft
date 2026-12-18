@@ -67,23 +67,56 @@ pub fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<AudioBuffer, Error> {
 
 /// [`decode`] with a frame limit of `max_frames`.
 fn decode_capped(bytes: &[u8], ext: Option<&str>, max_frames: usize) -> Result<AudioBuffer, Error> {
-    // The decoder counts samples over all channels: bound its allocation at `max_frames` of stereo,
-    // so an oversized file is refused before it is fully decoded.
-    let mut options = craft_audio::DecodeOptions::default();
-    options.max_samples = (max_frames as u64).saturating_mul(2);
-    let (_info, craft_buf) = craft_audio::decode_with(bytes, ext, &options)?;
-
-    let frame_count = craft_buf.frames();
-    if frame_count > max_frames {
-        return Err(Error::TooLarge(format!("{} frames exceeds limit of {}", frame_count, max_frames)));
+    let mut decoder = craft_audio::Decoder::from_bytes(bytes, ext, &craft_audio::DecodeOptions::default())?;
+    if decoder.length_known() {
+        let info = decoder.info();
+        check_decode_size(info.frames, u64::from(info.channels), max_frames)?;
     }
-    if frame_count == 0 || craft_buf.sample_rate == 0 {
+
+    let mut channels = Vec::new();
+    while let Some(block) = decoder.next_block()? {
+        append_block(&mut channels, block, max_frames)?;
+    }
+    let sample_rate = decoder.info().sample_rate;
+    if channels.first().is_none_or(Vec::is_empty) || sample_rate == 0 {
         return Err(Error::Empty);
     }
-
-    // Both buffers are a sample rate and planar channels: move the samples, never copy them.
-    let CraftAudioBuffer { sample_rate, channels } = craft_buf;
     Ok(AudioBuffer { sample_rate, channels })
+}
+
+fn check_decode_size(frames: u64, channels: u64, max_frames: usize) -> Result<(), Error> {
+    if frames > max_frames as u64 {
+        return Err(Error::TooLarge(format!("{frames} frames exceeds limit of {max_frames}")));
+    }
+    if frames.saturating_mul(channels) > craft_audio::DEFAULT_MAX_SAMPLES {
+        return Err(Error::TooLarge("decoded audio exceeds the sample limit".into()));
+    }
+    Ok(())
+}
+
+fn append_block(channels: &mut Vec<Vec<f32>>, block: CraftAudioBuffer, max_frames: usize) -> Result<(), Error> {
+    let block_frames = block.frames();
+    let frames = channels.first().map_or(0, Vec::len).saturating_add(block_frames);
+    let channel_count = if channels.is_empty() { block.channels.len() } else { channels.len() };
+    check_decode_size(frames as u64, channel_count as u64, max_frames)?;
+    if block.channels.iter().any(|ch| ch.len() != block_frames) {
+        return Err(Error::Malformed("decoded channels have different lengths".into()));
+    }
+    if channels.is_empty() {
+        *channels = block.channels;
+    } else {
+        // Match the decoder's concealment of a packet whose channel count changes.
+        let conceal = block.channels.len() != channel_count;
+        for (i, dst) in channels.iter_mut().enumerate() {
+            dst.try_reserve(block_frames).map_err(|_| Error::TooLarge("cannot allocate decoded audio".into()))?;
+            if conceal {
+                dst.resize(frames, 0.0);
+            } else {
+                dst.extend_from_slice(&block.channels[i]);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -282,11 +315,40 @@ mod tests {
     fn audio_over_the_frame_limit_is_too_large() {
         let stereo = encode_wav(&tone(), WavFormat::Pcm16);
         let mono = encode_wav(&AudioBuffer { sample_rate: 22050, channels: vec![tone().channels[0].clone()] }, WavFormat::Pcm16);
-        // Refused by the decoder's own sample limit, and by the frame check after it.
         assert!(matches!(decode_capped(&stereo, Some("wav"), 1999), Err(Error::TooLarge(_))));
         assert!(matches!(decode_capped(&mono, None, 1500), Err(Error::TooLarge(_))));
         assert_eq!(decode_capped(&stereo, Some("wav"), 2000).map(|b| (b.channels.len(), b.frames())).ok(), Some((2, 2000)));
         assert_eq!(decode_capped(&mono, None, 2000).map(|b| (b.channels.len(), b.frames())).ok(), Some((1, 2000)));
+    }
+
+    #[test]
+    fn four_channels_can_reach_the_frame_limit() {
+        let audio = AudioBuffer { sample_rate: 22050, channels: vec![vec![0.25; 16]; 4] };
+        let back = decode_capped(&encode_wav(&audio, WavFormat::Float32), None, 16).unwrap();
+        assert_eq!(back.channels, audio.channels);
+    }
+
+    #[test]
+    fn mono_block_crossing_the_limit_is_rejected_before_append() {
+        let mut channels = vec![vec![0.25; 3]];
+        let block = CraftAudioBuffer::new(22050, 1, 2);
+        assert!(matches!(append_block(&mut channels, block, 4), Err(Error::TooLarge(_))));
+        assert_eq!(channels, [vec![0.25; 3]]);
+    }
+
+    #[test]
+    fn sample_budget_applies_even_when_frames_fit() {
+        let frames = craft_audio::DEFAULT_MAX_SAMPLES / 4;
+        assert!(check_decode_size(frames, 4, MAX_FRAMES).is_ok());
+        assert!(matches!(check_decode_size(frames, 5, MAX_FRAMES), Err(Error::TooLarge(_))));
+    }
+
+    #[test]
+    fn channel_count_change_keeps_the_block_duration_as_silence() {
+        let mut channels = vec![vec![0.25]; 2];
+        let block = CraftAudioBuffer { sample_rate: 22050, channels: vec![vec![0.5; 2]] };
+        append_block(&mut channels, block, 3).unwrap();
+        assert_eq!(channels, vec![vec![0.25, 0.0, 0.0]; 2]);
     }
 
     #[test]
