@@ -402,11 +402,10 @@ fn select_time(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"time": s.view.arrange.time}))
 }
 
-/// The section a marker starts: from it to the next later marker (changes of signature aside), or
-/// to the end of the song after the last one.
+/// The section a marker starts runs to the next later marker, or to the song end after the last one.
 fn marker_section(project: &Project, i: usize) -> Result<(Tick, Tick)> {
     let start = project.markers.get(i).ok_or_else(|| missing("marker", i))?.tick;
-    let next = project.markers.iter().filter(|m| m.kind != MarkerKind::Signature && m.tick > start).map(|m| m.tick).min();
+    let next = project.markers.iter().map(|m| m.tick).filter(|&tick| tick > start).min();
     let end = next.unwrap_or_else(|| project.song_len());
     if end <= start {
         return Err(Error::BadParam(format!("marker {i} is at or after the end of the song: nothing follows it to select")));
@@ -1632,21 +1631,23 @@ mod tests {
     fn a_marker_selects_its_section_through_the_next_marker_or_the_song_end() {
         const BAR: u32 = 384;
         let mut s = Session::default();
-        // A song to the end of bar 8, markers at bars 3 and 7, and a change of signature between them.
+        // A song to the end of bar 8 with markers at bars 3 and 7.
         run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0, "len": 8 * BAR}));
         run(&mut s, "marker.add", json!({"tick": 2 * BAR, "name": "Verse"}));
         run(&mut s, "marker.add", json!({"tick": 6 * BAR, "name": "Outro"}));
-        run(&mut s, "marker.signature", json!({"bar": 5, "numerator": 4, "denominator": 4}));
         let at = |s: &Session, tick: u32| s.project.markers.iter().position(|m| m.tick == tick).unwrap_or_default();
-        let (verse, outro) = (at(&s, 2 * BAR), at(&s, 6 * BAR));
+        let verse = at(&s, 2 * BAR);
         let before = s.project.clone();
         assert_eq!(run(&mut s, "playlist.selectTime", json!({"marker": verse}))["time"], json!([2 * BAR, 6 * BAR]), "bars 3–7");
         // Four bars of silence open at bar 3, in one undo step.
         run(&mut s, "playlist.insertSilence", json!({}));
-        assert_eq!(s.project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(), [6 * BAR, 8 * BAR, 10 * BAR]);
+        assert_eq!(s.project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(), [6 * BAR, 10 * BAR]);
         assert_eq!(s.project.clips.iter().map(|c| (c.start, c.len)).collect::<Vec<_>>(), [(0, 2 * BAR), (6 * BAR, 6 * BAR)]);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project, before, "one undo step");
+        run(&mut s, "marker.signature", json!({"bar": 5, "numerator": 4, "denominator": 4}));
+        assert_eq!(run(&mut s, "playlist.selectTime", json!({"marker": verse}))["time"], json!([2 * BAR, 4 * BAR]), "bars 3–5");
+        let outro = at(&s, 6 * BAR);
         assert_eq!(run(&mut s, "playlist.selectTime", json!({"marker": outro}))["time"], json!([6 * BAR, 8 * BAR]), "the last: bars 7–9");
         for bad in [json!({"marker": 3}), json!({"marker": -1}), json!({"marker": "x"})] {
             assert!(s.execute("playlist.selectTime", &bad).is_err(), "{bad}");

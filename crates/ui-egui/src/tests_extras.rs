@@ -604,6 +604,13 @@ fn a_marker_tab_selects_its_section_on_double_click_or_ctrl_click_on_its_left_ed
     rig.double_click("playlist.marker1");
     assert_eq!(time(&rig), Some((6 * BAR, 8 * BAR)), "the last marker selects to the song end, bar 9");
     assert!(rig.app().prompt.is_none(), "a double-click renames nothing");
+
+    rig.run("marker.signature", json!({"bar": 5, "numerator": 4, "denominator": 4}));
+    rig.double_click("playlist.marker0");
+    assert_eq!(time(&rig), Some((2 * BAR, 4 * BAR)), "bars 3–5");
+    rig.run("playlist.selectTime", json!({}));
+    rig.click_at(rig.rect("playlist.marker0").left_center() + vec2(1.0, 0.0), json!({"ctrl": true}));
+    assert_eq!(time(&rig), Some((2 * BAR, 4 * BAR)), "the signature bounds both gestures");
 }
 
 #[test]
