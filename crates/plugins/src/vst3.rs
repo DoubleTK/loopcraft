@@ -49,12 +49,31 @@ pub struct Descriptor {
 
 /// One loaded plugin bundle.
 pub struct Module {
-    factory: ComPtr<IPluginFactory>,
+    /// `None` only while the module is let go: released before the bundle is told so.
+    factory: Option<ComPtr<IPluginFactory>>,
     pub path: PathBuf,
     pub plugins: Vec<Descriptor>,
-    /// The library, let go after the factory; `None` for a module that is part of this program (a test's).
-    library: Option<libloading::Library>,
+    /// The bundle's binary, closed last; `None` for a module that is part of this program (a test's).
+    library: Option<Box<dyn Binary>>,
     crashed: AtomicU32,
+}
+
+/// A bundle's binary as it is loaded: told it is let go by [`Binary::exit`], closed as it is dropped.
+pub trait Binary: Send + Sync {
+    /// Calls the bundle's exit function, if it has one.
+    fn exit(&self);
+}
+
+impl Binary for libloading::Library {
+    fn exit(&self) {
+        let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
+        // SAFETY: the bundle's own exit function, by the name every VST3 binary exports it under.
+        unsafe {
+            if let Ok(exit) = self.get::<unsafe extern "system" fn() -> bool>(name) {
+                exit();
+            }
+        }
+    }
 }
 
 // SAFETY: a factory may be asked for classes and instances from any thread (VST3's own rule for
@@ -136,15 +155,15 @@ impl Module {
                 .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
                 .map_err(|_| format!("{} is no VST3 plugin", path.display()))?;
             let factory = ComPtr::from_raw(get()).ok_or_else(|| format!("{} offers no plugins", path.display()))?;
-            Module::with_factory(factory, path, Some(library))
+            Module::with_factory(factory, path, Some(Box::new(library)))
         })
         .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))??;
         open.push((path.to_path_buf(), Arc::downgrade(&module)));
         Ok(module)
     }
 
-    /// The audio classes `factory` offers, as the bundle at `path`.
-    pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<libloading::Library>) -> Result<Arc<Module>, String> {
+    /// The audio classes `factory` offers, as the bundle at `path` whose binary is `library`.
+    pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<Box<dyn Binary>>) -> Result<Arc<Module>, String> {
         let second = factory.cast::<IPluginFactory2>();
         // SAFETY: the factory's own listing, with plain structs it fills.
         let plugins = unsafe {
@@ -176,13 +195,13 @@ impl Module {
                 })
                 .collect()
         };
-        Ok(Arc::new(Module { factory, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        Ok(Arc::new(Module { factory: Some(factory), path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
     }
 
     /// An object of class `cid` from the factory, as interface `I`.
     fn create<I: Interface>(&self, cid: &TUID) -> Option<ComPtr<I>> {
         let mut object: *mut c_void = ptr::null_mut();
-        let factory = &self.factory;
+        let factory = self.factory.as_ref()?;
         // SAFETY: the factory makes the object; `ComPtr` takes the reference it hands back.
         let made = guard::call(|| unsafe { factory.createInstance(cid.as_ptr(), I::IID.as_ptr().cast(), &mut object) }).ok()?;
         if made != kResultOk {
@@ -196,22 +215,25 @@ impl Module {
 impl Drop for Module {
     fn drop(&mut self) {
         let Some(library) = self.library.take() else { return };
-        // A bundle whose code crashed stays loaded, as the crash left it.
+        let factory = self.factory.take();
+        // A bundle whose code crashed is not called again: it stays loaded, as the crash left it.
         if self.crashed.load(Ordering::Acquire) != 0 {
-            std::mem::forget(library);
+            std::mem::forget((factory, library));
             return;
         }
-        // The factory goes first, then the bundle is told it is let go.
-        // SAFETY: the bundle's own exit function, by the name every VST3 binary exports it under.
-        let ended = guard::call(|| unsafe {
-            let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
-            if let Ok(exit) = library.get::<unsafe extern "system" fn() -> bool>(name) {
-                exit();
-            }
+        // The factory is released while its code is still there, then the bundle is told it is let
+        // go, and its library is closed last. (Left to go as a field, the factory would be released
+        // after the library is closed: a call into code no longer there.)
+        let ended = guard::call(|| {
+            drop(factory);
+            library.exit();
         });
         if ended.is_err() {
             std::mem::forget(library);
+            return;
         }
+        // Closing it runs the bundle's own unloading code too.
+        let _ = guard::call(move || drop(library));
     }
 }
 
