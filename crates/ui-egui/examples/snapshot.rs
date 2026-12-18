@@ -3,8 +3,11 @@
 //!
 //! ```text
 //! cargo run -p loopcraft-ui-egui --example snapshot -- [--out ui.png] [--size 1600x900] [--scale 1]
-//!     [--empty] [--script steps.jsonl | --step '<json>']... [--stdin]
+//!     [--empty] [--pick path] [--script steps.jsonl | --step '<json>']... [--stdin]
 //! ```
+//!
+//! `--pick` gives the app a file dialog that answers every request with `path`, for a shot of
+//! something only a host with file dialogs offers (the MIDI import dialog's SoundFont).
 //!
 //! With `--stdin` it then keeps reading steps from stdin, one JSON line at a time, answering each on
 //! stdout before reading the next, so a driver script can react to replies (rects from `ui.widgets`).
@@ -49,7 +52,7 @@ fn snap(h: &mut Harness<'_, LoopcraftApp>, path: &str) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     let (mut out, mut size, mut scale, mut demo, mut steps) = ("ui.png".to_string(), (1600.0, 900.0), 1.0, true, Vec::<Value>::new());
-    let mut interactive = false;
+    let (mut interactive, mut pick) = (false, None::<String>);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -63,6 +66,7 @@ fn run() -> Result<(), String> {
             "--scale" => scale = value()?.parse().map_err(|_| "bad --scale")?,
             "--empty" => demo = false,
             "--stdin" => interactive = true,
+            "--pick" => pick = Some(value()?),
             "--step" => steps.push(serde_json::from_str(&value()?).map_err(|e| format!("--step: {e}"))?),
             "--script" => {
                 let path = value()?;
@@ -71,7 +75,11 @@ fn run() -> Result<(), String> {
                     steps.push(serde_json::from_str(line).map_err(|e| format!("{path}: {e}: {line}"))?);
                 }
             }
-            _ => return Err("usage: snapshot [--out ui.png] [--size WxH] [--scale 1] [--empty] [--script f.jsonl | --step json]... [--stdin]".into()),
+            _ => {
+                return Err(
+                    "usage: snapshot [--out ui.png] [--size WxH] [--scale 1] [--empty] [--pick path] [--script f.jsonl | --step json]... [--stdin]".into()
+                );
+            }
         }
     }
     let mut session = Session::default();
@@ -81,11 +89,13 @@ fn run() -> Result<(), String> {
         session.execute("file.openDemo", &json!({})).map_err(|e| e.to_string())?;
     }
     let (tx, rx) = mpsc::channel::<ControlRequest>();
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(size.0, size.1))
-        .with_pixels_per_point(scale)
-        .wgpu()
-        .build_eframe(move |_cc| LoopcraftApp::new(session).with_control(rx).with_custom_chrome());
+    let mut harness = Harness::builder().with_size(egui::vec2(size.0, size.1)).with_pixels_per_point(scale).wgpu().build_eframe(move |_cc| {
+        let app = LoopcraftApp::new(session).with_control(rx).with_custom_chrome();
+        match pick {
+            Some(path) => app.with_file_picker(Box::new(move |_| Some(path.clone()))),
+            None => app,
+        }
+    });
     settle(&mut harness);
     let mut run_step = |step: Value| -> Result<(), String> {
         let method = step["method"].as_str().unwrap_or_default().to_string();

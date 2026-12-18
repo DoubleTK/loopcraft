@@ -5,12 +5,12 @@
 
 use egui::{Rect, Sense, Ui, pos2, vec2};
 use loopcraft_engine::midiio::{Dialog, Mode, Patterns, Split};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::LoopcraftApp;
 use crate::export::Rows;
 use crate::theme as t;
 use crate::widgets;
+use crate::{Confirm, FileDialog, LoopcraftApp};
 
 const SIZE: egui::Vec2 = vec2(500.0, 314.0);
 const PAD: f32 = 12.0;
@@ -27,15 +27,46 @@ fn window_id() -> egui::Id {
     egui::Id::unique("midiImport")
 }
 
+/// What the dialog's Import runs `file.importMidi` with.
+fn params_of(dialog: &Dialog) -> Value {
+    let mut params = json!(dialog.options);
+    params["path"] = json!(dialog.path);
+    params
+}
+
+/// Drops a MIDI import that the dialog asked for and that has not run yet, one waiting for renders
+/// to end (Wait in "Still rendering") or behind a question still open, unless the dialog still
+/// shows it: `shown` is what its Import would run now, none once it has closed. An import whose
+/// dialog has closed, changed or given way to another must not run later behind the user's back.
+pub(crate) fn drop_asked(app: &mut LoopcraftApp, shown: Option<&Value>) {
+    let stale = |id: &str, params: &Value| id == "file.importMidi" && Some(params) != shown;
+    if app.jobs.after.as_ref().is_some_and(|(id, params)| stale(id.as_str(), params)) {
+        app.jobs.after = None;
+    }
+    if let Some(Confirm::Jobs(id, params) | Confirm::Unsaved(id, params)) = &app.confirm
+        && stale(id.as_str(), params)
+    {
+        app.confirm = None;
+    }
+}
+
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
-    let Some(mut dialog) = app.session.view.midi_import.take() else { return };
+    let Some(mut dialog) = app.session.view.midi_import.take() else {
+        drop_asked(app, None);
+        return;
+    };
+    drop_asked(app, Some(&params_of(&dialog)));
     let split = dialog.options.split;
     let mut done = false;
     let at = workspace.center() - SIZE / 2.0;
     let open = widgets::window(app, ctx, window_id(), "Import MIDI file", at, workspace, frame, |app, ui| done = body(app, ui, &mut dialog));
     if !open || done {
+        drop_asked(app, None);
         return;
     }
+    // Again with what the controls changed this frame: the renders are polled after this
+    // (`jobs::show`), and one that ended now must not run an import queued with the old settings.
+    drop_asked(app, Some(&params_of(&dialog)));
     let resplit = (dialog.options.split != split).then(|| json!({"split": dialog.options.split}));
     app.session.view.midi_import = Some(dialog);
     // The split decides what the parts of the file are: it is read again for their names.
@@ -47,12 +78,23 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
 /// Runs the import. Returns whether the dialog is done with: an import that is refused (its
 /// reason is in the hint bar) keeps it open.
 fn import(app: &mut LoopcraftApp, dialog: &Dialog) -> bool {
-    let mut params = json!(dialog.options);
-    params["path"] = json!(dialog.path);
+    let params = params_of(dialog);
     app.status.clear();
     // (A new project asks about unsaved work first, as File ▸ Open does.)
     app.invoke_with("file.importMidi", params);
-    app.status.is_empty()
+    // Asked first, the dialog stays open behind the question: the import closes it once it runs,
+    // and a cancelled question or a refused import leaves it open.
+    app.confirm.is_none() && app.status.is_empty()
+}
+
+/// `name` as it fits a caption `width` points wide: cut short, with dots, when it is longer.
+fn fitted(ctx: &egui::Context, name: &str, width: f32) -> String {
+    let wide = |text: &str| ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), t::font(12.0), egui::Color32::WHITE).size().x);
+    if wide(name) <= width {
+        return name.to_string();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    (0..chars.len()).rev().map(|n| format!("{}...", chars.iter().take(n).collect::<String>())).find(|cut| wide(cut) <= width).unwrap_or_default()
 }
 
 /// What the hint bar says after an import (`file.importMidi`'s answer `out`) when something of
@@ -126,6 +168,37 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
     let grids = [(0, "off", "Off"), (6, "64", "1/64"), (12, "32", "1/32"), (24, "16", "1/16"), (48, "8", "1/8")];
     rows.pick(app, ui, "quantize", "Quantize", &mut o.quantize, &grids, "Moves the start of every note to the nearest line of this grid");
 
+    // What every channel plays: the built-in synths, or the presets of a SoundFont for the file's
+    // programs. Into a pattern adds notes only, and a host with no file dialog has no file to give.
+    let fonts = arranged && app.picker.is_some();
+    let at = rows.next(when(fonts), "SoundFont");
+    let (choose, back) = at.split_left_right_at_x(at.right() - 100.0);
+    let name = std::path::Path::new(&o.soundfont).file_name().map(|name| name.to_string_lossy().into_owned());
+    let hint = match &name {
+        Some(name) => format!("Every channel plays the presets of {name} for the file's programs. Click to choose another SoundFont (.sf2)"),
+        None => "What every channel plays: the built-in synths, or the presets of a SoundFont (.sf2) for the file's programs. Click to choose one".into(),
+    };
+    let button = choose.shrink2(vec2(2.0, 0.0));
+    // (A long file name is cut short to fit the button; the hint names it whole.)
+    let caption = fitted(ui.ctx(), name.as_deref().unwrap_or("Built-in synths"), button.width() - 12.0);
+    if widgets::text_button(app, when(fonts), "midiImport.soundfont", button, &caption, false, &hint)
+        && let Some(path) = app.pick(FileDialog::OpenSoundFont)
+    {
+        o.soundfont = path;
+    }
+    let chosen = !o.soundfont.is_empty();
+    if widgets::text_button(
+        app,
+        when(fonts && chosen),
+        "midiImport.soundfont.none",
+        back.shrink2(vec2(2.0, 0.0)),
+        "Built-in",
+        false,
+        "Back to the built-in synths",
+    ) {
+        o.soundfont.clear();
+    }
+
     // Into a pattern: the whole file, or one part of it. One button that goes round them.
     let choosing = !arranged && parts.len() > 1;
     let at = rows.next(when(choosing), "Take");
@@ -183,6 +256,8 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
 mod tests {
     use loopcraft_engine::Session;
 
+    use egui_kittest::kittest::Queryable;
+
     use super::*;
     use crate::rig::{Rig, sandbox};
 
@@ -199,6 +274,225 @@ mod tests {
         run("marker.add", json!({"tick": 384, "name": "Verse"}));
         run("file.exportMidi", json!({"path": path}));
         path
+    }
+
+    #[test]
+    fn an_import_waiting_for_a_render_goes_with_its_dialog() {
+        let dir = sandbox("midiwait");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        let mut session = Session::default();
+        session.execute("file.openDemo", &json!({})).unwrap();
+        // A frame is the clock of the render, a slice a frame: a clip far out makes the song long
+        // enough for the render to outlast the clicks. The project is a saved one.
+        session.jobs.sliced = true;
+        session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+        session.dirty = false;
+        let (folder, mut asked) = (dir.clone(), 0);
+        let mut rig = Rig::hosted(session, 0.25, move |app| {
+            app.with_file_picker(Box::new(move |_| {
+                asked += 1;
+                Some(folder.join(format!("song {asked}.wav")).to_str().unwrap().to_string())
+            }))
+        });
+        let render = |rig: &mut Rig| {
+            rig.click("menu.file");
+            rig.click("menu.file.sub.export");
+            rig.click("menu.file.export");
+            rig.click("export.go");
+            assert!(rig.app().session.jobs.busy());
+        };
+        // (The render ends: what waits for it goes on, as when it is done.)
+        let finish = |rig: &mut Rig| {
+            assert!(rig.h.state_mut().session.cancel_jobs(None).is_ok());
+            rig.frames(3);
+        };
+        let demo = rig.app().session.project.clone();
+        assert!(!rig.app().session.dirty);
+        // A new project of the file under a render: Wait, then Cancel in the dialog. Once the
+        // render ends, the project is still the one that was open.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_some() && rig.app().session.jobs.busy(), "the dialog waits with the import");
+        rig.click("midiImport.cancel");
+        assert!(!rig.has("midiImport.go") && rig.app().jobs.after.is_none());
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());
+        // So it does when another file's dialog takes the place of its own (a second file dropped
+        // on the window): cancelled or left open, that one has nothing waiting.
+        let other = dir.join("other.mid").to_str().unwrap().to_string();
+        std::fs::copy(&path, &other).unwrap();
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        assert!(rig.app().jobs.after.is_some());
+        open(rig.h.state_mut(), &other);
+        rig.frames(2);
+        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_none() && rig.app().session.jobs.busy());
+        rig.click("midiImport.cancel");
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());
+        // The same file opened again starts afresh (here set to add to the project): the new
+        // project it was asked to make no longer waits.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        assert!(rig.has("midiImport.go") && rig.app().jobs.after.is_none() && rig.app().session.jobs.busy());
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.has("midiImport.go"));
+        rig.click("midiImport.cancel");
+        // Another file opened while "Still rendering" is still asked takes the question with it:
+        // nothing is left to answer that would run the first import.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        assert!(rig.has("confirm.canceljob"));
+        open(rig.h.state_mut(), &other);
+        rig.frames(2);
+        assert!(!rig.has("confirm.canceljob") && rig.has("midiImport.go") && rig.app().jobs.after.is_none());
+        rig.click("midiImport.cancel");
+        finish(&mut rig);
+        assert!(rig.app().session.project == demo && rig.app().session.view.midi_import.is_none());
+        // Left to wait, the import runs once the render is done and closes the dialog.
+        render(&mut rig);
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        finish(&mut rig);
+        assert!(rig.app().session.project != demo && rig.app().session.view.midi_import.is_none());
+    }
+
+    #[test]
+    fn a_choice_made_in_the_frame_a_render_ends_drops_the_import_that_waited_for_it() {
+        let dir = sandbox("midiwaitfont");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        let mut session = Session::default();
+        session.execute("file.openDemo", &json!({})).unwrap();
+        session.jobs.sliced = true;
+        session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+        session.dirty = false;
+        let folder = dir.clone();
+        let mut rig = Rig::hosted(session, 0.25, move |app| {
+            app.with_file_picker(Box::new(move |dialog| {
+                Some(if dialog == FileDialog::OpenSoundFont { "gm.sf2".into() } else { folder.join("song.wav").to_str().unwrap().to_string() })
+            }))
+        });
+        let demo = rig.app().session.project.clone();
+        // A render, and a new project of the file left to wait for it.
+        rig.click("menu.file");
+        rig.click("menu.file.sub.export");
+        rig.click("menu.file.export");
+        rig.click("export.go");
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        rig.click("confirm.wait");
+        assert!(rig.app().jobs.after.is_some() && rig.app().session.jobs.busy());
+        // The render ends, and in that very frame a SoundFont is chosen (the host's file dialog
+        // was open while it ended): the import that waited goes, the project stays.
+        assert!(rig.h.state_mut().session.cancel_jobs(None).is_ok());
+        let at = rig.rect("midiImport.soundfont").center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        // The move, press and release in one frame, the one the render's end is seen in.
+        rig.h.input_mut().events.extend([egui::Event::PointerMoved(at), press(true), press(false)]);
+        rig.frames(3);
+        let app = rig.app();
+        let font = app.session.view.midi_import.as_ref().map(|d| d.options.soundfont.as_str());
+        assert_eq!((app.session.project == demo, font, app.jobs.after.is_none()), (true, Some("gm.sf2"), true));
+    }
+
+    #[test]
+    fn a_soundfont_is_chosen_with_the_hosts_file_dialog_and_every_channel_plays_it() {
+        let dir = sandbox("midifont");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        let mut session = Session::default();
+        let preset = loopcraft_dsp::Preset { name: "Piano".into(), bank: 0, program: 0, regions: Vec::new() };
+        session.add_soundfont("gm.sf2", loopcraft_dsp::SoundFont { name: "GM".into(), presets: vec![preset], ..Default::default() });
+        // The host's file dialog: records what it was asked for and answers with what `answer` holds.
+        let (asked, answer) = (std::rc::Rc::new(std::cell::RefCell::new(Vec::new())), std::rc::Rc::new(std::cell::RefCell::new(None::<String>)));
+        let (log, reply) = (asked.clone(), answer.clone());
+        let mut rig = Rig::hosted(session, 0.05, move |app| {
+            app.with_file_picker(Box::new(move |dialog| {
+                log.borrow_mut().push(dialog);
+                reply.borrow().clone()
+            }))
+        });
+        let font = |rig: &Rig| rig.app().session.view.midi_import.as_ref().map(|d| d.options.soundfont.clone());
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        assert_eq!(font(&rig).as_deref(), Some(""));
+        // A cancelled file dialog chooses nothing; one answered sets the file, named on the button.
+        rig.click("midiImport.soundfont");
+        assert_eq!((asked.borrow().clone(), font(&rig).as_deref()), (vec![FileDialog::OpenSoundFont], Some("")));
+        *answer.borrow_mut() = Some("gm.sf2".into());
+        rig.click("midiImport.soundfont");
+        assert_eq!(font(&rig).as_deref(), Some("gm.sf2"));
+        // Built-in goes back to the synths. A long file name is cut short to fit its button.
+        rig.click("midiImport.soundfont.none");
+        assert_eq!(font(&rig).as_deref(), Some(""));
+        let long = format!("{}.sf2", "A very long SoundFont name ".repeat(6));
+        *answer.borrow_mut() = Some(long.clone());
+        rig.click("midiImport.soundfont");
+        let width = rig.rect("midiImport.soundfont").width() - 12.0;
+        let shown = fitted(&rig.h.ctx, &long, width);
+        let wide = rig.h.ctx.fonts_mut(|f| f.layout_no_wrap(shown.clone(), t::font(12.0), egui::Color32::WHITE).size().x);
+        assert!(shown.ends_with("...") && wide <= width && rig.h.query_by_label(&shown).is_some(), "{shown}");
+        // And the file is chosen again.
+        *answer.borrow_mut() = Some("gm.sf2".into());
+        rig.click("midiImport.soundfont");
+        // Into a pattern adds notes only: out of reach there.
+        rig.click("midiImport.mode.pattern");
+        *answer.borrow_mut() = Some("other.sf2".into());
+        rig.click("midiImport.soundfont");
+        rig.click("midiImport.soundfont.none");
+        assert_eq!((asked.borrow().len(), font(&rig).as_deref()), (4, Some("gm.sf2")));
+        // A new project of the file: every channel plays the font.
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        let kinds: Vec<_> = rig.app().session.project.channels.iter().map(|c| (c.plugin.kind, c.plugin.sample.clone())).collect();
+        assert!(!kinds.is_empty() && kinds.iter().all(|(kind, file)| *kind == loopcraft_project::PluginKind::SoundFont && file == "gm.sf2"), "{kinds:?}");
+        assert!(rig.app().session.view.midi_import.is_none());
+        // A file that is no SoundFont is refused as the command refuses it: the dialog stays open, and says why.
+        open(rig.h.state_mut(), &path);
+        rig.frames(2);
+        *answer.borrow_mut() = Some(dir.join("none.sf2").to_string_lossy().into_owned());
+        rig.click("midiImport.soundfont");
+        rig.click("midiImport.go");
+        assert!(rig.app().session.view.midi_import.is_some() && rig.app().status.contains("none.sf2"), "{}", rig.app().status);
+
+        // With unsaved work a new project asks first, and the dialog waits behind the question: a
+        // refusal once it is answered leaves the dialog open, and an import that runs closes it.
+        rig.run("note.add", json!({"channel": 0, "start": 0, "key": 60}));
+        rig.click("midiImport.mode.new");
+        rig.click("midiImport.go");
+        assert!(rig.has("confirm.dontsave") && rig.app().session.view.midi_import.is_some());
+        rig.click("confirm.dontsave");
+        assert!(rig.app().session.view.midi_import.is_some() && rig.app().status.contains("none.sf2"), "{}", rig.app().status);
+        *answer.borrow_mut() = Some("gm.sf2".into());
+        rig.click("midiImport.soundfont");
+        rig.click("midiImport.go");
+        rig.click("confirm.dontsave");
+        assert!(rig.app().session.view.midi_import.is_none() && rig.app().session.project.channels.iter().all(|c| c.plugin.sample == "gm.sf2"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
