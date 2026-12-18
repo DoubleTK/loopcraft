@@ -18,7 +18,7 @@ From top to bottom of a strip:
 | Control | What it does |
 |---|---|
 | Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click) to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again, and so does moving, adding or deleting a mixer track, or an undo or redo. Double-click to rename it. Right-click for the track menu |
-| Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone |
+| Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone. <kbd>Alt</kbd>+click (or <kbd>Alt</kbd>+<kbd>S</kbd> for the selected track) to solo it with every track routed into or out of it, so a bus keeps its sources and its way to the master; do it again to end the solo |
 | Upper knob | Pan |
 | Lower knob | Stereo width. Turn it clockwise to narrow toward 0% (mono) and counterclockwise to widen toward 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
 | Readout | The highest peak since the last reset, in dB. It turns red once the track has gone over 0 dB. Click to reset |
@@ -85,7 +85,7 @@ an effect from the [browser](browser.md) onto a strip.
 Right-click a strip's name: **Rename…**, **Color…**, **Route *channel* here** (the channel selected
 in the rack), **Copy state to** (name, colour, level, pan, polarity, width and effects to another
 track; routing stays), **Reverse polarity**, **Stereo width**, **Move left**, **Move right**,
-**Add track after**, **Save state…** and **Load state…** (a `.loopmix` file), **Reset**,
+**Solo with its routing** (as <kbd>Alt</kbd>+click on the light), **Add track after**, **Save state…** and **Load state…** (a `.loopmix` file), **Reset**,
 **Delete track**.
 
 **Reverse polarity** flips both channels after the track's level and pan controls. If two aligned
