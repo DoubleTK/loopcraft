@@ -844,17 +844,18 @@ mod tests {
             let added = s.execute("file.importSample", &json!({"path": sample})).unwrap();
             s.execute("channel.set", &json!({"channel": &added["channel"], "insert": 1})).unwrap();
             s.execute("playlist.addClip", &json!({"track": 0, "audio": &added["channel"], "start": 0})).unwrap();
-            s
+            (s, added["channel"].as_u64().unwrap() as usize)
         };
         let render = |s: &Session| render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Song, 0.0).channels;
         let side = |out: &[Vec<f32>]| out[0].iter().zip(&out[1]).map(|(l, r)| (l - r).abs()).fold(0.0, f32::max);
         let peak = |ch: &[f32]| ch.iter().fold(0.0f32, |m, x| m.max(x.abs()));
 
-        let mut s = session("left.wav", vec![0.0; 8000]);
+        let (mut s, sampler) = session("left.wav", vec![0.0; 8000]);
+        s.execute("channel.set", &json!({"channel": sampler, "volume": 0.7})).unwrap();
         s.execute("mixer.set", &json!({"insert": 1, "volume": 0.8})).unwrap();
         let neutral = render(&s);
         // Neutral width reproduces the input at the channel's, the track's and the master's pan and level.
-        let (ch, ins, master) = (&s.project.channels[0], &s.project.mixer[1], &s.project.mixer[0]);
+        let (ch, ins, master) = (&s.project.channels[sampler], &s.project.mixer[1], &s.project.mixer[0]);
         let left = ch.volume * ins.volume * master.volume * pan_gains(ch.pan).0 * pan_gains(ins.pan).0 * pan_gains(master.pan).0;
         assert!(left > 0.05 && left < 0.7, "{left}");
         let expected = [pulse.iter().map(|x| x * left).collect::<Vec<f32>>(), vec![0.0; pulse.len()]];
@@ -881,7 +882,7 @@ mod tests {
         assert_eq!(reopened.project.mixer[1].width, 2.0, "held to twice the width");
         assert!(side(&render(&reopened)) > side(&neutral), "widening increases the difference between the channels");
 
-        let mut same = session("both.wav", pulse.clone());
+        let (mut same, _) = session("both.wav", pulse.clone());
         let centred = render(&same);
         same.execute("mixer.set", &json!({"insert": 1, "width": 2.0})).unwrap();
         let widened = render(&same);
