@@ -522,12 +522,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let changed = !Arc::ptr_eq(&before, &s.project) && (*before != *s.project || s.view.arrange.armed != armed);
         (s.undo, s.last_drag) = (undo, None);
         if changed {
-            // Its undo or redo disarms if it put tracks elsewhere: the step says so by its states.
-            if s.track_edits != track_edits {
-                s.retracked.retain(|state| state.strong_count() > 0);
-                s.retracked.push(Arc::downgrade(&before));
-            }
-            s.undo.push((before, LABEL));
+            // Its undo or redo disarms if it put tracks elsewhere, its own undo or redo of a step
+            // that did included.
+            s.undo.push((before, LABEL, s.track_edits != track_edits));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);
             }

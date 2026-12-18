@@ -94,8 +94,8 @@ take away without writing a file.
   land on it and are named after it ("Vocals take 1"); when everything else on that track plays
   through one mixer track, the take's channel does too. A track locked to its content cannot be
   armed. The light follows its track when tracks are inserted, deleted or moved, and goes out when
-  the armed track is deleted or such a step, or a script's step that took one, is undone or redone. A script that
-  fails puts the light back where it was, with the tracks.
+  the armed track is deleted, or when a step that put tracks elsewhere (a script's included) is
+  undone or redone. A script that fails puts the light back where it was, with the tracks.
 - **Punch:** with **Options ▸ Punch in and out** on, only what falls inside the time selection (or,
   with none, the loop region) is kept, placed at its start. Start the song before it to hear a
   run-up: that part is not kept.

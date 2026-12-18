@@ -299,7 +299,7 @@ fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
     s.with_renderer(Renderer::stop);
     s.live.cancelled = true;
     // Only a take whose step is still in the history can be undone.
-    let before = s.live.pass.take().and_then(|pass| pass.before).filter(|before| s.undo.iter().any(|(old, _)| Arc::ptr_eq(old, before)));
+    let before = s.live.pass.take().and_then(|pass| pass.before).filter(|before| s.undo.iter().any(|(old, ..)| Arc::ptr_eq(old, before)));
     if let Some(before) = &before {
         while !Arc::ptr_eq(&s.project, before) && s.step_history(true) {}
     }

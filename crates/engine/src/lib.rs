@@ -322,15 +322,14 @@ pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0;
 
 pub struct Session {
     pub project: Arc<Project>,
-    /// Earlier states, oldest first, each with the label of the command that left it.
-    undo: Vec<(Arc<Project>, &'static str)>,
-    redo: Vec<(Arc<Project>, &'static str)>,
-    /// How many times commands have put playlist tracks elsewhere (insert, delete, move), so a
-    /// script can tell whether it did.
+    /// Earlier states, oldest first, each with the label of the command that left it and whether
+    /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
+    /// track, as the history keeps projects, not where each track went.
+    undo: Vec<(Arc<Project>, &'static str, bool)>,
+    redo: Vec<(Arc<Project>, &'static str, bool)>,
+    /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
+    /// move) or by an undo or redo of such a step. A command or script that changed it is one.
     pub(crate) track_edits: u64,
-    /// For each script step that put tracks elsewhere, the state its history entry holds: its
-    /// undo or redo disarms, as its label does not say so. The ones that left the history are dead.
-    pub(crate) retracked: Vec<std::sync::Weak<Project>>,
     /// Shared with the audio callback.
     pub renderer: Arc<Mutex<Renderer>>,
     bank: Arc<SampleBank>,
@@ -411,7 +410,6 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             track_edits: 0,
-            retracked: Vec::new(),
             bank,
             restretch: Arc::default(),
             pattern: 0,
@@ -635,25 +633,18 @@ impl Session {
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((p, label)) = from.pop() else { return false };
+        let Some((p, label, moves_tracks)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
-        // The armed track is an index too, but a step that put tracks elsewhere (a command's, or
-        // a script's that ran one) does not say where: a take must not land on a track that was
-        // not armed.
-        let retracked = self.retracked.iter().any(|state| state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &p)));
-        if arrange::renumbers_tracks(label) || retracked {
+        // The armed track is an index too, but a step that put tracks elsewhere does not say
+        // where: a take must not land on a track that was not armed. Stepping over it puts tracks
+        // elsewhere again, which a script that undoes or redoes it is told by the count.
+        if moves_tracks {
             self.view.arrange.armed = None;
+            self.track_edits = self.track_edits.wrapping_add(1);
         }
-        // The mark goes with the step to the other side of the history, on the state its entry
-        // holds there: stepped over again, it disarms too. (A state is marked as the entry of one
-        // step, not as the end of every step that starts or ends at it.)
-        if retracked {
-            self.retracked.retain(|state| state.upgrade().is_some_and(|state| !Arc::ptr_eq(&state, &p)));
-            self.retracked.push(Arc::downgrade(&self.project));
-        }
-        to.push((std::mem::replace(&mut self.project, p), label));
+        to.push((std::mem::replace(&mut self.project, p), label, moves_tracks));
         self.dirty = true;
         midiio::forget_places(self);
         true
@@ -674,7 +665,6 @@ impl Session {
         prune(&mut self.project);
         self.undo.clear();
         self.redo.clear();
-        self.retracked.clear();
         self.path = path;
         self.dirty = false;
         self.controllers.forget();
@@ -705,6 +695,7 @@ impl Session {
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
+        let track_edits = self.track_edits;
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // The selection and the armed track go back with the project: they may name what the
@@ -735,12 +726,12 @@ impl Session {
             if cmd.history {
                 let drag = pass.or_else(|| params.get("drag").and_then(Value::as_str).map(|d| format!("{id}:{d}")));
                 if drag.is_none() || drag != self.last_drag {
-                    self.undo.push((before, cmd.label));
+                    self.undo.push((before, cmd.label, self.track_edits != track_edits));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
                     self.last_drag = drag;
-                } else if self.undo.last().is_some_and(|(began, _)| **began == *self.project) {
+                } else if self.undo.last().is_some_and(|(began, ..)| **began == *self.project) {
                     // The gesture is back where it began: its step would undo nothing. What it
                     // does next starts a step again.
                     self.undo.pop();
