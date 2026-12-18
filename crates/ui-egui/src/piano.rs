@@ -2224,6 +2224,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 }
                 app.piano.select(kept, &app.session.project);
                 open_props(app, &live);
+                // A press made after the click in its frame and still held is given up, as Escape
+                // gives up a resize: dragged on, it would move the selection Properties acts on.
+                if down {
+                    (app.piano.edge_press, app.piano.drag, app.piano.band_base, app.piano.resize_dropped) = (None, None, None, true);
+                    app.piano.resizing.clear();
+                    app.piano.resize_list = (0, Vec::new());
+                }
             }
         }
         // With a time selection, all is all of it.
@@ -4928,5 +4935,40 @@ mod tests {
         h.run_steps(2);
         assert_eq!(notes(&h), [(0, 96, 60)], "both asked-about notes are deleted; the other stacked note is left");
         assert_eq!(props_dialog(&h), None, "Properties does not pass to the note left in a deleted one's place");
+    }
+
+    #[test]
+    fn a_press_held_after_an_alt_click_in_its_frame_does_not_move_its_properties() {
+        // The later press is on the second note's edge (a resize once it crosses a line) or on its
+        // body (a move once it drags).
+        for at in [285.0, 230.0] {
+            let mut h = harness();
+            h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+            h.state_mut().exec("note.add", json!({"start": 192, "key": 64, "len": 96}));
+            h.run_steps(2);
+            let (first, second) = (cell(&h, 93.0, 60), cell(&h, at, 64));
+            // Pressed on the first note's edge; then, in one frame, let go with Alt where it was
+            // pressed, and a press on the second note that stays down.
+            h.event(egui::Event::PointerMoved(first));
+            h.event(button(first, true, Modifiers::NONE));
+            h.run_steps(1);
+            h.input_mut().events.extend([
+                egui::Event::ModifiersChanged(Modifiers::ALT),
+                button(first, false, Modifiers::ALT),
+                egui::Event::ModifiersChanged(Modifiers::NONE),
+                egui::Event::PointerMoved(second),
+                button(second, true, Modifiers::NONE),
+            ]);
+            h.run_steps(1);
+            assert_eq!(props_dialog(&h), Some((PROPS.to_string(), Some(96))), "the first note's properties (pressed at {at})");
+            // Dragged across grid lines in the frames after, and let go.
+            let path = [cell(&h, at + 100.0, 64), cell(&h, at + 150.0, 64)];
+            drag_rest(&mut h, &path);
+            h.run_steps(2);
+            assert_eq!(notes(&h), [(0, 96, 60), (192, 96, 64)], "the held press is given up: nothing resized or moved (pressed at {at})");
+            apply_velocity(&mut h, 0.25);
+            let vels = vels_of(&h, 0);
+            assert!(vels[0] == 0.25 && vels[1] != 0.25, "Apply edits the Alt-clicked note alone (pressed at {at}): {vels:?}");
+        }
     }
 }
