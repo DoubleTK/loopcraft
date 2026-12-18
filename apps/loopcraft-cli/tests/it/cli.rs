@@ -5,11 +5,14 @@ use std::ffi::OsString;
 
 use crate::{invoke, workdir};
 
-const SUBCOMMANDS: [&str; 7] = ["commands", "info", "run", "render", "convert", "mcp", "control"];
+const SUBCOMMANDS: [&str; 10] = ["commands", "describe", "script", "score", "info", "run", "render", "convert", "mcp", "control"];
 
 /// The shortest valid command line of each subcommand.
 fn minimal(sub: &str) -> Vec<&str> {
     match sub {
+        "describe" => vec!["describe", "transport.tempo"],
+        "script" => vec!["script", "x.jsonl"],
+        "score" => vec!["score", "--from-tempo", "x.json"],
         "render" => vec!["render", "-o", "x.wav"],
         "convert" => vec!["convert", "a.wav", "b.wav"],
         "control" => vec!["control", "1", "engine.inspect"],
@@ -17,7 +20,7 @@ fn minimal(sub: &str) -> Vec<&str> {
     }
 }
 
-fn usage_error(args: &[&str]) -> String {
+pub fn usage_error(args: &[&str]) -> String {
     let got = invoke(args.iter().copied());
     assert_eq!(got.code, 2, "{args:?}: {}", got.err);
     assert_eq!(got.out, "", "{args:?} wrote to stdout");
@@ -309,6 +312,11 @@ fn commands_lists_one_line_each_and_json_alone_on_stdout() {
     let json = invoke(["commands", "--json"]);
     assert_eq!((json.code, json.err.as_str()), (0, ""));
     assert!(serde_json::from_str::<serde_json::Value>(&json.out).is_ok(), "{}", json.out);
+    // A filter holds for both.
+    let some = invoke(["commands", "Tempo"]).out;
+    assert!(some.contains("transport.tempo") && !some.contains("file.open"), "{some}");
+    let some: serde_json::Value = serde_json::from_str(&invoke(["commands", "Tempo", "--json"]).out).unwrap();
+    assert_eq!(some.as_array().unwrap().len(), invoke(["commands", "Tempo"]).out.lines().count());
 }
 
 #[test]

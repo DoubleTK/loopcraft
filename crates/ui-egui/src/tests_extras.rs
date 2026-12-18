@@ -591,13 +591,16 @@ fn a_marker_tab_selects_its_section_on_double_click_or_ctrl_click_on_its_left_ed
     let time = |rig: &Rig| rig.app().session.view.arrange.time;
     rig.double_click("playlist.marker0");
     assert_eq!(time(&rig), Some((2 * BAR, 6 * BAR)), "bars 3–7");
+    assert_eq!(rig.app().transport.tick, (2 * BAR) as f64);
     rig.run("playlist.selectTime", json!({}));
     // Ctrl selects only from the left edge; further in, a click still jumps there.
     let tab = rig.rect("playlist.marker0");
     rig.click_at(tab.center(), json!({"ctrl": true}));
     assert_eq!(time(&rig), None);
+    rig.run("transport.seek", json!({"tick": 0}));
     rig.click_at(tab.left_center() + vec2(1.0, 0.0), json!({"ctrl": true}));
     assert_eq!(time(&rig), Some((2 * BAR, 6 * BAR)), "the same range");
+    assert_eq!(rig.app().transport.tick, 0.0);
     rig.double_click("playlist.marker1");
     assert_eq!(time(&rig), Some((6 * BAR, 8 * BAR)), "the last marker selects to the song end, bar 9");
     assert!(rig.app().prompt.is_none(), "a double-click renames nothing");
@@ -886,5 +889,35 @@ fn the_stop_buttons_menu_switches_remembering_the_start_position() {
         rig.send("ui.click", json!({"id": "transport.stop", "button": "secondary"}));
         rig.click("transport.stop.menu.rememberStart");
         assert_eq!(rig.app().session.checked("options.rememberStart"), Some(on));
+    }
+}
+
+#[test]
+fn successive_plays_start_where_the_playlist_ruler_was_clicked() {
+    let mut rig = Rig::with(Session::default(), STEP);
+    rig.run("transport.mode", json!({"mode": "song"}));
+    rig.run("options.rememberStart", json!({"on": true}));
+    let bar = |n: f64| (n - 1.0) * 384.0;
+    let pos = |rig: &Rig| rig.app().session.with_renderer(|r| r.pos_ticks());
+    for start in [bar(5.0), bar(3.0)] {
+        // Just past the bar line, which the ruler puts on the grid.
+        let (grid, ruler, app) = (rig.rect("playlist.grid"), rig.rect("playlist.ruler"), rig.app());
+        let x = grid.left() + (start as f32 - app.playlist.scroll) * app.playlist.px_per_tick + 2.0;
+        rig.click_at(pos2(x, ruler.center().y), json!({}));
+        for take in 0..2 {
+            rig.click("transport.play");
+            assert_eq!(pos(&rig), start, "take {take} starts at the ruler's tick");
+            // The audio device plays the song on into the next bar.
+            let mut block = vec![0.0; 2 * 512];
+            for _ in 0..2000 {
+                if pos(&rig) >= start + 384.0 {
+                    break;
+                }
+                rig.app().session.with_renderer(|r| r.render(&mut block));
+            }
+            assert!(pos(&rig) >= start + 384.0, "take {take} played into the next bar: {}", pos(&rig));
+            rig.click("transport.stop");
+            assert_eq!(pos(&rig), start, "take {take} stops back at the ruler's tick");
+        }
     }
 }

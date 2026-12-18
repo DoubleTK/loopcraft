@@ -53,6 +53,20 @@ as a script of its own, in order, and prints a JSON line per line it ran: `{"lin
 "result"}`.
 
 ```bash
+loopcraft-cli commands tempo --json           # the commands whose id or label holds "tempo"
+loopcraft-cli describe transport.tempo        # one command, with a JSON line to fill in
+loopcraft-cli script song.jsonl --bounce song.wav --save song.loopproj
+loopcraft-cli score --from-tempo intro.tempo.json --emit intro.jsonl --bounce intro.wav
+```
+
+`script` runs a `.loopscript` or a [JSON-lines script](manual/scripts.md#json-lines-scripts) on
+a new project (or `--project`) and can bounce it (48 kHz unless `--rate`; the selected pattern when
+there is no arrangement) and save it under another path. `score`
+builds a JSON-lines score whose sections land on a cue sheet's bars; `--emit` keeps the script to
+edit and run again. Both check every option before anything runs and refuse an output path that
+is an input or another output.
+
+```bash
 loopcraft-cli render beat.loopproj -o beat.wav
 loopcraft-cli render beat.loopproj -o loop.flac --pattern --bits 16 --tail wrap --normalize -1
 loopcraft-cli render beat.loopproj -o beat.mp3 --kbps 320
@@ -66,7 +80,7 @@ The export commands (`file.export`, `file.exportFlac`, `file.exportMp3`, `file.e
 `file.exportStems`) share one set of parameters (`render`'s flags set some of them): `format` (wav, flac, mp3,
 ogg, midi), `mode` (song, pattern, or loop for the loop region), `sample_rate`, `bits`, `bitrate` (of an
 MP3 file, in kbit/s: 128, 160, 192, 256, 320; at 32000, 44100 or 48000 Hz; of an Ogg Vorbis file, about 64 to 500, desktop only), `dither`, `tail_mode` (cut, leave,
-wrap) and `tail` seconds, `normalize` (peak in dBFS), `split` (single, tracks, channels, or lanes for a file per playlist track;
+wrap) and `tail` seconds, `normalize` (peak in dBFS), `channels` (of a WAV file: stereo, mono for both sides mixed, left or right for one side), `split` (single, tracks, channels, or lanes for a file per playlist track;
 `path` is a folder for split exports), `master_fx` and `insert_fx` (false
 leaves out the master's or every other insert's effects). Mixer tracks contain each audible insert's own output, including
 returns fed by sends. Set `include_master` to false to omit the full mix. A MIDI file takes `expand` (true writes
@@ -99,10 +113,10 @@ are the parameters of the two commands:
 
 | Command | Parameters |
 |---|---|
-| `file.importMidi` | `path`; `mode`: `appendChannels` (when omitted), `newProject` (replaces the project, in song mode) or `intoPattern` (notes for `channel?` in `pattern?`, of one `part?` of the file or all); `split`: `byTrack`, `byChannel` or `single` (by track unless the file is format 0); `patterns`: `one`, `perBars(N)` (or `perBars` with `bars`) or `byMarkers`; `tempo` (false keeps the project's tempo); `quantize` (a grid in ticks); `soundfont` (an `.sf2`: every channel plays its preset of the file's program); `tick` and `track` (where its clips start). Answers `channels`, `patterns`, `clips`, `notes`, `sustained`, `bpm`, `tempo_changes`, `signature`, `markers`, `dropped` (what the project has no place for, by kind, with counts) and `warnings` |
+| `file.importMidi` | `path`; `mode`: `appendChannels` (when omitted), `newProject` (replaces the project, in song mode) or `intoPattern` (notes for `channel?` in `pattern?`, of one `part?` of the file or all, and only the notes on the MIDI channels listed in `channels?`, 1 to 16, all when omitted); `split`: `byTrack`, `byChannel` or `single` (by track unless the file is format 0); `patterns`: `one`, `perBars(N)` (or `perBars` with `bars`) or `byMarkers`; `tempo` (false keeps the project's tempo); `quantize` (a grid in ticks); `soundfont` (an `.sf2`: every channel plays its preset of the file's program); `tick` and `track` (where its clips start). Answers `channels`, `patterns`, `clips`, `notes`, `sustained`, `bpm`, `tempo_changes`, `signature`, `markers`, `dropped` (what the project has no place for, by kind, with counts) and `warnings` |
 | `file.exportMidi` | `path`; `what` (`song`, `pattern`, or `channel`: the piano roll's score, one channel of the selected pattern; `mode` says the same); `channel` (for `channel`: the selected one when omitted); `split`: `byChannel` (a track each, when omitted) or `single`; `expand` (true writes what is heard: arpeggios, echoes, layers, swing). Answers `tracks`, `notes`, `tempo_changes`, `dropped`, `warnings` |
 | `file.midiInfo` | `path`. Answers `summary` (one line), `format`, `tracks` (name, notes, channels), `notes`, `seconds`, `bpm`, `tempo_changes`, `signature`, `markers`, `warnings`. Changes nothing |
-| `view.midiImport` | The import dialog: `path` and any option of `file.importMidi` opens it on them (`view.midi_import` in `inspect`; its controls are `midiImport.*`, with `midiImport.go` and `midiImport.cancel`); `open: false` closes it; `choose: true` imports at once a file that holds a single part |
+| `view.midiImport` | The import dialog: `path` and any option of `file.importMidi` opens it on them (`view.midi_import` in `inspect`; its controls are `midiImport.*`, with `midiImport.go` and `midiImport.cancel`); `open: false` closes it; `choose: true` imports at once a file that holds a single part (into a pattern, of a single MIDI channel) |
 
 What an import keeps and drops, and what a file holds of a project, is in the manual:
 [Files](manual/files.md#import).
@@ -217,7 +231,8 @@ them: `jobs.<id>` and `jobs.<id>.cancel` while one runs, then `jobs.done.<id>`,
 `jobs.done.<id>.dismiss`. The question asked when a project is closed under a render has
 `confirm.wait`, `confirm.canceljob` and `confirm.keepworking`.
 
-`loopcraft-cli --help` lists every subcommand: `commands`, `info`, `run`, `render`, `convert`, `mcp`, `control`.
+`loopcraft-cli --help` lists every subcommand: `commands`, `describe`, `script`, `score`,
+`info`, `run`, `render`, `convert`, `mcp`, `control`.
 With no arguments it prints that help on stderr and exits 2.
 
 ### Time signature and tempo along the song
@@ -324,9 +339,10 @@ carried out"`. It is never carried out later. Make the window visible and send i
 that was taken on may take up to 30 s to answer. The headless MCP server (`loopcraft-cli mcp`
 without `--bridge`) has no window and is not affected.
 
-- `ui.click` takes `"double": true` for a double-click: a fader goes to 0 dB, a knob to its default,
-  a mixer strip's head, a playlist track's name and a time marker ask for a name, an automation
-  clip opens in its editor, a note opens its properties, the title bar maximises the window.
+- `ui.click` takes `"double": true` for a double-click. A fader goes to 0 dB and a knob returns to
+  its default. A mixer strip's head and a playlist track's name ask for a name. A time marker
+  selects its section. An automation clip opens in its editor, a note opens its properties, and
+  the title bar maximises the window.
 - `ui.move` puts the pointer over a control or a point without pressing: its hint, a tool's cursor.
   The headless snapshot example takes `--stdin` to be driven a request at a time the same way.
 - `ui.key` takes `"action": "down"` or `"up"` for a key that is held (a note of the typing keyboard,

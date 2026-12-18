@@ -45,7 +45,7 @@ fn the_example_writes_the_files_the_packages_install() {
     let mut written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     written.sort();
     let completions = ["loopcraft-cli.bash", "_loopcraft-cli", "loopcraft-cli.fish", "loopcraft-cli.elv", "_loopcraft-cli.ps1"];
-    let subcommands = ["commands", "info", "run", "render", "convert", "mcp", "control"];
+    let subcommands = ["commands", "describe", "script", "score", "info", "run", "render", "convert", "mcp", "control"];
     let mut expected: Vec<String> = completions.map(String::from).into();
     expected.push("loopcraft-cli.1".into());
     expected.extend(subcommands.iter().map(|s| format!("loopcraft-cli-{s}.1")));

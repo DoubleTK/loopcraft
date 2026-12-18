@@ -101,8 +101,12 @@ unsafe extern "C" fn yes(_: *const clap_plugin) -> bool {
 unsafe extern "C" fn nothing(_: *const clap_plugin) {}
 /// Asks the host, as strict plugins do, whether this is the audio thread (CLAP: [audio-thread]).
 unsafe extern "C" fn stop_processing(plugin: *const clap_plugin) {
+    // SAFETY: the host calls with the plugin it made, whose data is a live `Stand`.
     let host = unsafe { stand(plugin) }.host;
+    // SAFETY: `host` is the host the plugin was made with, alive while the plugin is; CLAP's
+    // extension names are C strings.
     let check = unsafe { (*host).get_extension.map(|get| get(host, CLAP_EXT_THREAD_CHECK.as_ptr())) }.unwrap_or(ptr::null()).cast::<clap_host_thread_check>();
+    // SAFETY: a thread check the host handed out, as long-lived as the host.
     if !check.is_null() && !unsafe { (*check).is_audio_thread.is_some_and(|audio| audio(host)) } {
         STOPPED_OFF_THREAD.fetch_add(1, Ordering::SeqCst);
     }
@@ -488,9 +492,9 @@ fn a_copy_that_goes_is_destroyed() {
 fn a_copy_let_go_off_the_audio_thread_is_not_told_to_stop_processing_there() {
     let _lib = library();
     let before = STOPPED_OFF_THREAD.load(Ordering::SeqCst);
-    // Played on a thread of its own, which is its audio thread, then let go on this one.
-    let synth = std::thread::spawn(|| {
-        let mut synth = load("test.synth", &[]);
+    // Made and let go on this thread, played on one of its own, as an export's copy is.
+    let mut synth = load("test.synth", &[]);
+    let synth = std::thread::spawn(move || {
         let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
         synth.process(&[], &Transport::default(), &mut l, &mut r);
         synth

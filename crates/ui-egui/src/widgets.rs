@@ -760,10 +760,23 @@ pub struct Swept {
     pub path: Vec<(Pos2, Pos2)>,
     /// The undo key of the whole gesture.
     pub key: String,
+    /// Where it was pressed, and where the pointer has got to (where it was let go, once done).
+    pub origin: Pos2,
+    pub at: Pos2,
     /// The button was let go this frame after a drag or Escape.
     pub done: bool,
     /// Then, which of the frame's events let it go: that release is no click.
     release: Option<usize>,
+    /// Escape called it off.
+    off: bool,
+}
+
+impl Swept {
+    /// Its button was let go this frame after a drag Escape did not call off (not cut off by the
+    /// window losing focus).
+    pub fn finished(&self) -> bool {
+        self.release.is_some() && !self.off
+    }
 }
 
 impl Sweep {
@@ -812,7 +825,12 @@ impl Sweep {
     /// Where the pointer is, while the press held is a drag Escape has not called off and the
     /// pointer is in the window.
     pub fn at(&self) -> Option<Pos2> {
-        self.held.as_ref().filter(|held| held.drag && !held.off && !held.lost).map(|held| held.at)
+        self.stroke().map(|(_, at)| at)
+    }
+
+    /// Where the press held was made and where the pointer is, on the same terms as [`Sweep::at`].
+    pub fn stroke(&self) -> Option<(Pos2, Pos2)> {
+        self.held.as_ref().filter(|held| held.drag && !held.off && !held.lost).map(|held| (held.origin, held.at))
     }
 
     /// For each sweep this frame (the one held from before through its release, then each pressed
@@ -945,7 +963,16 @@ fn follow(ui: &Ui, mut held: Held, keep: &mut Option<Held>, cut: &mut Vec<(egui:
     let done = let_go && (held.drag || held.off);
     let release = release.filter(|_| done);
     let path = if held.drag { std::mem::take(&mut held.path) } else { Vec::new() };
-    let swept = (done || !path.is_empty()).then(|| Swept { button: held.button, path, key: held.key.clone(), done, release });
+    let swept = (done || !path.is_empty()).then(|| Swept {
+        button: held.button,
+        path,
+        key: held.key.clone(),
+        origin: held.origin,
+        at: held.at,
+        done,
+        release,
+        off: held.off,
+    });
     if !let_go {
         *keep = Some(held);
     }

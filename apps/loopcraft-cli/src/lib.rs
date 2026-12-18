@@ -4,8 +4,18 @@
 //! stdout, `error: <message>` on stderr.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Writes a line. A closed pipe (`loopcraft-cli commands | head`) is not worth an error: the rest
+/// of the output is dropped.
+macro_rules! outln {
+    ($to:expr, $($arg:tt)*) => {
+        drop(writeln!($to, $($arg)*))
+    };
+}
+
 mod args;
+mod craft;
 mod error;
+mod paths;
 
 use std::ffi::OsString;
 use std::io::{BufReader, Write};
@@ -18,16 +28,11 @@ use loopcraft_engine::package::{Format, Range, RenderOptions, Split, Tail};
 use loopcraft_engine::{COMMANDS, Session};
 use serde_json::{Value, json};
 
-use args::{Cli, Command, CommandsArgs, ControlArgs, ConvertArgs, Kind, McpArgs, PatternsArg, RenderArgs, RunArgs, SourceArgs, Step, TailArg, parse};
+use args::{
+    Cli, Command, CommandsArgs, ControlArgs, ConvertArgs, Kind, MadeArgs, McpArgs, PatternsArg, RenderArgs, RunArgs, ScoreArgs, ScriptArgs, SourceArgs, Step,
+    TailArg, parse,
+};
 use error::{CliError, unicode};
-
-/// Writes a line. A closed pipe (`loopcraft-cli commands | head`) is not worth an error: the rest
-/// of the output is dropped.
-macro_rules! outln {
-    ($to:expr, $($arg:tt)*) => {
-        drop(writeln!($to, $($arg)*))
-    };
-}
 
 /// The command line's clap definition.
 pub fn command() -> clap::Command {
@@ -64,6 +69,9 @@ where
 fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     match command {
         Command::Commands(a) => commands(&a, out),
+        Command::Describe(a) => craft::describe(&a.id, out).map_err(CliError::Script)?,
+        Command::Script(a) => script(&a, out, err)?,
+        Command::Score(a) => score(&a, out)?,
         Command::Info(a) => outln!(out, "{:#}", open(&a, err)?.inspect()),
         Command::Run(a) => run_commands(&a, out, err)?,
         Command::Render(a) => render(&a, out, err)?,
@@ -80,10 +88,15 @@ fn open(source: &SourceArgs, err: &mut dyn Write) -> Result<Session, CliError> {
     if let Some(name) = &source.demo {
         session.execute("file.openDemo", &json!({"name": name}))?;
     } else if let Some(path) = &source.project {
-        let opened = session.execute("file.open", &json!({"path": unicode(path)?}))?;
-        warnings(&opened, err);
+        open_project(&mut session, path, err)?;
     }
     Ok(session)
+}
+
+fn open_project(session: &mut Session, path: &Path, err: &mut dyn Write) -> Result<(), CliError> {
+    let opened = session.execute("file.open", &json!({"path": unicode(path)?}))?;
+    warnings(&opened, err);
+    Ok(())
 }
 
 fn warnings(answer: &Value, err: &mut dyn Write) {
@@ -93,12 +106,74 @@ fn warnings(answer: &Value, err: &mut dyn Write) {
 }
 
 fn commands(args: &CommandsArgs, out: &mut dyn Write) {
+    let filter = args.filter.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let listed = |id: &str, label: &str| [id, label].iter().any(|text| text.to_ascii_lowercase().contains(&filter));
     if args.json {
-        outln!(out, "{}", Session::default().control("engine.commands", &Value::Null).and_then(Result::ok).unwrap_or_default());
+        let mut all = Session::default().control("engine.commands", &Value::Null).and_then(Result::ok).unwrap_or_default();
+        if let Some(all) = all.as_array_mut() {
+            all.retain(|c| listed(c["id"].as_str().unwrap_or_default(), c["label"].as_str().unwrap_or_default()));
+        }
+        outln!(out, "{all}");
     } else {
-        for c in COMMANDS.iter() {
+        for c in COMMANDS.iter().filter(|c| listed(c.id, c.label)) {
             outln!(out, "{:<22} {:<28} {}", c.id, c.label, c.params);
         }
+    }
+}
+
+fn script(args: &ScriptArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let file = unicode(&args.file)?;
+    let outputs = Outputs::of(&args.made)?;
+    let mut session = Session::default();
+    if let Some(project) = &args.project {
+        open_project(&mut session, project, err)?;
+    }
+    craft::run_file(&mut session, file, args.made.quiet, out).map_err(CliError::Script)?;
+    outputs.write(&mut session, out)
+}
+
+fn score(args: &ScoreArgs, out: &mut dyn Write) -> Result<(), CliError> {
+    let sheet = unicode(&args.from_tempo)?;
+    let outputs = Outputs::of(&args.made)?;
+    let text = craft::read_text(sheet, loopcraft_engine::scripts::MAX_BYTES).map_err(CliError::Script)?;
+    let tempo: Value = serde_json::from_str(&text).map_err(|e| CliError::Script(format!("{sheet}: {e}")))?;
+    let steps = craft::score_from_tempo(&tempo, args.root).map_err(CliError::Script)?;
+    let text = craft::script_text(&steps).map_err(CliError::Script)?;
+    if let Some(path) = &args.emit {
+        craft_atomic::atomic_write(path, text.as_bytes()).map_err(|source| CliError::File { path: path.clone(), source })?;
+    }
+    let numbered: Vec<_> = steps.into_iter().enumerate().map(|(i, s)| (i + 1, s)).collect();
+    let mut session = Session::default();
+    craft::run_steps(&mut session, &numbered, "score", args.made.quiet || args.made.bounce.is_some(), out).map_err(CliError::Script)?;
+    outputs.write(&mut session, out)
+}
+
+/// What `script` and `score` end with: the parameters of the `file.export` and the `file.save`,
+/// made before anything runs.
+struct Outputs([Option<(&'static str, Value)>; 2]);
+
+impl Outputs {
+    fn of(args: &MadeArgs) -> Result<Self, CliError> {
+        let bounce = match args.bounce() {
+            Some(bounce) => {
+                unicode(bounce.path)?;
+                Some(("file.export", bounce.params().map_err(CliError::Script)?))
+            }
+            None => None,
+        };
+        let save = match args.save.as_deref() {
+            Some(path) => Some(("file.save", json!({"path": unicode(path)?}))),
+            None => None,
+        };
+        Ok(Outputs([bounce, save]))
+    }
+
+    fn write(self, session: &mut Session, out: &mut dyn Write) -> Result<(), CliError> {
+        for (id, params) in self.0.into_iter().flatten() {
+            let result = session.execute(id, &params)?;
+            outln!(out, "{}", json!({"id": id, "result": result}));
+        }
+        Ok(())
     }
 }
 

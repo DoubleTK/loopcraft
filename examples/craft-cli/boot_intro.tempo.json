@@ -1,0 +1,12 @@
+{
+  "bpm": 104.0,
+  "beats_per_bar": 4,
+  "bar_secs": 2.3077,
+  "total_error_secs": 0.0,
+  "shots": [
+    {"name": "studio_logo", "start_s": 0.0, "bars": 2, "snapped_secs": 4.615},
+    {"name": "world_reveal", "start_s": 4.615, "bars": 3, "snapped_secs": 6.923},
+    {"name": "hero", "start_s": 11.538, "bars": 2, "snapped_secs": 4.615},
+    {"name": "title_card", "start_s": 16.154, "bars": 1, "snapped_secs": 2.308}
+  ]
+}

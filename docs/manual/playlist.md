@@ -44,13 +44,15 @@ Any kind of clip can go on any track.
 | Paint | Drag to lay copies of the selected pattern end to end along a track |
 | Delete | Click or drag over clips to remove them |
 | Mute | Click a clip to mute or unmute it |
-| Slice | Click a clip to cut it in two at the grid |
+| Slice | Click a clip to cut it in two at the grid. Drag up or down across lanes to cut every clip you cross (and no other clip of its group) at the grid line nearest where you let go; <kbd>Esc</kbd> calls the stroke off. The cuts undo together |
 | Select | Drag a box around clips, click one to pick it, drag the selection to move it |
 
 With any tool:
 
 - Right-click a clip to delete it; drag with the right button to delete every clip you pass over (only those: not the rest of their groups).
 - <kbd>Shift</kbd>+click adds a clip to the selection; <kbd>Shift</kbd>+drag drags a copy.
+  Hold <kbd>Shift</kbd>+<kbd>V</kbd> while you drag a pattern clip to drop a copy with its own copy of the pattern, so
+  you can edit it without changing the other clips. The copy keeps the clip's trim, and undo removes the clip and the pattern together.
 - <kbd>Ctrl</kbd>+click slices a clip; <kbd>Ctrl</kbd>+drag on empty space selects.
 - <kbd>Alt</kbd> while dragging leaves the grid.
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
@@ -270,13 +272,15 @@ Use it to save processor load on a finished track.
 ### Time markers
 
 While the song has markers, a lane under the ruler shows each as a tab in the colour of what it
-does, with a line down the grid. Click a tab to jump to it, drag it to move the marker (on the
-grid; <kbd>Alt</kbd>: off it; the whole drag is one step to undo), double-click it to rename it,
-right-click it for its menu.
+does, with a line down the grid. Click a tab to jump to the marker. Double-click the tab to jump
+there and select the time up to the next marker, or to the song end for the last marker.
+<kbd>Ctrl</kbd>+click the tab's left edge to select the same range while keeping the playhead
+in place. Drag the tab to move the marker on the grid, or hold <kbd>Alt</kbd> to move it off
+the grid. The whole drag is one step to undo.
 
 ### What a marker does
 
-Right-click a marker to choose what it does in song mode, or to delete it.
+Right-click a marker to rename it, choose what it does in song mode, or delete it.
 
 ![The right-click menu of a time marker](images/marker-menu.png)
 
@@ -356,6 +360,10 @@ in a bar of the signature at the playhead).
   are; one that lands inside a bar moves on to the next bar line.
 
 ## Time selection
+
+<kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Return</kbd> on macOS) over the playlist
+selects the time from the earliest start of the selected clips to the latest end; with no clips
+selected, it selects the stretch in view. The clips, the zoom and the loop region stay as they are.
 
 Right-click the selected stretch of the ruler.
 

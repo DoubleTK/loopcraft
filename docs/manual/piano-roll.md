@@ -41,6 +41,14 @@ or shorter by as much, and no note gets shorter than one grid cell (<kbd>Alt</kb
 go on the grid line you began on, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one
 undo step.
 
+With notes selected, a round handle sits on the ruler where the selection ends. Drag it to stretch
+or squeeze the selection as a phrase: from the earliest selected start, the gaps between the notes
+and their lengths scale together, so the rhythm keeps its shape. The handle ends on the grid line
+nearest the pointer (<kbd>Alt</kbd> ignores snap) and the phrase is never shorter than one grid cell.
+Let go where you began, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one undo step.
+With the keyboard on the handle (<kbd>Tab</kbd> to it), <kbd>Left</kbd> and <kbd>Right</kbd> move the
+phrase's end a grid cell (with <kbd>Ctrl</kbd> a bar), each press an undo step of its own.
+
 Click a key at the left to hear it.
 
 ## Selection and clipboard
@@ -165,8 +173,10 @@ at. The flag goes with the note through copy, paste, the note tools and undo.
 
 ## The event lane
 
-The strip under the grid shows one stem per note. Drag a stem's handle up or down. The button at its
-left chooses what the stems show (**Velocity**, **Pan**, **Fine pitch**, **Filter cutoff**,
+The strip under the grid shows one stem per note. Drag a stem's handle up or down. To give several
+notes one value, hold Shift, press at that height and drag across them: every stem the pointer
+crosses takes the value where you pressed, and one undo puts them all back. The button at the
+strip's left chooses what the stems show (**Velocity**, **Pan**, **Fine pitch**, **Filter cutoff**,
 **Resonance** or **Release**) and offers **LFO…** and
 **Scale levels…** to shape them across many notes.
 
@@ -180,8 +190,9 @@ pattern shown, for the channel shown, starting there:
 
 - **A MIDI file:** its notes. A file that splits into more than one import part (by default one
   part per MIDI channel for a format 0 file, one per track for the other formats) opens the
-  [import dialog](files.md) set to **Into pattern**, to take one part or all of them; a file of
-  one part goes straight in.
+  [import dialog](files.md) set to **Into pattern**, to take one part or all of them and to choose
+  its MIDI channels, as does a file of one part that plays on more than one MIDI channel; a file
+  of one part on one MIDI channel goes straight in.
 - **A pattern:** the notes that pattern holds for the channel shown, its start on the line. A
   pattern with no notes for the channel cannot be dropped.
 
