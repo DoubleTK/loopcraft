@@ -1313,11 +1313,20 @@ mod tests {
         assert_eq!((*s.project == *project, s.view.arrange.armed, vox(&s)), (true, Some(3), Some("Vox".into())));
     }
 
+    fn vox(s: &Session) -> Option<String> {
+        s.view.arrange.armed.and_then(|t| s.project.tracks.get(t)).map(|t| t.name.clone())
+    }
+
+    fn arm(s: &mut Session, track: usize) {
+        run(s, "playlist.armTrack", json!({"track": track, "on": true}));
+    }
+
+    fn script(s: &mut Session, text: &str) -> crate::Result<Value> {
+        s.execute("script.run", &json!({"text": text}))
+    }
+
     #[test]
-    fn each_history_step_says_whether_its_undo_or_redo_disarms() {
-        let vox = |s: &Session| s.view.arrange.armed.and_then(|t| s.project.tracks.get(t)).map(|t| t.name.clone());
-        let arm = |s: &mut Session, t: usize| run(s, "playlist.armTrack", json!({"track": t, "on": true}));
-        let script = |s: &mut Session, text: &str| s.execute("script.run", &json!({"text": text}));
+    fn a_failed_script_brings_back_the_step_before_it_still_disarming() {
         let mut s = Session::default();
         run(&mut s, "playlist.track", json!({"track": 3, "name": "Vox"}));
         arm(&mut s, 3);
@@ -1329,7 +1338,10 @@ mod tests {
         assert_eq!((s.view.arrange.armed, vox(&s)), (Some(4), Some("Vox".into())));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.view.arrange.armed, None, "the insert went back: the arm must not stay on row 4");
+    }
 
+    #[test]
+    fn a_tempo_script_after_a_track_script_undone_keeps_the_arm() {
         // A script that moves the armed track among tracks like it, disarmed by hand and undone:
         // a tempo-only script after it is not taken for it.
         let mut s = Session::default();
@@ -1342,7 +1354,10 @@ mod tests {
         script(&mut s, "transport.tempo {\"bpm\": 100}").unwrap();
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.view.arrange.armed, Some(20), "a tempo change undone keeps the arm");
+    }
 
+    #[test]
+    fn a_script_that_undoes_a_track_step_disarms_when_undone_or_redone() {
         // A script that undoes a track insert made from the playlist: its own undo and redo put
         // the inserted track back and take it away again, so each disarms.
         let mut s = Session::default();
