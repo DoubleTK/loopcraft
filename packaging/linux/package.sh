@@ -85,7 +85,7 @@ install -Dm755 "$BIN/loopcraft-cli" "$STAGE/usr/bin/loopcraft-cli"
 # site-functions on Fedora and openSUSE; the deb also links the completion into Debian's
 # vendor-completions (nfpm.yaml).
 CLI_DOCS="$CARGO_TARGET_DIR/release/examples/man-and-completions"
-if [ ! -x "$CLI_DOCS" ]; then
+if [[ ! -x "$CLI_DOCS" ]]; then
   echo "error: $CLI_DOCS is not built (cargo build --release -p loopcraft-cli --example man-and-completions)" >&2
   exit 1
 else

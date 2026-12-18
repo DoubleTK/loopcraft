@@ -857,17 +857,12 @@ mod x11 {
 
         #[test]
         fn a_file_closed_while_watched_ends_rather_than_spinning() {
-            let mut fds = [0 as c_int; 2];
-            // SAFETY: a pipe of our own, closed at once.
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-            // SAFETY: our own pipe, closed once.
-            unsafe {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
-            }
+            // A descriptor that is never open. One closed here could be reused at once by a test
+            // running beside this one.
+            let closed = c_int::MAX - 8;
             // poll answers at once for a file that is not open: that is its end, for its handler.
-            assert!(wait(&[fds[0]], Duration::from_secs(5)));
-            assert_eq!(readable(&[fds[0]]), vec![super::super::Ready::Ended]);
+            assert!(wait(&[closed], Duration::from_secs(5)));
+            assert_eq!(readable(&[closed]), vec![super::super::Ready::Ended]);
         }
 
         #[test]

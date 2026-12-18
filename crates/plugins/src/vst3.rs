@@ -862,7 +862,7 @@ impl Instance {
             format!("{name} crashed as it started: {}", guard::describe(code))
         };
         // SAFETY: a component the factory made, started as VST3 says, with our host as its context.
-        let started = guard::call(|| unsafe { component.initialize(context) }).map_err(&stopped)?;
+        let started = guard::call(|| unsafe { component.initialize(context) }).map_err(stopped)?;
         if started != kResultOk {
             return Err(format!("{name} would not start"));
         }
@@ -870,11 +870,11 @@ impl Instance {
         // Its controller: a class of its own, or the component itself.
         let mut controller_cid: TUID = [0; 16];
         // SAFETY: the component's own answer, into a plain id.
-        let named = guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }).map_err(&stopped)? == kResultOk;
+        let named = guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }).map_err(stopped)? == kResultOk;
         let (controller, separate) = match named.then(|| module.create::<IEditController>(&controller_cid)).flatten() {
             Some(controller) => {
                 // SAFETY: as for the component.
-                let ok = guard::call(|| unsafe { controller.initialize(context) }).map_err(&stopped)? == kResultOk;
+                let ok = guard::call(|| unsafe { controller.initialize(context) }).map_err(stopped)? == kResultOk;
                 (ok.then_some(controller), true)
             }
             None => (component.cast::<IEditController>(), false),

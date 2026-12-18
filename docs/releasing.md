@@ -105,7 +105,8 @@ lints the workflows, scripts and Linux metadata on every change to them.
 | Windows 11 ARM64 | `loopcraft-<v>-windows-arm64.msi`, `loopcraft-<v>-windows-arm64-portable.zip` | cross-compiled on `windows-latest` |
 | Linux x86_64 | `loopcraft-<v>-linux-x86_64.{AppImage,AppImage.zsync,deb,rpm,tar.gz,flatpak}` | `ubuntu-22.04` (Flatpak: `ubuntu-24.04`) |
 | Linux aarch64 | `loopcraft-<v>-linux-aarch64.{AppImage,AppImage.zsync,deb,rpm,tar.gz,flatpak}` | `ubuntu-22.04-arm` (Flatpak: `ubuntu-24.04-arm`) |
-| FreeBSD 14 x86_64 | `loopcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 14.3 VM on `ubuntu-latest` |
+| FreeBSD 15.1 x86_64 | `loopcraft-<v>-freebsd-x86_64.{tar.gz,pkg}` | a FreeBSD 15.1 VM on `ubuntu-latest` |
+| FreeBSD 15.1 aarch64 | `loopcraft-<v>-freebsd-aarch64.{tar.gz,pkg}` | cross-compiled in a FreeBSD 15.1 x86_64 VM on `ubuntu-latest` |
 | Web | `loopcraft-web-<v>.zip` (a static site; see [web.md](web.md)) | `ubuntu-latest` |
 
 Plus `SHA256SUMS.txt`. The installers contain both `loopcraft` and `loopcraft-cli`, and make
