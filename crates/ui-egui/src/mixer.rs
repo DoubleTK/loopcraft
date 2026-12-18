@@ -618,25 +618,29 @@ fn effects(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     // its rows run past the foot of the window.
     let rows = SLOTS.max(ins.effects.len() + 1).min(MAX_EFFECTS);
     let body = Rect::from_min_max(rect.min + vec2(0.0, 24.0), rect.max);
-    let (page, total) = (body.height().max(1.0), 4.0 + SLOT_H * rows as f32);
-    if ui.rect_contains_pointer(body) && !egui::Popup::is_any_open(ui.ctx()) {
+    let visible = body.intersect(ui.clip_rect());
+    let (page, total) = (visible.height().max(1.0), 4.0 + SLOT_H * rows as f32);
+    if ui.rect_contains_pointer(visible) && !egui::Popup::is_any_open(ui.ctx()) {
         app.mixer.rack -= ui.input(|i| i.smooth_scroll_delta.y);
     }
     app.mixer.rack = app.mixer.rack.clamp(0.0, (total - page).max(0.0));
     let (scroll, scrolls) = (app.mixer.rack, total > page);
-    let rail = Rect::from_min_max(pos2(body.right() - 8.0, body.top()), body.max);
-    if scrolls && let Some(to) = widgets::scrollbar(app, ui, &p, "mixer.rackScroll", rail, scroll, page, total, "Scroll through the effect slots") {
+    let rail = Rect::from_x_y_ranges(body.right() - 8.0..=body.right(), visible.y_range());
+    if scrolls
+        && rail.intersect(visible).is_positive()
+        && let Some(to) = widgets::scrollbar(app, ui, &p, "mixer.rackScroll", rail, scroll, page, total, "Scroll through the effect slots")
+    {
         app.mixer.rack = to;
     }
     let right = if scrolls { rail.left() - 2.0 } else { rect.right() - 6.0 };
-    let clip = body.with_max_x(right).intersect(ui.clip_rect());
+    let clip = body.with_max_x(right).intersect(visible);
     let mut rack = ui.new_child(egui::UiBuilder::new().max_rect(body));
     rack.set_clip_rect(clip);
     let p = p.with_clip_rect(clip);
     // In the frame a drag is let go, egui no longer counts it as dragged but as stopped.
     let (mut drop_at, dragged) = (None, ui.ctx().dragged_id().or_else(|| ui.ctx().drag_stopped_id()));
     for s in 0..rows {
-        let top = body.top() + 2.0 + SLOT_H * s as f32 - scroll;
+        let top = visible.top() + 2.0 + SLOT_H * s as f32 - scroll;
         let row = Rect::from_min_max(pos2(rect.left() + 6.0, top), pos2(right, top + SLOT_H - 2.0));
         if !row.intersect(clip).is_positive() {
             // A slot dragged out of sight by the wheel goes on being dragged, and drops where it is let go.
@@ -1037,6 +1041,32 @@ mod tests {
         let (phase, source) = (egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
         h.event(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -dy), phase, modifiers: Modifiers::NONE, source });
         h.run_steps(30);
+    }
+
+    #[test]
+    fn clipped_floating_rack_scrolls_to_the_last_mix_knob() {
+        let mut h = harness();
+        let view = &mut h.state_mut().session.view;
+        view.layout = loopcraft_engine::views::Layout::Windows;
+        view.channel_rack = false;
+        view.playlist = false;
+        view.floating.mixer = true;
+        view.frames.mixer.rect = Some([40.0, 80.0, 960.0, 480.0]);
+        for _ in 0..MAX_EFFECTS {
+            h.state_mut().session.execute("mixer.addEffect", &json!({"insert": 2, "kind": "delay"})).unwrap();
+        }
+        run(&mut h, "mixer.select", json!({"insert": 2}));
+        let title = rect(&h, "panel.mixer.titlebar").center();
+        let rail = rect(&h, "mixer.rackScroll");
+        let down = 860.0 - rail.bottom() + SLOT_H * 5.0;
+        drag(&mut h, title, vec2(0.0, down));
+        let clipped = rect(&h, "mixer.rackScroll");
+        assert!(clipped.top() > rail.top() && clipped.height() < rail.height() - SLOT_H * 3.0 && clipped.bottom() <= 860.0);
+        wheel(&mut h, "mixer.rackScroll", 10_000.0);
+        let knob = rect(&h, "mixer.slot24.mix").center();
+        assert!(clipped.y_range().contains(knob.y));
+        drag(&mut h, knob, vec2(0.0, 25.0));
+        assert!(h.state().session.project.mixer[2].effects[24].mix < 1.0);
     }
 
     #[test]
