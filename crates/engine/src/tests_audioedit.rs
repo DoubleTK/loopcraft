@@ -361,15 +361,15 @@ fn a_slicer_file_too_large_to_load_again_is_foreseen_before_it_is_written() {
 
 #[test]
 fn a_slicer_file_is_refused_for_too_many_frames_or_bytes_and_never_written_empty() {
-    use crate::audioedit::{float_wav_bytes, slices_file_unfit};
+    use crate::audioedit::{float_wav_bytes, float_wav_unfit};
     let most = loopcraft_audiofile::MAX_FRAMES;
     // An hour of mono resampled from 48 to 96 kHz: under the byte limit, over the decoder's frames.
     let hour = 3600 * 96_000;
     assert!(float_wav_bytes(hour, 1, 3) < crate::MAX_FILE_BYTES);
-    assert!(slices_file_unfit(hour, 1, 3).is_some_and(|why| why.contains("frames")));
-    assert!(slices_file_unfit(most + 1, 1, 0).is_some() && slices_file_unfit(most, 1, 67).is_none());
-    assert!(slices_file_unfit(most, 4, 3).is_some_and(|why| why.contains("MB")));
-    assert_eq!(slices_file_unfit(8000, 2, 3), None);
+    assert!(float_wav_unfit(hour, 1, 3).is_some_and(|why| why.contains("frames")));
+    assert!(float_wav_unfit(most + 1, 1, 0).is_some() && float_wav_unfit(most, 1, 67).is_none());
+    assert!(float_wav_unfit(most, 4, 3).is_some_and(|why| why.contains("MB")));
+    assert_eq!(float_wav_unfit(8000, 2, 3), None);
     // Audio the encoder makes nothing of is an error, and no file is left behind.
     let (s, dir, _) = session("slicer-empty");
     let made = s.keep_marked_wav(&AudioBuffer::default(), &[1], loopcraft_audiofile::WavFormat::Float32, |n| format!("empty {n}.wav"));
@@ -398,6 +398,41 @@ fn no_more_markers_go_to_a_slicer_than_it_has_keys_for() {
 }
 
 #[test]
+fn a_playlist_send_refuses_oversized_or_unencodable_audio_before_placement() {
+    let (mut s, dir, _) = session("playlist-refused");
+    // Give the buffer an oversized layout without allocating gigabytes for its samples.
+    let mut channels = vec![Vec::new(); 1024];
+    channels[0].resize(1 << 20, 0.0);
+    for (buf, expected) in
+        [(AudioBuffer { sample_rate: 8000, channels }, "MB"), (AudioBuffer { sample_rate: 0, channels: vec![vec![0.25]] }, "WAV file could not be made")]
+    {
+        std::sync::Arc::make_mut(&mut s.bank).insert("vocal.wav".into(), std::sync::Arc::new(buf));
+        let before = s.project.clone();
+        let error = s.execute("audio.toPlaylist", &json!({})).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.project) && files(&dir) == 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_playlist_selection_keeps_float_peaks_after_reopening() {
+    let (mut s, dir, _) = session("playlist-float");
+    s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25, -1.5, 1.5, 0.25]] });
+    run(&mut s, "audio.select", json!({"from": 1, "to": 3}));
+    let preview = loopcraft_dsp::edit::cut(&shown(&s), 1, 3);
+    let sent = run(&mut s, "audio.toPlaylist", json!({}));
+    let path = sent["path"].as_str().unwrap();
+    assert_eq!(loopcraft_audiofile::decode(std::fs::read(path).unwrap(), Some("wav")).unwrap(), preview);
+    let song = dir.join("song.loopproj");
+    run(&mut s, "file.save", json!({"path": song}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "file.open", json!({"path": song}));
+    assert_eq!(**reopened.sample(path).unwrap(), preview);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_selection_goes_to_the_playlist_as_heard_on_a_clip_of_its_own() {
     let (mut s, dir, i) = session("to-playlist");
     // At 60 BPM a quarter note is a second: half a second is 48 ticks.
@@ -419,10 +454,10 @@ fn the_selection_goes_to_the_playlist_as_heard_on_a_clip_of_its_own() {
     assert_eq!((new.plugin.kind, new.plugin.sample.as_str(), s.project.channels.len()), (PluginKind::Sampler, path.as_str(), rack + 1));
     assert_eq!((placed.source.clone(), placed.start, placed.len), (ClipSource::Audio { channel: new.id }, 0, 48));
     assert_eq!(**s.sample(&path).unwrap(), preview);
-    // The file holds it too, to the 24 bits it is written in.
+    // The file holds the exact preview samples.
     let disk = loopcraft_audiofile::decode(std::fs::read(&path).unwrap(), Some("wav")).unwrap();
     assert_eq!((disk.frames(), disk.channels.len(), disk.sample_rate), (4000, 2, 8000));
-    assert!(disk.channels.iter().flatten().zip(preview.channels.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5));
+    assert_eq!(disk, preview);
     // The source is as it was, and the edits and the envelope are still in the editor.
     assert_eq!((s.project.channels[i].plugin.sample.as_str(), &**s.sample("vocal.wav").unwrap()), ("vocal.wav", &original));
     assert!(s.editor_pending() && s.view.audio_editor.edits == ["Gain"] && s.view.audio_editor.envelope.len() == 2);
@@ -458,6 +493,9 @@ fn the_selection_goes_to_the_playlist_as_heard_on_a_clip_of_its_own() {
     let before = s.project.clone();
     assert!(s.execute("audio.toPlaylist", &json!({"from": 300, "to": 300})).is_err());
     assert!(s.execute("audio.toPlaylist", &json!({"track": 9999})).is_err());
+    let rejected = dir.join("recordings").join("vocal clip 3.wav");
+    let rejected = rejected.to_str().unwrap();
+    assert!(s.sample(rejected).is_none() && !s.bank().onsets.contains_key(rejected));
     assert!(std::sync::Arc::ptr_eq(&before, &s.project) && files(&dir) == 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
