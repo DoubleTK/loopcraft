@@ -28,8 +28,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("file.exportFlac", "FLAC file…", "File/Export/FLAC file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Flac, Split::Single)),
     cmd("file.exportMp3", "MP3 file…", "File/Export/MP3 file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Mp3, Split::Single)),
     cmd("file.exportOgg", "OGG file…", "File/Export/OGG file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Ogg, Split::Single)),
-    cmd("file.exportZip", "Zipped loop package…", "File/Export/Zipped loop package…", "", "path", export_zip),
-    no_history(cmd("file.openZip", "Open zipped loop package…", "File/Open zipped loop package…", "", "path", open_zip)),
+    cmd("file.exportZip", "Zipped loop package…", "File/Export/Zipped loop package…", "", "path", |s, p| export_zip(s, p, MAX_PACKAGE_BYTES)),
+    no_history(cmd("file.openZip", "Open zipped loop package…", "File/Open zipped loop package…", "", "path", |s, p| open_zip(s, p, MAX_PACKAGE_BYTES))),
 ];
 
 /// The project inside a package (`project.` + [`crate::PROJECT_EXTENSION`]).
@@ -416,7 +416,7 @@ fn samplers(project: &mut Project) -> impl Iterator<Item = &mut String> {
     project.plugins_mut().flat_map(Plugin::files_mut)
 }
 
-fn export_zip(s: &mut Session, p: &Value) -> Result<Value> {
+fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let mut path = path_of(p)?.to_string();
     if Path::new(&path).extension().is_none() {
         path += ".zip";
@@ -473,33 +473,36 @@ fn export_zip(s: &mut Session, p: &Value) -> Result<Value> {
         *json = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
     }
     let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     // Atomic: a failed export never truncates an existing package.
     craft_atomic::atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(json!({"path": path, "samples": entries.len() - 1, "bytes": bytes.len(), "warnings": warnings}))
 }
 
+fn check_package_size(size: u64, limit: u64) -> std::io::Result<()> {
+    if size > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("package exceeds {limit} bytes")));
+    }
+    Ok(())
+}
+
 fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, format!("package exceeds {limit} bytes"));
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file"));
     }
-    if meta.len() > limit {
-        return Err(too_large());
-    }
+    check_package_size(meta.len(), limit)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     // Bound the read even if the file grows after the metadata check.
     std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(too_large());
-    }
+    check_package_size(bytes.len() as u64, limit)?;
     Ok(bytes)
 }
 
-fn open_zip(s: &mut Session, p: &Value) -> Result<Value> {
+fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
-    let bytes = read_package(Path::new(path), MAX_PACKAGE_BYTES).map_err(|e| io(&e))?;
+    let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
     let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
@@ -706,14 +709,24 @@ mod tests {
     }
 
     #[test]
-    fn stored_sample_package_is_refused_above_the_input_limit() {
+    fn export_and_open_share_the_inclusive_package_size_limit() {
         let dir = temp("package-size");
         let path = dir.join("sample.zip");
-        let bytes = zip::write(&[(PROJECT_ENTRY, b"{}".as_slice()), ("samples/a.wav", &[7; 8192])]).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        let size = bytes.len() as u64;
-        assert_eq!(read_package(&path, size).unwrap(), bytes);
-        assert!(read_package(&path, size - 1).unwrap_err().to_string().contains("exceeds"));
+        let params = json!({"path": path});
+        let mut s = Session::default();
+        s.add_sample("tone", tone(220.0));
+        sampler(&mut s, "tone", 0);
+        run(&mut s, "file.exportZip", params.clone());
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        assert_eq!(export_zip(&mut s, &params, size).unwrap()["bytes"], size);
+        let mut opened = Session::default();
+        assert_eq!(open_zip(&mut opened, &params, size).unwrap()["samples"], 1);
+        assert!(open_zip(&mut opened, &params, size - 1).unwrap_err().to_string().contains("exceeds"));
+
+        std::fs::write(&path, b"previous destination").unwrap();
+        assert!(export_zip(&mut s, &params, size - 1).unwrap_err().to_string().contains("exceeds"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous destination");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
