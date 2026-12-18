@@ -1902,8 +1902,18 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // (While the grid has the keyboard, deleting is its command's, by whatever key that is bound to.)
         if !resp.has_focus() && (pressed(Modifiers::NONE, Key::Delete) || pressed(Modifiers::NONE, Key::Backspace)) {
             let group = std::mem::take(&mut app.piano.selected);
-            if !group.is_empty() {
-                app.exec("note.removeMany", json!({"channel": channel, "indexes": group}));
+            if !group.is_empty() && app.exec("note.removeMany", json!({"channel": channel, "indexes": &group})).is_some() {
+                // Properties a click asked for in this frame follows its notes by place: the
+                // removed ones are gone (an identical note moved into a removed one's place is not
+                // it), and those after them move down.
+                if let Some(Pick::Props(Some(asked))) = &mut pick
+                    && (asked.channel, asked.pattern) == (ch.id, pattern)
+                {
+                    asked.notes.retain(|(i, _)| !group.contains(i));
+                    for (i, _) in &mut asked.notes {
+                        *i -= group.iter().filter(|&&g| g < *i).count();
+                    }
+                }
             }
         }
         let on_grid = || json!({"grid": tool_grid});
@@ -4888,5 +4898,35 @@ mod tests {
             assert_eq!(props_dialog(&h), Some((PROPS.to_string(), Some(96))), "the double-click asks about the note (batched: {batched})");
             assert_eq!(notes(&h), [(0, 96, 60), (192, 96, 64)], "nothing resized (batched: {batched})");
         }
+    }
+
+    #[test]
+    fn an_alt_click_deleted_in_its_frame_does_not_pass_to_an_identical_note() {
+        let mut h = harness();
+        // Two identical notes stacked at indexes 0 and 1, and another at 2.
+        for (start, key) in [(0, 60), (0, 60), (192, 64)] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": 96}));
+        }
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![0, 2];
+        h.run_steps(1);
+        // Pressed on the third note's edge; then, in one frame, let go with Alt where it was
+        // pressed (asking about the selection, 0 and 2), and Delete, which takes both.
+        let edge = cell(&h, 285.0, 64);
+        h.event(egui::Event::PointerMoved(edge));
+        h.event(button(edge, true, Modifiers::NONE));
+        h.run_steps(1);
+        let key = |pressed| egui::Event::Key { key: Key::Delete, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        h.input_mut().events.extend([
+            egui::Event::ModifiersChanged(Modifiers::ALT),
+            button(edge, false, Modifiers::ALT),
+            egui::Event::ModifiersChanged(Modifiers::NONE),
+            key(true),
+        ]);
+        h.run_steps(1);
+        h.event(key(false));
+        h.run_steps(2);
+        assert_eq!(notes(&h), [(0, 96, 60)], "both asked-about notes are deleted; the other stacked note is left");
+        assert_eq!(props_dialog(&h), None, "Properties does not pass to the note left in a deleted one's place");
     }
 }
