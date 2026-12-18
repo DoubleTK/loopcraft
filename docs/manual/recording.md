@@ -122,7 +122,9 @@ take away without writing a file.
 - **Arm a track:** the small red light on a playlist track's header. One track at a time. Takes
   land on it and are named after it ("Vocals take 1"); when everything else on that track plays
   through one mixer track, the take's channel does too. A track locked to its content cannot be
-  armed.
+  armed. The light follows its track when tracks are inserted, deleted or moved, and goes out when
+  the armed track is deleted, or when a step that put tracks elsewhere (a script's included) is
+  undone or redone. A script that fails puts the light back where it was, with the tracks.
 - **Punch:** with **Options ▸ Punch in and out** on, only what falls inside the time selection (or,
   with none, the loop region) is kept, placed at its start. Start the song before it to hear a
   run-up: that part is not kept.
@@ -227,7 +229,6 @@ It listens on the MIDI inputs switched on in the settings.
 - The project's own roadmap says recording is untested on hardware. The latencies the devices
   report have not been compared with a measurement on real hardware yet.
 - A song left to go round at its end (no loop region) makes one long take, not a take per pass.
-- Arming follows a track's place: inserting or deleting a track above the armed one moves the light.
 - MIDI notes, the pedal, the wheel and pressure are taken once a screen frame, so they can sound up
   to a frame late. Controller knobs, and a linked pedal or wheel, are handled by
   [controller links](automation.md#midi-controller-links).

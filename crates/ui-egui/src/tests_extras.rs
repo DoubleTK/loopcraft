@@ -581,6 +581,39 @@ fn a_marker_tab_jumps_the_playhead_and_drags_on_the_grid_in_one_undo_step() {
 }
 
 #[test]
+fn a_marker_tab_selects_its_section_on_double_click_or_ctrl_click_on_its_left_edge() {
+    const BAR: u32 = 384;
+    let mut rig = Rig::with(Session::default(), STEP);
+    rig.run("playlist.addClip", json!({"track": 0, "start": 0, "len": 8 * BAR}));
+    rig.run("marker.add", json!({"tick": 2 * BAR, "name": "Verse"}));
+    rig.run("marker.add", json!({"tick": 6 * BAR, "name": "Outro"}));
+    rig.click("transport.mode");
+    let time = |rig: &Rig| rig.app().session.view.arrange.time;
+    rig.double_click("playlist.marker0");
+    assert_eq!(time(&rig), Some((2 * BAR, 6 * BAR)), "bars 3–7");
+    assert_eq!(rig.app().transport.tick, (2 * BAR) as f64);
+    rig.run("playlist.selectTime", json!({}));
+    // Ctrl selects only from the left edge; further in, a click still jumps there.
+    let tab = rig.rect("playlist.marker0");
+    rig.click_at(tab.center(), json!({"ctrl": true}));
+    assert_eq!(time(&rig), None);
+    rig.run("transport.seek", json!({"tick": 0}));
+    rig.click_at(tab.left_center() + vec2(1.0, 0.0), json!({"ctrl": true}));
+    assert_eq!(time(&rig), Some((2 * BAR, 6 * BAR)), "the same range");
+    assert_eq!(rig.app().transport.tick, 0.0);
+    rig.double_click("playlist.marker1");
+    assert_eq!(time(&rig), Some((6 * BAR, 8 * BAR)), "the last marker selects to the song end, bar 9");
+    assert!(rig.app().prompt.is_none(), "a double-click renames nothing");
+
+    rig.run("marker.signature", json!({"bar": 5, "numerator": 4, "denominator": 4}));
+    rig.double_click("playlist.marker0");
+    assert_eq!(time(&rig), Some((2 * BAR, 4 * BAR)), "bars 3–5");
+    rig.run("playlist.selectTime", json!({}));
+    rig.click_at(rig.rect("playlist.marker0").left_center() + vec2(1.0, 0.0), json!({"ctrl": true}));
+    assert_eq!(time(&rig), Some((2 * BAR, 4 * BAR)), "the signature bounds both gestures");
+}
+
+#[test]
 fn the_overview_scrolls_by_its_window_zooms_by_its_edges_and_centres_where_clicked() {
     let mut rig = Rig::with(Session::default(), STEP);
     rig.run("file.openDemo", json!({}));

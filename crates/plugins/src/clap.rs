@@ -83,7 +83,8 @@ impl Library {
     pub fn open(path: &Path) -> Result<Arc<Library>, String> {
         let mut open = LIBRARIES.lock().unwrap_or_else(PoisonError::into_inner);
         open.retain(|(_, lib)| lib.strong_count() > 0);
-        if let Some(lib) = open.iter().find(|(at, _)| at == path).and_then(|(_, lib)| lib.upgrade()) {
+        // Its last copy may be let go of on another thread meanwhile: any one still held will do.
+        if let Some(lib) = open.iter().filter(|(at, _)| at == path).find_map(|(_, lib)| lib.upgrade()) {
             return Ok(lib);
         }
         // SAFETY: loading a plugin runs its initialisers: that is what loading it means. It runs
@@ -437,7 +438,7 @@ impl Instance {
         // A plugin that crashed may still call the host from a thread of its own: what the host
         // is made of is left for it, never let go of.
         let leave = |host: Box<clap_host>, data: Box<HostData>, code| {
-            std::mem::forget((host, data));
+            let _left = ManuallyDrop::new((host, data));
             stopped(code)
         };
         // SAFETY: the factory is the file's; `host` and `cid` outlive the call, and the host
@@ -1156,13 +1157,10 @@ impl Played for Clap {
 
 impl Drop for Clap {
     fn drop(&mut self) {
-        // Stopped here only on a thread that renders (CLAP: stop_processing is [audio-thread]). A
-        // copy let go elsewhere, as an export's or one taken out of the song, is deactivated as it
-        // is: CLAP lets deactivation come whatever the processing state.
-        if AUDIO.with(std::cell::Cell::get) {
-            self.silence();
-        }
-        // Deactivated and destroyed on the main thread, where CLAP wants it.
+        // Not told to stop processing first: that call is [audio-thread], and a thread is the audio
+        // thread only during a block, which a copy is never let go in. CLAP lets deactivation come
+        // whatever the processing state. Deactivated and destroyed on the main thread, where CLAP
+        // wants it.
         if let Some(instance) = self.instance.take() {
             main_thread::post(move || drop(instance));
         }

@@ -40,6 +40,14 @@ pub const COMMANDS: &[Command] = &[
         mixer_sidechain,
     ),
     cmd("mixer.soloOnly", "Solo this mixer track alone", "", "", "insert? (already the only solo: the solo goes)", solo_only),
+    cmd(
+        "mixer.soloRouted",
+        "Solo with its routing",
+        "",
+        "Alt+S",
+        "insert? (solos it and every track that sends into it or that it sends into, however indirectly; already so: the solo goes)",
+        solo_routed,
+    ),
     cmd("mixer.moveInsert", "Move mixer track", "", "", "insert?, to (index; the master stays first)", move_insert),
     cmd("mixer.addInsert", "Add mixer track", "", "", "after? (index; at the end when omitted)", add_insert),
     cmd(
@@ -325,11 +333,42 @@ fn track(s: &Session, p: &Value) -> Result<usize> {
 
 fn solo_only(s: &mut Session, p: &Value) -> Result<Value> {
     let i = track(s, p)?;
-    let alone = s.project.mixer.iter().enumerate().skip(1).all(|(n, ins)| ins.solo == (n == i));
+    solo_set(s, |n| n == i)
+}
+
+/// Solos the tracks `on` picks and no others, or, when exactly those are soloed already, ends the solo.
+fn solo_set(s: &mut Session, on: impl Fn(usize) -> bool) -> Result<Value> {
+    let alone = s.project.mixer.iter().enumerate().skip(1).all(|(n, ins)| ins.solo == on(n));
     for (n, ins) in s.edit().mixer.iter_mut().enumerate() {
-        ins.solo = !alone && n == i;
+        ins.solo = !alone && n > 0 && on(n);
     }
     Ok(json!({"solo": !alone}))
+}
+
+fn solo_routed(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = track(s, p)?;
+    let on = routed(&s.project.mixer, i);
+    solo_set(s, |n| on.get(n).copied().unwrap_or(false))
+}
+
+/// Insert `i` and every insert whose audio reaches it, or that its audio reaches, over the sends,
+/// however indirectly. A sidechain send links too: a silenced key would change what its effect does.
+fn routed(mixer: &[Insert], i: usize) -> Vec<bool> {
+    let feeds = |from: usize, to: usize| mixer.get(from).is_some_and(|ins| ins.sends.iter().any(|send| send.to == to && send.level > 0.0));
+    let mut on: Vec<bool> = (0..mixer.len()).map(|n| n == i).collect();
+    for downstream in [true, false] {
+        let mut queue = vec![i];
+        while let Some(at) = queue.pop() {
+            for n in 1..mixer.len() {
+                let linked = if downstream { feeds(at, n) } else { feeds(n, at) };
+                if let Some(seen) = on.get_mut(n).filter(|seen| linked && !**seen) {
+                    *seen = true;
+                    queue.push(n);
+                }
+            }
+        }
+    }
+    on
 }
 
 /// The insert index inside `target`, when it names one.
@@ -830,9 +869,11 @@ mod tests {
     fn stereo_width_narrows_to_mono_and_widens_only_the_side_after_reopening() {
         use loopcraft_audio::{PlayMode, render_offline};
         use loopcraft_audiofile::{WavFormat, encode_wav};
+        use loopcraft_dsp::pan_gains;
         let dir = std::env::temp_dir().join(format!("loopcraft-mixer-width-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let pulse: Vec<f32> = (0..8000).map(|i| if i % 400 < 40 { 0.1 } else { 0.0 }).collect();
+        // Each pulse starts after silence, clear of the de-click at the start of the sample.
+        let pulse: Vec<f32> = (0..8000).map(|i| if (8..48).contains(&(i % 400)) { 0.1 } else { 0.0 }).collect();
         // A session playing a stereo file through insert 1.
         let session = |name: &str, right: Vec<f32>| {
             let sample = dir.join(name);
@@ -842,15 +883,26 @@ mod tests {
             let added = s.execute("file.importSample", &json!({"path": sample})).unwrap();
             s.execute("channel.set", &json!({"channel": &added["channel"], "insert": 1})).unwrap();
             s.execute("playlist.addClip", &json!({"track": 0, "audio": &added["channel"], "start": 0})).unwrap();
-            s
+            (s, added["channel"].as_u64().unwrap() as usize)
         };
         let render = |s: &Session| render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Song, 0.0).channels;
         let side = |out: &[Vec<f32>]| out[0].iter().zip(&out[1]).map(|(l, r)| (l - r).abs()).fold(0.0, f32::max);
         let peak = |ch: &[f32]| ch.iter().fold(0.0f32, |m, x| m.max(x.abs()));
 
-        let mut s = session("left.wav", vec![0.0; 8000]);
+        let (mut s, sampler) = session("left.wav", vec![0.0; 8000]);
+        s.execute("channel.set", &json!({"channel": sampler, "volume": 0.7})).unwrap();
+        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.8})).unwrap();
         let neutral = render(&s);
-        assert!(peak(&neutral[0]) > 0.05 && peak(&neutral[1]) < 1e-6, "the pulse is on the left only");
+        // Neutral width reproduces the input at the channel's, the track's and the master's pan and level.
+        let (ch, ins, master) = (&s.project.channels[sampler], &s.project.mixer[1], &s.project.mixer[0]);
+        let left = ch.volume * ins.volume * master.volume * pan_gains(ch.pan).0 * pan_gains(ins.pan).0 * pan_gains(master.pan).0;
+        assert!(left > 0.05 && left < 0.7, "{left}");
+        let expected = [pulse.iter().map(|x| x * left).collect::<Vec<f32>>(), vec![0.0; pulse.len()]];
+        assert_eq!(neutral.len(), 2);
+        for (out, want) in neutral.iter().zip(&expected) {
+            assert!(out.len() >= want.len() && out[want.len()..].iter().all(|x| x.abs() < 1e-6));
+            assert!(out.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-6), "the pulse passes through unchanged");
+        }
         s.execute("mixer.set", &json!({"insert": 1, "width": 0.0})).unwrap();
         let assert_mono = |s: &Session| {
             let mono = render(s);
@@ -869,7 +921,7 @@ mod tests {
         assert_eq!(reopened.project.mixer[1].width, 2.0, "held to twice the width");
         assert!(side(&render(&reopened)) > side(&neutral), "widening increases the difference between the channels");
 
-        let mut same = session("both.wav", pulse.clone());
+        let (mut same, _) = session("both.wav", pulse.clone());
         let centred = render(&same);
         same.execute("mixer.set", &json!({"insert": 1, "width": 2.0})).unwrap();
         let widened = render(&same);
@@ -1070,6 +1122,58 @@ mod tests {
             run(&mut s, "mixer.pasteEffect", json!({"insert": 3}));
         }
         assert!(s.execute("mixer.pasteEffect", &json!({"insert": 3})).is_err(), "the track is full");
+    }
+
+    #[test]
+    fn a_track_holds_25_effects_that_save_reopen_and_all_play() {
+        use loopcraft_audio::{PlayMode, render_offline};
+        assert_eq!(MAX_EFFECTS, 25);
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let at = s.project.channels[0].insert;
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 0}));
+        run(&mut s, "playlist.addClip", json!({"track": 2, "start": 0}));
+        let peak = |s: &Session| render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Song, 0.2).peak();
+        let dry = peak(&s);
+        // Ten, an eleventh past the old limit, then pasted copies up to the last slot.
+        for kind in ["reverb", "delay", "filter", "chorus", "eq", "compressor", "distortion", "phaser", "flanger", "tremolo", "bitcrusher"] {
+            run(&mut s, "mixer.addEffect", json!({"insert": at, "kind": kind}));
+        }
+        for slot in 0..11 {
+            run(&mut s, "mixer.effect", json!({"insert": at, "slot": slot, "enabled": false}));
+        }
+        run(&mut s, "mixer.copyEffect", json!({"insert": at, "slot": 10}));
+        for _ in 11..MAX_EFFECTS - 1 {
+            run(&mut s, "mixer.pasteEffect", json!({"insert": at}));
+        }
+        run(&mut s, "mixer.addEffect", json!({"insert": at, "kind": "widener"}));
+        let last = MAX_EFFECTS - 1;
+        run(&mut s, "mixer.effect", json!({"insert": at, "slot": last, "param": "gain", "value": -24.0, "mix": 0.9}));
+        // The last effect plays: it takes the track down by its gain.
+        let wet = peak(&s);
+        assert!(wet > 0.0 && wet < dry * 0.25, "{wet} of {dry}");
+        // A 26th is refused, by any way in, and the chain stays as it was.
+        let full = s.project.mixer[at].effects.clone();
+        assert_eq!((full.len(), full[last].plugin.kind.id(), full[last].mix), (MAX_EFFECTS, "widener", 0.9));
+        for (id, p) in [("mixer.addEffect", json!({"insert": at, "kind": "reverb"})), ("mixer.pasteEffect", json!({"insert": at}))] {
+            assert!(s.execute(id, &p).is_err(), "{id}");
+            assert_eq!(s.project.mixer[at].effects, full);
+        }
+
+        // The project and a saved track state both bring all 25 back, in order and as they were set.
+        let dir = std::env::temp_dir().join(format!("loopcraft-full-rack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = run(&mut s, "file.save", json!({"path": dir.join("full").to_str().unwrap()}))["path"].clone();
+        let state = run(&mut s, "mixer.saveState", json!({"insert": at, "path": dir.join("full").to_str().unwrap()}))["path"].clone();
+        let mut opened = Session::default();
+        run(&mut opened, "file.open", json!({"path": project}));
+        assert_eq!(opened.project.mixer[at].effects, full);
+        assert!(peak(&opened) < dry * 0.25);
+        opened.insert = 5;
+        assert_eq!(run(&mut opened, "mixer.loadState", json!({"path": state}))["effects"], json!(MAX_EFFECTS));
+        let kinds = |effects: &[EffectSlot]| effects.iter().map(|fx| (fx.plugin.clone(), fx.mix, fx.enabled)).collect::<Vec<_>>();
+        assert_eq!(kinds(&opened.project.mixer[5].effects), kinds(&full));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1605,6 +1709,63 @@ mod tests {
         );
         assert_eq!(layout(&mut s, json!({"layout": "large"})), Ok(json!("large")));
         assert!(layout(&mut s, json!({"layout": "huge"})).is_err() && s.view.mixer_layout == MixerLayout::Large);
+    }
+
+    #[test]
+    fn a_bus_solos_with_its_sources_and_destinations_in_one_undo_step() {
+        use loopcraft_audio::{PlayMode, render_offline};
+        let mut s = Session::default();
+        // Channels 0 and 1 play into inserts 1 and 2, which feed only bus 3; 3 feeds only insert 4.
+        // Channel 2 plays into insert 5, straight to the master. Channel 3 plays into insert 6,
+        // which only keys the compressor on bus 3.
+        for (channel, insert) in [(0, 1), (1, 2), (2, 5), (3, 6)] {
+            s.execute("channel.set", &json!({"channel": channel, "insert": insert})).unwrap();
+            s.execute("channel.step", &json!({"channel": channel, "step": 0})).unwrap();
+        }
+        for (insert, to) in [(1, 3), (2, 3), (3, 4)] {
+            s.execute("mixer.routeTo", &json!({"insert": insert, "to": to})).unwrap();
+        }
+        s.execute("mixer.route", &json!({"insert": 6, "to_master": false})).unwrap();
+        s.execute("mixer.sidechain", &json!({"insert": 6, "to": 3, "on": true})).unwrap();
+        let mut keyed = Plugin::new(PluginKind::Compressor);
+        // Threshold, ratio, attack, release, detector: sidechain.
+        assert!([(0, -30.0), (1, 20.0), (2, 1.0), (3, 40.0), (5, 1.0)].into_iter().all(|(i, v)| keyed.set(i, v)));
+        s.edit().mixer[3].effects = vec![EffectSlot { plugin: keyed, ..EffectSlot::default() }];
+        s.execute("mixer.set", &json!({"insert": 7, "solo": true, "muted": true})).unwrap();
+        let solos = |s: &Session| s.project.mixer.iter().enumerate().filter(|(_, ins)| ins.solo).map(|(i, _)| i).collect::<Vec<_>>();
+        let before = s.project.mixer.clone();
+
+        assert_eq!(s.execute("mixer.soloRouted", &json!({"insert": 3})).unwrap(), json!({"solo": true}));
+        assert_eq!(solos(&s), [1, 2, 3, 4, 6], "the sidechain source stays in, the other solo is left out");
+        assert!((1..=4).all(|i| s.project.insert_audible(i)) && !s.project.insert_audible(5));
+        // Both sources reach the master through insert 4, the key still drives the compressor and
+        // insert 5 is silent: the same as no solo with insert 5 muted. Without either source, or
+        // the key, or with everything playing, it is not the same.
+        let render = |muted: &[usize]| {
+            let mut p = (*s.project).clone();
+            for (i, ins) in p.mixer.iter_mut().enumerate() {
+                (ins.solo, ins.muted) = (false, ins.muted || muted.contains(&i));
+            }
+            render_offline(std::sync::Arc::new(p), s.bank(), 22050, PlayMode::Pattern(0), 0.2).channels
+        };
+        let soloed = render_offline(s.project.clone(), s.bank(), 22050, PlayMode::Pattern(0), 0.2);
+        assert!(soloed.peak() > 0.01);
+        assert_eq!(soloed.channels, render(&[5]));
+        assert_ne!(soloed.channels, render(&[]));
+        assert_ne!(soloed.channels, render(&[1, 5]), "insert 1 is heard");
+        assert_ne!(soloed.channels, render(&[2, 5]), "insert 2 is heard");
+        assert_ne!(soloed.channels, render(&[5, 6]), "the key ducks the bus");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project.mixer, before, "one undo: the old solo, the sends and the mutes as they were");
+        // Again on the same track (the selection here) ends the solo; the master is refused.
+        s.execute("mixer.soloRouted", &json!({"insert": 3})).unwrap();
+        s.insert = 3;
+        assert_eq!(s.execute("mixer.soloRouted", &json!({})).unwrap(), json!({"solo": false}));
+        assert!(solos(&s).is_empty() && s.execute("mixer.soloRouted", &json!({"insert": 0})).is_err());
+        // From a source: its destinations down to the master, not the other source.
+        s.execute("mixer.soloRouted", &json!({"insert": 1})).unwrap();
+        assert_eq!(solos(&s), [1, 3, 4]);
     }
 
     #[test]

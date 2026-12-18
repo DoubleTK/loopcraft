@@ -196,6 +196,7 @@ audio as the chain has left it.
 | `audio.marker` | `at?` (the cursor) adds one, `remove` (index), `clear` |
 | `audio.markersToPads` | A new Drum Pads channel, a pad for each stretch between the markers (16 at most), on the sample with the edits applied |
 | `audio.markersToSlicer` | A new Slicer channel in Markers mode on a new file of the sample as heard (edits and envelope; they stay in the editor) holding the markers as cue points (67 inside the sample at most: a slice per key); answers `channel`, `slices` and `path` |
+| `audio.toPlaylist` | `from?`, `to?` (the selection, else the whole sample), `tick?` (the song position), `track?` (the first with no clips): the audio as heard (edits and envelope; they stay in the editor) written as `<name> clip <n>.wav` and placed as `record.import` places a take, a new sampler channel and an audio clip as long as the audio, one undo step; answers what `record.import` does, with `from`, `to` and `frames` |
 | `audio.measure` | `from?`, `to?`: `peak` and `rms` (dBFS), `lufs` (integrated, BS.1770; `null` for silence) |
 | `audio.tempo` | `from?`, `to?`, `set?` (the sampler's stretch tempo). Answers `bpm`; an error with no steady beat |
 | `audio.batch` | `folder`, `out?` (`"<folder> processed"`; never the folder itself), `ops?` (`["mono", {"op": "normalize", "db": -1}, …]`; the dialog's when omitted: `view.audio_editor.batch`), `background?`. Every audio file of the folder (not its subfolders) is read, edited and written as a WAV under a free name; answers `files`, `skipped` (with why) and `count`. Cancelled, it takes back what it wrote |
@@ -339,9 +340,10 @@ carried out"`. It is never carried out later. Make the window visible and send i
 that was taken on may take up to 30 s to answer. The headless MCP server (`loopcraft-cli mcp`
 without `--bridge`) has no window and is not affected.
 
-- `ui.click` takes `"double": true` for a double-click: a fader goes to 0 dB, a knob to its default,
-  a mixer strip's head, a playlist track's name and a time marker ask for a name, an automation
-  clip opens in its editor, a note opens its properties, the title bar maximises the window.
+- `ui.click` takes `"double": true` for a double-click. A fader goes to 0 dB and a knob returns to
+  its default. A mixer strip's head and a playlist track's name ask for a name. A time marker
+  selects its section. An automation clip opens in its editor, a note opens its properties, and
+  the title bar maximises the window.
 - `ui.move` puts the pointer over a control or a point without pressing: its hint, a tool's cursor.
   The headless snapshot example takes `--stdin` to be driven a request at a time the same way.
 - `ui.key` takes `"action": "down"` or `"up"` for a key that is held (a note of the typing keyboard,

@@ -272,13 +272,15 @@ Use it to save processor load on a finished track.
 ### Time markers
 
 While the song has markers, a lane under the ruler shows each as a tab in the colour of what it
-does, with a line down the grid. Click a tab to jump to it, drag it to move the marker (on the
-grid; <kbd>Alt</kbd>: off it; the whole drag is one step to undo), double-click it to rename it,
-right-click it for its menu.
+does, with a line down the grid. Click a tab to jump to the marker. Double-click the tab to jump
+there and select the time up to the next marker, or to the song end for the last marker.
+<kbd>Ctrl</kbd>+click the tab's left edge to select the same range while keeping the playhead
+in place. Drag the tab to move the marker on the grid, or hold <kbd>Alt</kbd> to move it off
+the grid. The whole drag is one step to undo.
 
 ### What a marker does
 
-Right-click a marker to choose what it does in song mode, or to delete it.
+Right-click a marker to rename it, choose what it does in song mode, or delete it.
 
 ![The right-click menu of a time marker](images/marker-menu.png)
 
@@ -375,6 +377,7 @@ Right-click the selected stretch of the ruler.
 | Insert silence | Opens a gap as long as the selection; clips across its start are cut there |
 | Insert time | Opens the same gap, but only the clips from its start on move later; a clip across its start stays whole |
 | Loop | Makes the selection the loop region |
+| Add markers | Adds a time marker at its start and one at its end, in one step to undo |
 | Select clips | Selects the clips inside it |
 | Zoom | Zooms to it |
 | Deselect | |

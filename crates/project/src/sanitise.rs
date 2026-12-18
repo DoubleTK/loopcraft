@@ -27,7 +27,7 @@ pub const MAX_CHANNELS: usize = 1 << 24;
 /// Mixer tracks a project holds at most, the master included.
 pub const MAX_INSERTS: usize = 126;
 /// Effect slots per mixer track.
-pub const MAX_EFFECTS: usize = 10;
+pub const MAX_EFFECTS: usize = 25;
 /// The most points an automation curve holds.
 pub const MAX_POINTS: usize = 1 << 14;
 /// The most controller links a project holds.

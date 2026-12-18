@@ -1,7 +1,7 @@
 # Mixer
 
 What you can do here: set the level and pan of each mixer track, route tracks into one another,
-send part of a track to another, key a compressor from another track, and load up to ten effects on
+send part of a track to another, key a compressor from another track, and load up to 25 effects on
 each track.
 
 Open it with <kbd>F9</kbd>.
@@ -18,9 +18,9 @@ From top to bottom of a strip:
 | Control | What it does |
 |---|---|
 | Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click) to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again, and so does moving, adding or deleting a mixer track, or an undo or redo. Double-click to rename it. Right-click for the track menu |
-| Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone |
+| Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone. <kbd>Alt</kbd>+click (or <kbd>Alt</kbd>+<kbd>S</kbd> for the selected track) to solo it with every track routed into or out of it, so a bus keeps its sources and its way to the master; do it again to end the solo |
 | Upper knob | Pan |
-| Lower knob | Stereo width. Drag from 0% (mono) to 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
+| Lower knob | Stereo width. Turn it clockwise to narrow toward 0% (mono) and counterclockwise to widen toward 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
 | Readout | The highest peak since the last reset, in dB. It turns red once the track has gone over 0 dB. Click to reset |
 | Fader and meter | Level. Drag; hold <kbd>Alt</kbd> for fine steps; double-click for 0 dB. With several tracks selected, the fader of any of them sets them all to the same level, as one undo step. Right-click for **Create automation clip**, **Link to controller…** and **Reset this track** |
 | Small knob and light at the foot | Routing from the selected track: see below |
@@ -53,7 +53,9 @@ To duck one track under another without a compressor, put a
 
 ## Effects
 
-The rack at the right belongs to the selected track and has ten slots.
+The rack at the right belongs to the selected track and starts with ten slots. Once they fill, a
+new empty slot appears under the last effect, up to 25. When the slots run past the foot of the
+mixer, scroll the rack with the wheel or the bar at its right.
 
 ![The list of effects that opens from an empty slot, with a search field at its top](images/mixer-add-effect.png)
 
@@ -83,7 +85,7 @@ an effect from the [browser](browser.md) onto a strip.
 Right-click a strip's name: **Rename…**, **Color…**, **Route *channel* here** (the channel selected
 in the rack), **Copy state to** (name, colour, level, pan, polarity, width and effects to another
 track; routing stays), **Reverse polarity**, **Stereo width**, **Move left**, **Move right**,
-**Add track after**, **Save state…** and **Load state…** (a `.loopmix` file), **Reset**,
+**Solo with its routing** (as <kbd>Alt</kbd>+click on the light), **Add track after**, **Save state…** and **Load state…** (a `.loopmix` file), **Reset**,
 **Delete track**.
 
 **Reverse polarity** flips both channels after the track's level and pan controls. If two aligned

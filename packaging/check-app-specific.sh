@@ -17,6 +17,23 @@ for f in man/man1/loopcraft-cli.1 share/bash-completion/completions/loopcraft-cl
   grep -q "/$f$" <<<"$listing" || { echo "error: $f is missing from the FreeBSD package" >&2; exit 1; }
 done
 
+# A cross build, as the release workflow does for aarch64 in an x86_64 VM: the binaries come from
+# target/<triple>/release and must not be run, the man page example from the host's target/release.
+cross="$target/aarch64-unknown-freebsd/release"
+mkdir -p "$cross" "$target/release" "$target/fake-bin"
+cp -R "$target/freebsd-package/stub-bin/examples" "$target/release/"
+for b in loopcraft loopcraft-cli; do
+  printf '#!/bin/sh\necho "error: ran the cross-built %s" >&2\nexit 1\n' "$b" >"$cross/$b"
+done
+cat >"$target/fake-bin/uname" <<'EOF'
+#!/bin/sh
+case "$1" in -s) echo FreeBSD ;; *) echo amd64 ;; esac
+EOF
+chmod 755 "$cross"/* "$target/fake-bin/uname"
+PATH="$target/fake-bin:$PATH" CARGO_TARGET_DIR="$target" DIST="$target/dist" \
+  CARGO_BUILD_TARGET=aarch64-unknown-freebsd bash packaging/freebsd/package.sh --skip-build
+tar -xzOf "$target"/dist/loopcraft-*-freebsd-aarch64.tar.gz --wildcards '*/bin/loopcraft-cli' | cmp - "$cross/loopcraft-cli"
+
 python3 - <<'PYEOF'
 import yaml
 manifests = []

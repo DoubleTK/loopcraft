@@ -920,7 +920,7 @@ fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
 fn drag_start<'a>(s: &'a Session, command: &str, p: &Value) -> &'a std::sync::Arc<Project> {
     if let Some(key) = text(p, "drag")
         && s.last_drag.as_deref().and_then(|d| d.split_once(':')) == Some((command, key))
-        && let Some((start, _)) = s.undo.last()
+        && let Some((start, ..)) = s.undo.last()
     {
         return start;
     }

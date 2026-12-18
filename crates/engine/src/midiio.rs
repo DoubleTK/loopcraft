@@ -1435,7 +1435,14 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
 }
 
 pub(crate) fn import_midi(s: &mut Session, p: &Value) -> Result<Value> {
-    import(s, path_of(p)?, &ImportOptions::default().with(p)?)
+    let path = path_of(p)?;
+    let done = import(s, path, &ImportOptions::default().with(p)?)?;
+    // An import dialog left open on the file is done with: its import ran apart from it, once
+    // the question about unsaved work was answered.
+    if s.view.midi_import.as_ref().is_some_and(|dialog| dialog.path == path) {
+        s.view.midi_import = None;
+    }
+    Ok(done)
 }
 
 fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
@@ -1662,10 +1669,6 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                     r.lost(if n.muted { "muted notes" } else { "slide notes" }, 1);
                     continue;
                 }
-                r.lost("note pans", usize::from(n.pan != 0.0));
-                r.lost("note fine pitches", usize::from(n.fine != 0.0));
-                r.lost("note filter cutoffs and resonances", usize::from(n.cutoff != 0.0 || n.resonance != 0.0));
-                r.lost("note releases", usize::from(n.release != 0.0));
                 events.clear();
                 if expand {
                     let seed = n.start.wrapping_mul(131).wrapping_add(*id);
@@ -1735,6 +1738,13 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                         len: f64::from(n.len.max(1)),
                         porta: false,
                     });
+                }
+                // Count each setting once per written note that emits a new event.
+                if !events.is_empty() {
+                    r.lost("note pans", usize::from(n.pan != 0.0));
+                    r.lost("note fine pitches", usize::from(n.fine != 0.0));
+                    r.lost("note filter cutoffs and resonances", usize::from(n.cutoff != 0.0 || n.resonance != 0.0));
+                    r.lost("note releases", usize::from(n.release != 0.0));
                 }
                 for e in &events {
                     let (Some(out), Some(owner), Some(on)) = (notes.get_mut(e.channel), project.channels.get(e.channel), midi_channels.get(e.channel)) else {

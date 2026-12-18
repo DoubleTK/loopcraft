@@ -7,7 +7,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use egui::{Align2, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 use loopcraft_engine::{MixerLayout, Session, presets, userpresets};
-use loopcraft_project::EffectSlot;
+use loopcraft_project::{EffectSlot, MAX_EFFECTS};
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
@@ -15,6 +15,7 @@ use crate::widgets::Icon;
 use crate::{FileDialog, LoopcraftApp, PluginTarget, focus, widgets};
 
 const FX_W: f32 = 190.0;
+/// The effect slots the rack shows at the least; it grows a row at a time up to [`MAX_EFFECTS`].
 const SLOTS: usize = 10;
 /// From one effect slot to the next.
 const SLOT_H: f32 = 23.0;
@@ -52,6 +53,8 @@ fn metrics(layout: MixerLayout) -> Metrics {
 pub struct State {
     /// How far the strips are scrolled, in points.
     scroll: f32,
+    /// How far the effect rack is scrolled down, in points.
+    rack: f32,
     /// The insert that was selected when the strips were last drawn, and how wide they were: a
     /// new selection scrolls into view, and it stays in view when the strips change width.
     shown: (usize, f32),
@@ -290,13 +293,21 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         &id("mute"),
         Rect::from_center_size(pos2(cx, head.bottom() + 9.0), vec2(13.0, 13.0)),
         project.insert_audible(i),
-        "Mute / solo: click to mute, right-click to solo, Ctrl+click to solo this track alone",
+        if i == 0 {
+            "Mute: click to mute the master"
+        } else {
+            "Mute / solo: click to mute, right-click to solo, Ctrl+click to solo this track alone, Alt+click to solo it with the tracks routed into and out of it"
+        },
     );
     app.focus.cell(ui, resp.id, cell(i, 1));
     widgets::access(app, ui, resp.id, |node| node.set_label("Audible"));
     if resp.clicked() {
-        if i > 0 && ui.input(|input| input.modifiers.command) {
-            app.exec("mixer.soloOnly", json!({"insert": i}));
+        let held = ui.input(|input| input.modifiers);
+        // The solo clicks do nothing on the master, which is never soloed: they don't mute it either.
+        if held.command || held.alt {
+            if i > 0 {
+                app.exec(if held.command { "mixer.soloOnly" } else { "mixer.soloRouted" }, json!({"insert": i}));
+            }
         } else {
             app.exec("mixer.set", json!({"insert": i, "muted": !ins.muted}));
         }
@@ -338,7 +349,8 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         let width_control = egui::Id::unique(width_id.as_str());
         let reading = format!("{:.1}%", ins.width * 100.0);
         let hint = format!("Stereo width: {reading} (double-click for 100%)");
-        if let Some(v) = widgets::knob(app, ui, &width_id, knob, ins.width / 2.0, 0.5, &hint) {
+        // Clockwise narrows toward mono, counterclockwise widens toward 200%.
+        if let Some(v) = widgets::knob_with_direction::<false>(app, ui, &width_id, knob, ins.width / 2.0, 0.5, &hint) {
             let mut params = json!({"insert": i, "width": v * 2.0});
             if ui.ctx().is_being_dragged(width_control) {
                 params["drag"] = json!(app.drag_key(&width_id));
@@ -479,6 +491,7 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
         for (label, command, params, enabled) in [
             ("Move left", "mixer.moveInsert", json!({"insert": i, "to": i.saturating_sub(1)}), i > 1),
             ("Move right", "mixer.moveInsert", json!({"insert": i, "to": i + 1}), i > 0 && i < last),
+            ("Solo with its routing", "mixer.soloRouted", json!({"insert": i}), i > 0),
             ("Add track after", "mixer.addInsert", json!({"after": i}), true),
             ("Save state…", "mixer.saveState", json!({"insert": i}), true),
             ("Load state…", "mixer.loadState", json!({"insert": i}), true),
@@ -503,7 +516,7 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
         let Some(path) = app.pick(dialog) else { return };
         params["path"] = json!(path);
     }
-    if !matches!(command, "channel.set" | "mixer.set" | "mixer.saveState") {
+    if !matches!(command, "channel.set" | "mixer.set" | "mixer.saveState" | "mixer.soloRouted") {
         renumbered(app);
     }
     app.exec(command, params);
@@ -605,7 +618,7 @@ fn effect_kinds() -> impl Iterator<Item = loopcraft_project::PluginKind> {
     loopcraft_engine::workspace::visible_kinds().into_iter().filter(|kind| !kind.is_generator())
 }
 
-fn effects(app: &mut LoopcraftApp, ui: &Ui, rect: Rect) {
+fn effects(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let project = app.session.project.clone();
     let insert = app.session.insert;
     let Some(ins) = project.mixer.get(insert) else { return };
@@ -636,43 +649,80 @@ fn effects(app: &mut LoopcraftApp, ui: &Ui, rect: Rect) {
     ) {
         app.exec("mixer.layout", json!({}));
     }
-    let mut drop_at = None;
-    for s in 0..SLOTS {
-        let row = Rect::from_min_size(rect.min + vec2(6.0, 26.0 + SLOT_H * s as f32), vec2(rect.width() - 12.0, SLOT_H - 2.0));
-        if row.bottom() > rect.bottom() {
-            break;
+    // The rack grows a row past the last effect, up to the most a track holds, and scrolls when
+    // its rows run past the foot of the window.
+    let rows = SLOTS.max(ins.effects.len() + 1).min(MAX_EFFECTS);
+    let body = Rect::from_min_max(rect.min + vec2(0.0, 24.0), rect.max);
+    let visible = body.intersect(ui.clip_rect());
+    let (page, total) = (visible.height().max(1.0), 4.0 + SLOT_H * rows as f32);
+    if ui.rect_contains_pointer(visible) && !egui::Popup::is_any_open(ui.ctx()) {
+        app.mixer.rack -= ui.input(|i| i.smooth_scroll_delta.y);
+    }
+    app.mixer.rack = app.mixer.rack.clamp(0.0, (total - page).max(0.0));
+    let (scroll, scrolls) = (app.mixer.rack, total > page);
+    let rail = Rect::from_x_y_ranges(body.right() - 8.0..=body.right(), visible.y_range());
+    if scrolls
+        && rail.intersect(visible).is_positive()
+        && let Some(to) = widgets::scrollbar(app, ui, &p, "mixer.rackScroll", rail, scroll, page, total, "Scroll through the effect slots")
+    {
+        app.mixer.rack = to;
+    }
+    let right = if scrolls { rail.left() - 2.0 } else { rect.right() - 6.0 };
+    let clip = body.with_max_x(right).intersect(visible);
+    let mut rack = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    rack.set_clip_rect(clip);
+    let p = p.with_clip_rect(clip);
+    // In the frame a drag is let go, egui no longer counts it as dragged but as stopped.
+    let (mut drop_at, dragged) = (None, ui.ctx().dragged_id().or_else(|| ui.ctx().drag_stopped_id()));
+    for s in 0..rows {
+        let top = visible.top() + 2.0 + SLOT_H * s as f32 - scroll;
+        let row = Rect::from_min_max(pos2(rect.left() + 6.0, top), pos2(right, top + SLOT_H - 2.0));
+        if !row.intersect(clip).is_positive() {
+            // A slot dragged out of sight by the wheel goes on being dragged, and drops where it is let go.
+            let id = egui::Id::unique(format!("mixer.slot{s}"));
+            if s < ins.effects.len() && dragged == Some(id) {
+                let resp = rack.interact(row, id, Sense::click_and_drag());
+                drop_at = reorder(app, &resp, (insert, s, ins.effects.len()), row).or(drop_at);
+            }
+            continue;
         }
         match ins.effects.get(s) {
-            Some(fx) => drop_at = slot(app, ui, &p, (insert, s, ins.effects.len()), fx, row).or(drop_at),
-            None => empty_slot(app, ui, &p, insert, s, row),
+            Some(fx) => drop_at = slot(app, &rack, &p, (insert, s, ins.effects.len()), fx, row, clip).or(drop_at),
+            None => empty_slot(app, &rack, &p, insert, s, row, clip),
         }
     }
     // Where the slot being dragged would land, over whatever rows were drawn after it.
     if let Some(y) = drop_at {
-        p.hline(rect.shrink2(vec2(6.0, 0.0)).x_range(), y, Stroke::new(2.0, t::ACCENT()));
+        p.hline(rect.left() + 6.0..=right, y, Stroke::new(2.0, t::ACCENT()));
     }
 }
 
 /// The effect in slot `s` of `count` on `insert`: its light, its name (a click opens it, a drag
 /// moves it up or down the rack, a right-click lists what else is done to it) and its mix knob.
-/// Returns where the line goes that shows a drag's landing place.
-fn slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, (insert, s, count): (usize, usize, usize), fx: &EffectSlot, row: Rect) -> Option<f32> {
+/// Returns where the line goes that shows a drag's landing place. Of a row cut off by the rack's
+/// edge (`clip`), the name answers where it is in sight, and the light and knob only while their
+/// middle is.
+fn slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, (insert, s, count): (usize, usize, usize), fx: &EffectSlot, row: Rect, clip: Rect) -> Option<f32> {
     let id = format!("mixer.slot{s}");
     let name = Rect::from_min_max(row.min + vec2(20.0, 0.0), row.max - vec2(24.0, 0.0));
-    let resp = widgets::hit(app, ui, &id, name, Sense::click_and_drag(), "Effect: click to open, drag to reorder, right-click for presets and more");
+    let hint = "Effect: click to open, drag to reorder, right-click for presets and more";
+    let resp = widgets::hit(app, ui, &id, name.intersect(clip), Sense::click_and_drag(), hint);
     widgets::button_face(p, row, &resp, t::BUTTON(), false);
     let led = Rect::from_center_size(pos2(row.left() + 10.0, row.center().y), vec2(11.0, 11.0));
-    if widgets::led(app, ui, &format!("{id}.enabled"), led, fx.enabled, "Switch this effect on or off").clicked() {
+    if clip.contains(led.center()) && widgets::led(app, ui, &format!("{id}.enabled"), led, fx.enabled, "Switch this effect on or off").clicked() {
         app.exec("mixer.effect", json!({"insert": insert, "slot": s, "enabled": !fx.enabled}));
     }
     widgets::label(p, name.shrink2(vec2(4.0, 0.0)), fx.plugin.kind.label(), 11.0, if fx.enabled { t::TEXT() } else { t::TEXT_DIM() });
     let mix = format!("{id}.mix");
     let knob = Rect::from_center_size(pos2(row.right() - 12.0, row.center().y), vec2(18.0, 18.0));
-    if let Some(v) = widgets::knob(app, ui, &mix, knob, fx.mix, 1.0, &format!("Effect mix: {:.0}% of the signal goes through the effect", fx.mix * 100.0)) {
-        let key = app.drag_key(&mix);
-        app.exec("mixer.effect", json!({"insert": insert, "slot": s, "mix": v, "drag": key}));
+    if clip.contains(knob.center()) {
+        let hint = format!("Effect mix: {:.0}% of the signal goes through the effect", fx.mix * 100.0);
+        if let Some(v) = widgets::knob(app, ui, &mix, knob, fx.mix, 1.0, &hint) {
+            let key = app.drag_key(&mix);
+            app.exec("mixer.effect", json!({"insert": insert, "slot": s, "mix": v, "drag": key}));
+        }
+        target_menu(app, ui, &mix, json!({"type": "effect-mix", "insert": insert, "slot": s}));
     }
-    target_menu(app, ui, &mix, json!({"type": "effect-mix", "insert": insert, "slot": s}));
     if resp.clicked() {
         app.open_plugin(PluginTarget::Effect(insert, s));
     }
@@ -684,12 +734,6 @@ fn slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, (insert, s, count): 
         params
     };
     let (mut picked, mut save) = (None, false);
-    // A drag lands on the slot under the pointer.
-    let over = resp.interact_pointer_pos().map(|ptr| (s as f32 + ((ptr.y - row.top()) / SLOT_H).floor()).clamp(0.0, count.saturating_sub(1) as f32) as usize);
-    let landing = over.filter(|to| *to != s);
-    if let Some(to) = landing.filter(|_| resp.drag_stopped()) {
-        picked = Some(("mixer.moveEffect", with("to", json!(to))));
-    }
     resp.context_menu(|ui| {
         let menu = format!("{id}.menu");
         let entry = widgets::sub_menu(ui, "Replace with", |ui| {
@@ -749,14 +793,25 @@ fn slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, (insert, s, count): 
     if save {
         app.ask("Save preset", "", "preset.save", here);
     }
+    reorder(app, &resp, (insert, s, count), row)
+}
+
+/// The drag `resp` of the effect in slot `s` of `count` on `insert`, laid out at `row`: let go, it
+/// moves the effect to the slot under the pointer. Returns where the line goes that shows where it lands.
+fn reorder(app: &mut LoopcraftApp, resp: &Response, (insert, s, count): (usize, usize, usize), row: Rect) -> Option<f32> {
+    let over = resp.interact_pointer_pos().map(|ptr| (s as f32 + ((ptr.y - row.top()) / SLOT_H).floor()).clamp(0.0, count.saturating_sub(1) as f32) as usize);
+    let landing = over.filter(|to| *to != s);
+    if let Some(to) = landing.filter(|_| resp.drag_stopped()) {
+        app.exec("mixer.moveEffect", json!({"insert": insert, "slot": s, "to": to}));
+    }
     landing.filter(|_| resp.dragged()).map(|to| row.top() - 1.0 + SLOT_H * (to as f32 - s as f32 + if to > s { 1.0 } else { 0.0 }))
 }
 
 /// An empty slot: a click lists the effects, narrowed by what is typed (Enter takes the first),
-/// with the copied effect to paste at the top.
-fn empty_slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, insert: usize, s: usize, row: Rect) {
+/// with the copied effect to paste at the top. It answers where it is in sight inside `clip`.
+fn empty_slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, insert: usize, s: usize, row: Rect, clip: Rect) {
     let id = format!("mixer.slot{s}");
-    let resp = widgets::hit(app, ui, &id, row, Sense::click(), "Empty slot: click to add an effect, or to paste the one copied");
+    let resp = widgets::hit(app, ui, &id, row.intersect(clip), Sense::click(), "Empty slot: click to add an effect, or to paste the one copied");
     widgets::sunken(p, row, 2.0, if resp.hovered() { t::WINDOW() } else { t::INSET_DARK() });
     widgets::label(p, row.with_min_x(row.left() + 24.0), &format!("Slot {}", s + 1), 11.0, t::TEXT_DIM().gamma_multiply(0.7));
     if resp.clicked() {
@@ -867,9 +922,10 @@ mod tests {
         let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
         let id = "mixer.1.width";
         let knob = rig.rect(id).center();
+        // Turning it up (clockwise) narrows toward mono.
         rig.drag(knob, knob - vec2(0.0, 20.0));
         let width = rig.app().session.project.mixer[1].width;
-        assert!(width > 1.0 && width < 1.5, "{width}");
+        assert!(width > 0.5 && width < 1.0, "{width}");
         rig.double_click(id);
         assert_eq!(rig.app().session.project.mixer[1].width, 1.0);
         rig.run("edit.undo", json!({}));
@@ -882,6 +938,27 @@ mod tests {
         let control = listed.as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
         assert_eq!(control["value"], format!("{:.1}%", width * 100.0));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn accessible_width_starts_at_mono_and_increases() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        let slider = |rig: &crate::rig::Rig| {
+            let group = rig.h.get_by_role_and_label(Role::Group, "Insert 1");
+            let node = group.get_by_role_and_label(Role::Slider, "Stereo width");
+            (node.accesskit_node().locate(), node.accesskit_node().numeric_value(), node.value())
+        };
+        let ((target_node, target_tree), _, _) = slider(&rig);
+        for (action, data, numeric, reading) in [(Action::SetValue, Some(ActionData::NumericValue(0.0)), 0.0, "0.0%"), (Action::Increment, None, 1.0, "2.0%")] {
+            rig.h.event(Event::AccessKitActionRequest(ActionRequest { action, data, target_node, target_tree }));
+            rig.frames(3);
+            let (_, position, text) = slider(&rig);
+            assert_eq!(position, Some(numeric));
+            assert_eq!(text.as_deref(), Some(reading));
+        }
     }
 
     #[test]
@@ -926,6 +1003,29 @@ mod tests {
         assert!(solos(&h).is_empty() && !h.state().session.project.mixer[2].muted);
         click(&mut h, "mixer.2.mute", Modifiers::NONE);
         assert!(h.state().session.project.mixer[2].muted);
+        // Alt+click, Alt+S and the track menu solo a track with what is routed into and out of it.
+        run(&mut h, "mixer.set", json!({"insert": 2, "muted": false}));
+        run(&mut h, "mixer.routeTo", json!({"insert": 1, "to": 2}));
+        click(&mut h, "mixer.2.mute", Modifiers::ALT);
+        assert_eq!(solos(&h), [1, 2]);
+        // On the master they do nothing: it is neither soloed nor muted.
+        for held in [Modifiers::ALT, Modifiers::COMMAND] {
+            click(&mut h, "mixer.0.mute", held);
+        }
+        assert!(!h.state().session.project.mixer[0].muted && solos(&h) == [1, 2]);
+        run(&mut h, "mixer.select", json!({"insert": 1}));
+        h.key_press_modifiers(Modifiers::ALT, egui::Key::S);
+        h.run_steps(3);
+        assert!(solos(&h).is_empty());
+        let head = rect(&h, "mixer.2.select").center();
+        h.event(Event::PointerMoved(head));
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: head, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+        click(&mut h, "mixer.2.menu.soloWithItsRouting", Modifiers::NONE);
+        assert_eq!(solos(&h), [1, 2]);
+        run(&mut h, "mixer.routeTo", json!({"insert": 1, "to": 0}));
 
         // With more tracks than fit, a newly selected one scrolls into view; the master stays put.
         let master = rect(&h, "mixer.0.select");
@@ -1062,5 +1162,115 @@ mod tests {
         assert_eq!(h.state().plugin_windows, [PluginTarget::Effect(2, 1)]);
         run(&mut h, "mixer.removeEffect", json!({"insert": 2, "slot": 1}));
         assert!(h.state().plugin_windows.is_empty());
+    }
+
+    /// The wheel turned over the control `id`, `dy` points down, and the rack let settle.
+    fn wheel(h: &mut Harness, id: &str, dy: f32) {
+        let at = rect(h, id).center();
+        h.event(Event::PointerMoved(at));
+        let (phase, source) = (egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
+        h.event(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -dy), phase, modifiers: Modifiers::NONE, source });
+        h.run_steps(30);
+    }
+
+    #[test]
+    fn clipped_floating_rack_scrolls_to_the_last_mix_knob() {
+        let mut h = harness();
+        let view = &mut h.state_mut().session.view;
+        view.layout = loopcraft_engine::views::Layout::Windows;
+        view.channel_rack = false;
+        view.playlist = false;
+        view.floating.mixer = true;
+        view.frames.mixer.rect = Some([40.0, 80.0, 960.0, 480.0]);
+        for _ in 0..MAX_EFFECTS {
+            h.state_mut().session.execute("mixer.addEffect", &json!({"insert": 2, "kind": "delay"})).unwrap();
+        }
+        run(&mut h, "mixer.select", json!({"insert": 2}));
+        let title = rect(&h, "panel.mixer.titlebar").center();
+        let rail = rect(&h, "mixer.rackScroll");
+        let down = 860.0 - rail.bottom() + SLOT_H * 5.0;
+        drag(&mut h, title, vec2(0.0, down));
+        let clipped = rect(&h, "mixer.rackScroll");
+        assert!(clipped.top() > rail.top() && clipped.height() < rail.height() - SLOT_H * 3.0 && clipped.bottom() <= 860.0);
+        wheel(&mut h, "mixer.rackScroll", 10_000.0);
+        let knob = rect(&h, "mixer.slot24.mix").center();
+        assert!(clipped.y_range().contains(knob.y));
+        drag(&mut h, knob, vec2(0.0, 25.0));
+        assert!(h.state().session.project.mixer[2].effects[24].mix < 1.0);
+    }
+
+    #[test]
+    fn the_rack_grows_a_slot_at_a_time_to_25_and_scrolls_to_the_last() {
+        let mut h = harness();
+        run(&mut h, "mixer.select", json!({"insert": 2}));
+        let kinds = |h: &Harness| h.state().session.project.mixer[2].effects.iter().map(|fx| fx.plugin.kind.id()).collect::<Vec<_>>();
+        // Ten slots to start with, and nothing to scroll while they fit.
+        assert!(shown(&h, "mixer.slot9") && !shown(&h, "mixer.slot10") && !shown(&h, "mixer.rackScroll"));
+        for _ in 0..10 {
+            run(&mut h, "mixer.addEffect", json!({"insert": 2, "kind": "delay"}));
+        }
+        // A full rack shows an eleventh slot under the last effect, which takes one from its list.
+        wheel(&mut h, "mixer.slot0", 1000.0);
+        click(&mut h, "mixer.slot10", Modifiers::NONE);
+        click(&mut h, "mixer.slot10.menu.chorus", Modifiers::NONE);
+        assert_eq!((kinds(&h).len(), kinds(&h)[10]), (11, "chorus"));
+        h.state_mut().plugin_windows.clear();
+        run(&mut h, "mixer.copyEffect", json!({"insert": 2, "slot": 10}));
+        for _ in 11..MAX_EFFECTS {
+            run(&mut h, "mixer.pasteEffect", json!({"insert": 2}));
+        }
+        assert!(h.state_mut().session.execute("mixer.pasteEffect", &json!({"insert": 2})).is_err());
+        assert_eq!(kinds(&h).len(), MAX_EFFECTS);
+
+        // The 25 run past the foot of the mixer: at the top the last is out of sight; scrolled to
+        // the foot it is in sight and no slot follows it.
+        wheel(&mut h, "mixer.rackScroll", -10_000.0);
+        assert!(shown(&h, "mixer.slot0") && !shown(&h, "mixer.slot24"));
+        wheel(&mut h, "mixer.rackScroll", 10_000.0);
+        let last = rect(&h, "mixer.slot24");
+        assert!(!shown(&h, "mixer.slot0") && last.bottom() <= rect(&h, "mixer.rackScroll").bottom() && !shown(&h, "mixer.slot25"));
+        // Its mix turns, it moves up a slot, and the move undoes.
+        let knob = rect(&h, "mixer.slot24.mix").center();
+        drag(&mut h, knob, vec2(0.0, 70.0));
+        let mix = h.state().session.project.mixer[2].effects[24].mix;
+        assert!((mix - 0.5).abs() < 0.05, "{mix}");
+        run(&mut h, "mixer.replaceEffect", json!({"insert": 2, "slot": 24, "kind": "reverb"}));
+        let from = rect(&h, "mixer.slot24").center();
+        drag(&mut h, from, vec2(0.0, -SLOT_H));
+        assert_eq!((kinds(&h)[23], kinds(&h)[24], h.state().session.project.mixer[2].effects[23].mix), ("reverb", "chorus", mix));
+        run(&mut h, "edit.undo", json!({}));
+        assert_eq!((kinds(&h)[23], kinds(&h)[24]), ("chorus", "reverb"));
+
+        // A drag goes on while the wheel takes its slot out of sight, and drops where it is let go.
+        let before = h.state().session.project.mixer[2].effects.clone();
+        let from = rect(&h, "mixer.slot24").center();
+        h.event(Event::PointerMoved(from));
+        press(&mut h, from, true);
+        h.run_steps(1);
+        for step in 1..=4 {
+            h.event(Event::PointerMoved(from - vec2(0.0, 3.0 * step as f32)));
+            h.run_steps(1);
+        }
+        wheel(&mut h, "mixer.rackScroll", -10_000.0);
+        assert!(!shown(&h, "mixer.slot24"));
+        let to = rect(&h, "mixer.slot0").center();
+        h.event(Event::PointerMoved(to));
+        h.run_steps(1);
+        press(&mut h, to, false);
+        h.run_steps(3);
+        let moved = &h.state().session.project.mixer[2].effects;
+        assert_eq!((&moved[0], &moved[1..], moved.len()), (&before[24], &before[..24], MAX_EFFECTS));
+        run(&mut h, "edit.undo", json!({}));
+        assert_eq!(h.state().session.project.mixer[2].effects, before);
+
+        // A row cut off by the foot of the rack answers by the part in sight; its knob, not in sight, is not listed.
+        let rail = rect(&h, "mixer.rackScroll");
+        h.state_mut().mixer.rack = rail.top() + 2.0 + SLOT_H * 24.0 - (rail.bottom() - 4.0);
+        h.state_mut().plugin_windows.clear();
+        h.run_steps(3);
+        let cut = rect(&h, "mixer.slot24");
+        assert!(cut.height() < 5.0 && rail.y_range().contains(cut.center().y) && !shown(&h, "mixer.slot24.mix"), "{cut}");
+        click(&mut h, "mixer.slot24", Modifiers::NONE);
+        assert_eq!(h.state().plugin_windows, [PluginTarget::Effect(2, 24)]);
     }
 }

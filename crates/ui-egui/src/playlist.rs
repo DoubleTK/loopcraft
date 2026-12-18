@@ -1009,7 +1009,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
 
-    // Track headers and row separators. The track whose header a drag out of the browser is over.
+    // Track headers and row separators. The track whose header a drag out of the browser is over, and the header's block.
     let mut dropped_on_head = None;
     let h = p.with_clip_rect(heads);
     for (i, track) in project.tracks.iter().enumerate() {
@@ -1054,10 +1054,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // and the keys over it, laid out after it, keep their clicks.
         let whole_head = Rect::from_min_size(pos2(heads.left(), y), vec2(heads.width(), tall)).intersect(heads);
         if whole_head.is_positive() {
-            let hint = "Track header: drop a sound, a pattern or an automation clip from the browser here to place it on this track at the playhead";
+            let hint = "Track header: drop a sound, a pattern or an automation clip from the browser here to place it on this track at the playhead, or an effect to add it to the mixer track the track is linked to";
             let resp = widgets::hit(app, ui, &format!("{id}.head"), whole_head, Sense::hover(), hint);
             if app.drag.is_some() && resp.contains_pointer() {
-                dropped_on_head = Some(i);
+                dropped_on_head = Some((i, head));
             }
         }
         let mut chosen: Option<(&str, Value)> = None;
@@ -1065,7 +1065,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let resp =
                 widgets::hit(app, ui, &format!("{id}.name"), name_rect, Sense::click(), "Track: double-click (or Enter) to rename, right-click for its menu");
             if app.drag.is_some() && resp.contains_pointer() {
-                dropped_on_head = Some(i);
+                dropped_on_head = Some((i, head));
             }
             app.focus.cell(ui, resp.id, slot(0));
             // (A press from the keyboard is no click of the mouse: Enter renames, as a double-click does.)
@@ -1394,6 +1394,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             ("Insert silence", "playlist.insertSilence"),
             ("Insert time", "playlist.insertTime"),
             ("Loop", "playlist.loopSelection"),
+            ("Add markers", "playlist.markTime"),
             ("Select clips", "playlist.selectClipsInTime"),
             ("Zoom", "playlist.zoomSelection"),
             ("", ""),
@@ -1439,14 +1440,20 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let over_grid = resp.contains_pointer() && grid.contains(pos);
         let place = match (over_grid, dropped_on_head) {
             (true, _) => lane_of(pos.y).map(|track| (track, on_grid(tick_of(pos.x)))),
-            (false, Some(track)) => Some((track, on_grid(if app.session.song_mode { app.transport.tick as f32 } else { 0.0 }))),
+            (false, Some((track, _))) => Some((track, on_grid(if app.session.song_mode { app.transport.tick as f32 } else { 0.0 }))),
             (false, None) => None,
         };
+        // On the header of a track linked to a mixer track, an effect joins that mixer track's chain.
+        let linked = dropped_on_head.filter(|_| !over_grid).and_then(|(track, head)| Some((project.tracks.get(track)?.insert?, head)));
         if let Some((track, start)) = place
             && app.offer_drop(|payload| payload.on_playlist(track, start))
         {
             let landing = Rect::from_min_size(pos2(x_of(start as f32), y_of(track)), vec2((bar as f32 * ppt).max(24.0), h_of(track)));
             p.with_clip_rect(grid).rect_stroke(landing.shrink(1.0), 2.0, Stroke::new(1.5, t::ACCENT()), egui::StrokeKind::Inside);
+        } else if let Some((insert, head)) = linked
+            && app.offer_drop(|payload| payload.on_mixer(insert))
+        {
+            p.with_clip_rect(heads).rect_stroke(head, t::RADIUS_SMALL, Stroke::new(1.5, t::ACCENT()), StrokeKind::Inside);
         }
     }
     // The keyboard's cursor, while the grid has the keyboard: kept in sight, ringed in the focus
@@ -2256,6 +2263,53 @@ mod tests {
         assert_eq!(rig.app().session.project.tracks[0].insert, None);
     }
 
+    /// An effect dragged out of the browser onto the header of a track linked to a mixer track joins
+    /// that mixer track's chain, whichever mixer track is selected; an unlinked header and the grid take none.
+    #[test]
+    fn an_effect_dropped_on_a_linked_track_header_joins_its_mixer_track() {
+        let dir = crate::rig::sandbox("playlist-head-effect");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("linked.loopproj");
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        // The plugins tab, with the effects in sight.
+        rig.h.state_mut().browser_tab = 2;
+        rig.h.state_mut().browser_closed.push("generators");
+        rig.run("playlist.track", json!({"track": 0, "insert": 3}));
+        rig.run("mixer.select", json!({"insert": 1}));
+        let kinds = |rig: &crate::rig::Rig| {
+            let project = &rig.app().session.project;
+            let effects = project.mixer.iter().map(|m| m.effects.iter().map(|fx| fx.plugin.kind).collect::<Vec<_>>()).collect::<Vec<_>>();
+            (project.channels.len(), project.clips.len(), effects)
+        };
+        let before = kinds(&rig);
+        let drop_on = |rig: &mut crate::rig::Rig, to: Value| {
+            rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": to}));
+            assert!(rig.app().drag.is_none());
+        };
+
+        // An unlinked header and the grid leave the project as it was.
+        drop_on(&mut rig, json!("playlist.track1.name"));
+        let on_grid = pos2(rig.rect("playlist.grid").left() + 40.0, rig.rect("playlist.track0.name").center().y);
+        drop_on(&mut rig, json!([on_grid.x, on_grid.y]));
+        assert_eq!(kinds(&rig), before);
+
+        // The linked header: one Reverb on insert 3, no channel, no clip, one undo step.
+        let steps = rig.app().session.history().0.len();
+        drop_on(&mut rig, json!("playlist.track0.name"));
+        assert_eq!(rig.app().session.history().0.len(), steps + 1);
+        let (channels, clips, effects) = kinds(&rig);
+        assert_eq!((channels, clips, effects[3].as_slice()), (before.0, before.1, [loopcraft_project::PluginKind::Reverb].as_slice()));
+        assert!(effects.iter().enumerate().all(|(i, fx)| i == 3 || *fx == before.2[i]), "{effects:?}");
+        rig.run("edit.undo", json!({}));
+        assert_eq!(kinds(&rig), before);
+        rig.run("edit.redo", json!({}));
+        rig.run("file.save", json!({"path": path}));
+        rig.run("edit.undo", json!({}));
+        rig.run("file.open", json!({"path": path}));
+        assert_eq!(kinds(&rig).2[3], [loopcraft_project::PluginKind::Reverb]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A stack of two on the first track, a partial overlap on the second, a pair that only touch on the
     /// third: the clip menu selects what lies over a lower clip.
     #[test]
@@ -2477,6 +2531,10 @@ mod tests {
         rig.run("edit.undo", json!({}));
         rig.pick(on_time, "playlist.ruler.menu", "insertSilence");
         assert_eq!(spans(&rig), [(0, 0, 768), (1, 1152, 384), (0, 1152, 768)], "the sustained clip in two");
+        rig.run("edit.undo", json!({}));
+        rig.pick(on_time, "playlist.ruler.menu", "addMarkers");
+        let marks = rig.app().session.project.markers.iter().map(|m| m.tick).collect::<Vec<_>>();
+        assert_eq!(marks, [768, 1152], "a marker at each end of the selection");
     }
 
     #[test]
