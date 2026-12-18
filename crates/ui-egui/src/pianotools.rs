@@ -61,6 +61,8 @@ pub(crate) const TOOLS: &[Tool] = &[
         fields: &[
             GRID,
             ("strength", "Strength", Input::Number(0.0, 1.0, 1.0, 0.05)),
+            // Starts at most this far from a line move; the default reaches past any grid's.
+            ("tolerance", "Tolerance (ticks)", Input::Number(0.0, 384.0, 384.0, 1.0)),
             ("lengths", "Lengths", Input::Choice(&["keep-length", "keep-end", "snap-length", "snap-end"])),
         ],
     },

@@ -32,7 +32,7 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         addressed!(
-            ", grid? (ticks, default 24), strength? (0–1, default 1), lengths? (keep-length|keep-end|snap-length|snap-end: what a note's length does as its start moves; default keep-length)"
+            ", grid? (ticks, default 24), strength? (0–1, default 1), tolerance? (ticks: only starts this close to their grid line move; default any), lengths? (keep-length|keep-end|snap-length|snap-end: what a note's length does as its start moves; default keep-length)"
         ),
         quantize,
     ),
@@ -379,6 +379,8 @@ fn new_indexes(from: usize, notes: &[Note]) -> Vec<usize> {
 fn quantize(s: &mut Session, p: &Value) -> Result<Value> {
     let grid = ranged(p, "grid", 1.0, MAX_GRID, Some(f64::from(STEP)))? as i64;
     let strength = ranged(p, "strength", 0.0, 1.0, Some(1.0))?;
+    // A start further than this from its grid line stays where it is, and so does its note.
+    let tolerance = ranged(p, "tolerance", 0.0, MAX_GRID, Some(MAX_GRID))? as i64;
     // `ends: true` is the older spelling of snap-end, still sent by recorded macros and scripts.
     let old = if flag(p, "ends").unwrap_or(false) { Lengths::SnapEnd } else { Lengths::KeepLength };
     let lengths = choice(p, "lengths", LENGTHS, Some(old))?;
@@ -387,6 +389,10 @@ fn quantize(s: &mut Session, p: &Value) -> Result<Value> {
     let (notes, indexes) = picked(s, p)?;
     Ok(change(notes, &indexes, |n| {
         let (start, stop, len) = (i64::from(n.start), end(n), i64::from(n.len));
+        // Closeness is to the nearest grid line, whatever line the start then goes to.
+        if (snap(start) - start).abs() > tolerance {
+            return;
+        }
         let to = match lengths {
             // A kept end needs a start before it: the last grid line before the end, when the
             // nearest one is not.
@@ -1213,6 +1219,27 @@ mod tests {
         assert_eq!(notes(&s), [(0, 20, 60), (96, 24, 62)]);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(notes(&s), [(5, 20, 60), (48, 24, 62)]);
+    }
+
+    #[test]
+    fn quantize_moves_only_starts_within_the_tolerance() {
+        let mut s = session(&[(23, 10, 60), (40, 10, 62)]);
+        assert_eq!(run(&mut s, "note.quantize", json!({"tolerance": 3, "lengths": "snap-length"}))["changed"], 1);
+        assert_eq!(notes(&s), [(24, 24, 60), (40, 10, 62)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), [(23, 10, 60), (40, 10, 62)]);
+        // Tolerance asks how close a start must be; strength still says how far it goes.
+        let mut s = session(&[(22, 10, 60)]);
+        run(&mut s, "note.quantize", json!({"tolerance": 3, "strength": 0.5}));
+        assert_eq!(notes(&s), [(23, 10, 60)]);
+        // No tolerance leaves every note alone but those already on the grid.
+        let mut s = session(&[(24, 10, 60), (25, 10, 62)]);
+        assert_eq!(run(&mut s, "note.quantize", json!({"tolerance": 0}))["changed"], 0);
+        // A kept end that sends the start back to an earlier line still asks how close the
+        // nearest line is.
+        let mut s = session(&[(23, 1, 60)]);
+        run(&mut s, "note.quantize", json!({"tolerance": 3, "lengths": "keep-end"}));
+        assert_eq!(notes(&s), [(0, 24, 60)]);
     }
 
     #[test]
