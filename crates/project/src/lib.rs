@@ -20,7 +20,7 @@ pub use curve::{AutoPoint, AutomationClip, CurveMode, DEFAULT_STEPS, LFO_BEAT_RA
 pub use hosted::{Format, Hosted};
 pub use plugins::{
     ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
-    freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer,
+    freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, piano, pitch_shifter, sampler, shaper, slicer,
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
 pub use sanitise::{
@@ -194,7 +194,7 @@ pub struct Clip {
     /// Clips that share a group (0 is none) are selected, moved, muted and deleted as one.
     #[serde(default)]
     pub group: u32,
-    /// Audio clips only: how the clip plays its sample.
+    /// Playback properties stored with this placement.
     #[serde(flatten)]
     pub audio: AudioProps,
 }
@@ -233,8 +233,7 @@ pub const CLIP_STRETCH: (f32, f32) = (0.25, 4.0);
 pub const CLIP_TRANSPOSE: f32 = 24.0;
 pub const CLIP_FINE: f32 = 100.0;
 
-/// What an audio clip does to the sample it plays; a pattern or automation clip keeps the
-/// defaults, but for `frozen`.
+/// How a clip plays its sample, plus placement properties for automation trims and frozen tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioProps {
@@ -251,27 +250,47 @@ pub struct AudioProps {
     /// How many times as long the clip plays its sample, at the pitch it has (1 = as it is).
     pub stretch: f32,
     /// The clip's own pitch, in semitones and cents. An unstretched clip is repitched by playing
-    /// its sample faster or slower, so what it plays gets shorter or longer; a stretched one
-    /// keeps its length.
+    /// its sample faster or slower, so what it plays gets shorter or longer; a stretched one, or
+    /// one that keeps its length, keeps its length.
     pub transpose: f32,
     pub fine: f32,
+    /// Repitches through a stretched copy even at a stretch of 1, so the length holds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_length: bool,
     /// A frozen track: the id of the channel that plays the track's rendered audio (0 = not
     /// frozen). The clip of that channel carries it, and so do the clips it stands for, which
     /// stay in the project muted until the track is unfrozen ([`Clip::frozen_original`]).
     pub frozen: u32,
+    /// Whether this automation placement has its own length. Absent in older files and on other clip types.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_trimmed: Option<bool>,
 }
 
 impl Default for AudioProps {
     fn default() -> Self {
         let (curve_in, curve_out) = Default::default();
-        AudioProps { gain: 0.0, fade_in: 0, fade_out: 0, reversed: false, curve_in, curve_out, stretch: 1.0, transpose: 0.0, fine: 0.0, frozen: 0 }
+        AudioProps {
+            gain: 0.0,
+            fade_in: 0,
+            fade_out: 0,
+            reversed: false,
+            curve_in,
+            curve_out,
+            stretch: 1.0,
+            transpose: 0.0,
+            fine: 0.0,
+            keep_length: false,
+            frozen: 0,
+            automation_trimmed: None,
+        }
     }
 }
 
 impl AudioProps {
-    /// Whether the clip plays a stretched copy of its sample.
+    /// Whether the clip plays a stretched copy of its sample: it has a stretch, or keeps its
+    /// length while repitched.
     pub fn stretched(&self) -> bool {
-        self.stretch.is_finite() && self.stretch > 0.0 && self.stretch != 1.0
+        self.stretch.is_finite() && self.stretch > 0.0 && (self.stretch != 1.0 || (self.keep_length && self.pitch() != 1.0))
     }
 
     /// The clip's own pitch as a factor (1 = the sample's).
@@ -871,6 +890,8 @@ pub struct Insert {
     pub pan: f32,
     /// Reverses the polarity of both sides after the level and pan, to line up recordings that cancel.
     pub invert: bool,
+    /// Stereo width, before the level and pan: 0 = mono, 1 = as it comes, 2 = twice the side signal.
+    pub width: f32,
     pub muted: bool,
     pub solo: bool,
     pub effects: Vec<EffectSlot>,
@@ -887,6 +908,7 @@ impl Default for Insert {
             volume: 1.0,
             pan: 0.0,
             invert: false,
+            width: 1.0,
             muted: false,
             solo: false,
             effects: Vec::new(),
@@ -969,6 +991,10 @@ pub struct Project {
     pub arrangement: usize,
     /// The line a jump in song playback waits for: a jump marker's, and one asked for while the song plays.
     pub jumps: perform::Quantize,
+    /// A pattern clip that starts inside a note plays what is left of it from the clip's start;
+    /// off, only the notes that start inside the clip sound. Left out of the file when off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub play_cut_notes: bool,
 }
 
 /// The note values a beat can be: whole, half, quarter, eighth, sixteenth, thirty-second.
@@ -1003,6 +1029,7 @@ impl Default for Project {
             arrangements: vec![Arrangement { name: "Arrangement 1".into(), ..Arrangement::default() }],
             arrangement: 0,
             jumps: perform::Quantize::None,
+            play_cut_notes: false,
         };
         for (i, (name, kind)) in [("Kick", 0.0), ("Clap", 2.0), ("Hat", 3.0), ("Snare", 1.0)].into_iter().enumerate() {
             let mut plugin = Plugin::new(PluginKind::DrumSynth);
@@ -1185,7 +1212,7 @@ mod tests {
         let reopened = serde_json::from_str::<Project>(&json).unwrap();
         assert!(reopened.mixer[2].invert && !reopened.mixer[1].invert);
         let old: Insert = serde_json::from_str(r#"{"name": "Kick", "volume": 0.5}"#).unwrap();
-        assert!(!old.invert);
+        assert!(!old.invert && old.width == 1.0);
     }
 
     #[test]

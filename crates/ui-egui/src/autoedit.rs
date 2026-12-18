@@ -28,9 +28,8 @@ const MARGIN: f32 = 9.0;
 const MAX_ZOOM: f32 = 64.0;
 /// The least a bar must span on screen to be marked, and to be numbered.
 const BAR_PX: (f32, f32) = (6.0, 34.0);
-/// How far apart the pencil's points are with snap off, and the most it writes in one frame.
+/// How far apart the pencil's points are with snap off.
 const PENCIL_STEP: u32 = STEP / 4;
-const PENCIL_BURST: u32 = 512;
 /// What Simplify may be set to let a point be off by, and what Scale levels offers.
 const TOLERANCES: [f32; 5] = [0.005, 0.01, 0.02, 0.05, 0.1];
 const SCALES: [f32; 6] = [0.25, 0.5, 0.75, 1.25, 1.5, 2.0];
@@ -99,6 +98,28 @@ fn slot(left: &mut f32, top: f32, width: f32) -> Rect {
     key
 }
 
+/// What a stretch of the pencil's stroke writes, from where it last wrote to where it is: a point
+/// on every grid line `step` apart it crosses along the straight way, and one where it is. No more
+/// than `room(from, to)` allows over the stretch it replaces: it stops at the last that fits.
+/// Answers the points, where the stroke got to, and whether it was stopped short.
+fn pencil(from: (u32, f32), to: (u32, f32), step: u32, room: impl Fn(u32, u32) -> usize) -> (Vec<[f64; 2]>, (u32, f32), bool) {
+    let crossed = autocurve::crossings((from.0 as f32, from.1), (to.0 as f32, to.1), autocurve::every(step));
+    let mut way: Vec<(u32, f32)> = crossed.into_iter().filter(|(on, _)| *on != to.0).collect();
+    way.push(to);
+    let whole = way.len();
+    // With the point it starts from, unless the way ends on its tick.
+    let fits = |way: &[(u32, f32)]| way.last().is_some_and(|end| way.len() + usize::from(end.0 != from.0) <= room(from.0, end.0));
+    while !way.is_empty() && !fits(&way) {
+        way.pop();
+    }
+    let end = way.last().copied().unwrap_or(from);
+    let mut points: Vec<[f64; 2]> = way.iter().map(|(on, at)| [f64::from(*on), f64::from(*at)]).collect();
+    if !points.is_empty() && end.0 != from.0 {
+        points.push([f64::from(from.0), f64::from(from.1)]);
+    }
+    (points, end, way.len() < whole)
+}
+
 /// A tick as the song counts it: `bar 2 · beat 3 · +12`.
 fn position(project: &Project, tick: u32) -> String {
     let (bar, beat) = (project.bar_ticks().max(1), project.beat_ticks().max(1));
@@ -119,18 +140,6 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
     // An undo may have left the selection naming points that are gone.
     let selected: Vec<usize> = state.selected.iter().copied().filter(|i| *i < auto.points.len()).collect();
 
-    // The whole curve fits at zoom 1: as far as its last point or the longest clip that plays it, and no less than four bars.
-    let bar_ticks = project.bar_ticks().max(1);
-    let played = project.clips.iter().filter(|c| c.source == ClipSource::Automation { index: clip }).map(|c| c.offset.saturating_add(c.len)).max();
-    let total = auto.end().max(played.unwrap_or(0)).max(4 * bar_ticks) as f32 * 1.03;
-    let lens_id = ui.scope_id().with("lens");
-    let mut lens = ui.data(|d| d.get_temp::<Lens>(lens_id)).unwrap_or(Lens { zoom: 1.0, scroll: 0.0 });
-    let ppt = area.width() / total * lens.zoom;
-    lens.scroll = lens.scroll.clamp(0.0, (total - area.width() / ppt).max(0.0));
-    let frame = Frame { origin: area.left() - lens.scroll * ppt, ppt, floor: area.bottom() - MARGIN, ceiling: area.top() + MARGIN };
-    let grid = if state.snap { app.snap_grid(STEP, bar_ticks) } else { 1 };
-    let at = |pos: Pos2| (autocurve::nearest(frame.tick(pos.x), grid), frame.level(pos.y));
-
     // The bar: the tools, snap, and what the pointer is on.
     let mut left = bar.left();
     for (tool, id, caption, hint) in Tool::ALL {
@@ -142,7 +151,33 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
     if widgets::text_button(app, ui, "autoedit.snap", slot(&mut left, bar.top(), 50.0), "Snap", state.snap, "Points land on the grid the snap setting names") {
         app.exec("automation.edit", json!({"snap": !state.snap}));
     }
+    if widgets::text_button(app, ui, "autoedit.slide", slot(&mut left, bar.top(), 50.0), "Slide", state.slide, "A dragged point takes the later ones along") {
+        app.exec("automation.edit", json!({"slide": !state.slide}));
+    }
+    widgets::access(app, ui, egui::Id::unique("autoedit.slide"), |node| node.set_toggled(state.slide.into()));
     let about = Rect::from_min_max(pos2(left + 10.0, bar.top()), bar.max);
+
+    let hint = Tool::ALL.iter().find(|(tool, ..)| *tool == state.tool).map_or("", |(.., hint)| hint);
+    let hint = format!("{hint}. Drag a stretch's handle to bend it. Right-click a point for its menu, a handle to straighten it. Ctrl+scroll zooms");
+    let resp = widgets::hit(app, ui, "autoedit.curve", area, Sense::click_and_drag(), &hint);
+    // The whole curve fits at zoom 1: as far as its last point or the longest clip that plays it, and no less than four bars.
+    let bar_ticks = project.bar_ticks().max(1);
+    let drag_scale = ui.scope_id().with(("drag scale", clip));
+    let held_scale = ui.data(|d| d.get_temp::<f32>(drag_scale)).filter(|_| resp.dragged_by(PointerButton::Primary) && !resp.drag_started());
+    let total = held_scale.unwrap_or_else(|| {
+        let played = project.clips.iter().filter(|c| c.source == ClipSource::Automation { index: clip }).map(|c| c.offset.saturating_add(c.len)).max();
+        auto.end().max(played.unwrap_or(0)).max(4 * bar_ticks) as f32 * 1.03
+    });
+    if resp.drag_started_by(PointerButton::Primary) {
+        ui.data_mut(|d| d.insert_temp(drag_scale, total));
+    }
+    let lens_id = ui.scope_id().with("lens");
+    let mut lens = ui.data(|d| d.get_temp::<Lens>(lens_id)).unwrap_or(Lens { zoom: 1.0, scroll: 0.0 });
+    let ppt = area.width() / total * lens.zoom;
+    lens.scroll = lens.scroll.clamp(0.0, (total - area.width() / ppt).max(0.0));
+    let frame = Frame { origin: area.left() - lens.scroll * ppt, ppt, floor: area.bottom() - MARGIN, ceiling: area.top() + MARGIN };
+    let grid = if state.snap { app.snap_grid(STEP, bar_ticks) } else { 1 };
+    let at = |pos: Pos2| (autocurve::nearest(frame.tick(pos.x), grid), frame.level(pos.y));
 
     // The well: bars along the ruler and down the curve, the target's own numbers up the side.
     widgets::sunken(&p, well, 3.0, t::INSET_DARK());
@@ -177,9 +212,6 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
         g.vline(frame.x(song - f64::from(c.start) + f64::from(c.offset)), area.y_range(), Stroke::new(1.0, t::PLAYHEAD()));
     }
 
-    let hint = Tool::ALL.iter().find(|(tool, ..)| *tool == state.tool).map_or("", |(.., hint)| hint);
-    let hint = format!("{hint}. Drag a stretch's handle to bend it. Right-click a point for its menu, a handle to straighten it. Ctrl+scroll zooms");
-    let resp = widgets::hit(app, ui, "autoedit.curve", area, Sense::click_and_drag(), &hint);
     let (memory, key) = (resp.id.with("drag"), app.drag_key("autoedit"));
     let draw = |app: &mut LoopcraftApp, points: Value| app.exec("automation.draw", json!({"automation": clip, "points": points, "drag": key}));
     if resp.drag_started_by(PointerButton::Primary)
@@ -188,10 +220,11 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
         let (tick, level) = at(origin);
         let drag = match (state.tool, autocurve::hit(&frame, auto, origin)) {
             (Tool::Select, Some(Hit::Point(i))) => {
-                if !selected.contains(&i) {
-                    app.exec("automation.edit", json!({"select": [i]}));
+                let selection = if selected.contains(&i) { selected.as_slice() } else { std::slice::from_ref(&i) };
+                if selection != state.selected {
+                    app.exec("automation.edit", json!({"select": selection}));
                 }
-                Drag::Move(app.session.view.automation.selected.iter().position(|s| *s == i).unwrap_or(0))
+                if state.slide && selection.len() == 1 { Drag::Curve(Hit::Point(i)) } else { Drag::Move(selection.iter().position(|s| *s == i).unwrap_or(0)) }
             }
             (_, Some(hit)) => Drag::Curve(hit),
             (Tool::Select, None) => Drag::Band(origin),
@@ -226,16 +259,16 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
                 }
             }
             Drag::Pencil(from, was) if (tick, level) != (from, was) => {
-                // A point on every grid line the pencil passed since it last wrote, along a straight line.
                 let step = if grid > 1 { grid } else { PENCIL_STEP };
-                let (lo, hi) = (from.min(tick), from.max(tick));
-                let passed = (lo / step + 1..hi.div_ceil(step)).take(PENCIL_BURST as usize).map(|n| n * step);
-                let along = |on: u32| was + (level - was) * (on as f32 - from as f32) / (tick as f32 - from as f32);
-                let mut points: Vec<[f64; 2]> = passed.map(|on| [f64::from(on), f64::from(along(on))]).collect();
-                points.extend((from != tick).then_some([f64::from(from), f64::from(was)]));
-                points.push([f64::from(tick), f64::from(level)]);
-                draw(app, json!(points));
-                ui.data_mut(|d| d.insert_temp(memory, Drag::Pencil(tick, level)));
+                let curve = app.session.project.automation.get(clip).map_or(&[][..], |auto| &auto.points);
+                let (points, end, short) = pencil((from, was), (tick, level), step, |a, b| autocurve::room(curve, a, b));
+                if !points.is_empty() {
+                    draw(app, json!(points));
+                }
+                ui.data_mut(|d| d.insert_temp(memory, Drag::Pencil(end.0, end.1)));
+                if short {
+                    autocurve::full(app);
+                }
             }
             Drag::Pencil(..) => {}
             Drag::Line(from, was) => {
@@ -510,8 +543,70 @@ mod tests {
         }
     }
 
+    /// The pencil writes every grid line it crosses, however many in one move, and where it is;
+    /// short of room it writes what fits and stops at the last of it.
+    #[test]
+    fn the_pencil_writes_each_line_crossed_as_far_as_the_curve_has_room() {
+        let all = |_: u32, _: u32| loopcraft_project::MAX_POINTS;
+        let ticks = |points: &[[f64; 2]]| points.iter().map(|p| p[0] as u32).collect::<Vec<_>>();
+        let (points, end, short) = pencil((0, 0.0), (96, 1.0), 24, all);
+        assert_eq!((ticks(&points), end, short), (vec![24, 48, 72, 96, 0], (96, 1.0), false));
+        assert_eq!(points[1], [48.0, 0.5]);
+        // Far more than a frame used to take.
+        let (points, end, short) = pencil((0, 0.0), (2000, 1.0), 1, all);
+        assert_eq!((points.len(), end, short), (2001, (2000, 1.0), false));
+        // Room for three points over the stretch: two lines and the start; the stroke goes on from there.
+        let (points, end, short) = pencil((0, 0.0), (96, 1.0), 24, |a, b| if (a, b) == (0, 48) { 3 } else { 2 });
+        assert_eq!((ticks(&points), end, short), (vec![24, 48, 0], (48, 0.5), true));
+        let (points, end, short) = pencil((0, 0.0), (96, 1.0), 24, |_, _| 0);
+        assert_eq!((points.len(), end, short), (0, (0, 0.0), true));
+    }
+
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.02
+    }
+
+    #[test]
+    fn select_slides_a_single_point_without_refitting_under_the_held_pointer() {
+        use egui::accesskit::{Role, Toggled};
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut rig = Rig::new();
+        rig.run("automation.points", json!({"automation": 0, "points": [[0, 0.2], [768, 0.8], [1536, 0.4]]}));
+        rig.run("automation.edit", json!({"automation": 0, "tool": "select"}));
+        let slide = rig.h.get_by_role_and_label(Role::Button, "Slide");
+        assert_eq!(slide.accesskit_node().toggled(), Some(Toggled::False));
+        slide.focus();
+        rig.frames(3);
+        rig.key("Enter");
+        assert_eq!(rig.h.get_by_role_and_label(Role::Button, "Slide").accesskit_node().toggled(), Some(Toggled::True));
+
+        let (from, to) = (rig.in_editor(768.0, 0.8), rig.in_editor(1152.0, 0.8));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        rig.h.event(egui::Event::PointerMoved(from));
+        rig.h.event(button(from, true));
+        rig.h.event(egui::Event::PointerMoved(to));
+        rig.frames(4);
+        assert_eq!(rig.ticks(), [0, 1152, 1920]);
+        assert_eq!(rig.state().selected, [1]);
+        rig.h.event(button(to, false));
+        rig.frames(2);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.ticks(), [0, 768, 1536]);
+    }
+
+    #[test]
+    fn select_slides_the_remaining_selected_point_after_undo() {
+        let mut rig = Rig::new();
+        rig.run("automation.points", json!({"automation": 0, "points": [[0, 0.2], [48, 0.8], [96, 0.4], [144, 0.6]]}));
+        rig.run("automation.point", json!({"automation": 0, "tick": 192, "value": 0.3}));
+        rig.run("automation.edit", json!({"automation": 0, "tool": "select", "slide": true, "select": [1, 4]}));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.state().selected, [1, 4]);
+        rig.drag(rig.in_editor(48.0, 0.8), rig.in_editor(72.0, 0.8));
+        assert_eq!(rig.ticks(), [0, 72, 120, 168]);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.ticks(), [0, 48, 96, 144]);
     }
 
     #[test]
@@ -525,6 +620,14 @@ mod tests {
         let (from, to) = (rig.in_editor(384.0, 0.8), rig.in_editor(470.0, 0.5));
         rig.drag(from, to);
         assert!(rig.ticks()[1] == 480 && close(rig.clip().points[1].value, 0.5), "{:?}", rig.clip().points);
+        // Slide: the points after a dragged one go along with it.
+        rig.click("autoedit.slide");
+        let (from, to) = (rig.in_editor(480.0, 0.5), rig.in_editor(576.0, 0.5));
+        rig.drag(from, to);
+        assert_eq!((rig.ticks(), rig.state().slide), (vec![0, 576, 864, 1248], true));
+        rig.run("edit.undo", json!({}));
+        rig.click("autoedit.slide");
+        assert!(rig.ticks() == [0, 480, 768, 1152] && !rig.state().slide);
 
         // The handle half way along a stretch bends it: the curve follows the pointer. A right-click straightens it.
         let (from, to) = (rig.in_editor(240.0, 0.35), rig.in_editor(240.0, 0.25));

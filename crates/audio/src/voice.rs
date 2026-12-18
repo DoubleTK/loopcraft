@@ -8,9 +8,9 @@ use loopcraft_project::{
     Channel, FadeCurve, Plugin, PluginKind, ROOT_KEY, additive as add, bass_line as bass, drum, drum_machine as kit, drum_pads as pads, osc3, sampler, slicer,
     soundfont as sf, wavetable as wt,
 };
-use loopcraft_project::{granular as gr, strings as sg};
+use loopcraft_project::{granular as gr, piano, strings as sg};
 
-use crate::additive::Partials;
+use crate::additive::{Partials, Strike};
 use crate::granular::Grains;
 use crate::sculpt::{Sculpt, drawn};
 use crate::strings::{Ensemble, Tone};
@@ -417,6 +417,8 @@ enum Source {
     Wavetable(Scanner, Option<([Svf; 2], f32, f32)>),
     /// A bank of sine partials.
     Additive(Box<Partials>),
+    /// The Piano: a bank of sine partials as a struck string.
+    Piano(Box<Partials>, Strike),
     /// The regions of a SoundFont preset a note sounds, each with its left and right gain.
     Font(Box<Layers>),
     /// A cloud of grains of a sample.
@@ -556,8 +558,8 @@ pub(crate) struct Voice {
     carried: bool,
     /// Frames until note-off; infinite for held notes.
     pub gate: f64,
-    /// The channel and key a player holds down for it; `None` for a note of the song.
-    pub played: Option<(usize, u8)>,
+    /// The originating channel ID and key a player holds down for it; `None` for a note of the song.
+    pub played: Option<(u32, u8)>,
     /// The performance lane (playlist track) whose launched clip started it, counted from 1; 0
     /// for every other note ([`crate::perform`]).
     pub lane: usize,
@@ -767,6 +769,12 @@ impl Voice {
                 let partials = Spare::boxed(&mut spare.partials, &mut spare.made, Partials::new(p, note_hz(semis) / sr, sr));
                 (Source::Additive(partials), adsr(add::ATTACK, add::DECAY, add::SUSTAIN, add::RELEASE))
             }
+            PluginKind::Piano => {
+                // The strike rings away by itself; the envelope only lifts the dampers' release.
+                let (partials, strike) = Strike::new(p, semis, vel, sr, u32::from(key));
+                let env = Env::new(Adsr { attack: 0.001, decay: 0.1, sustain: 1.0, release: p.get(piano::RELEASE) }, sr);
+                (Source::Piano(Spare::boxed(&mut spare.partials, &mut spare.made, partials), strike), Some(env))
+            }
             PluginKind::Wavetable => {
                 (Source::Wavetable(Scanner::new(p, note_hz(semis) / sr, sr)?, None), adsr(wt::ATTACK, wt::DECAY, wt::SUSTAIN, wt::RELEASE))
             }
@@ -928,7 +936,7 @@ impl Voice {
         }
         match std::mem::replace(&mut self.src, Source::Done) {
             Source::Pluck { line, .. } => Spare::keep(&mut spare.lines, line),
-            Source::Additive(partials) => Spare::keep(&mut spare.partials, partials),
+            Source::Additive(partials) | Source::Piano(partials, _) => Spare::keep(&mut spare.partials, partials),
             Source::Font(mut layers) => {
                 // The font's samples are not kept alive by a voice that has ended.
                 layers.fill_with(|| None);
@@ -1049,7 +1057,7 @@ impl Voice {
     /// Mono legato: instead of a new note starting at block frame `at`, this one is held for the
     /// new note's `gate`. The glide to the new note's pitch and its filter wait in the renderer
     /// for its frame ([`Voice::glide`], [`Voice::hand_over`]).
-    pub fn legato(&mut self, at: usize, gate: f64, played: Option<(usize, u8)>) {
+    pub fn legato(&mut self, at: usize, gate: f64, played: Option<(u32, u8)>) {
         self.gate = at.saturating_sub(self.counted) as f64 + gate;
         self.played = played;
     }
@@ -1358,6 +1366,7 @@ impl Source {
                 });
             }
             Source::Additive(partials) => partials.next(bend, env),
+            Source::Piano(partials, strike) => strike.next(partials, bend)?,
             Source::Font(layers) => {
                 let (mut l, mut r, mut sounding) = (0.0, 0.0, false);
                 for layer in layers.iter_mut() {

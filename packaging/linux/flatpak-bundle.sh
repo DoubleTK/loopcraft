@@ -127,6 +127,7 @@ else
   flatpak build-finish "$BUILD_DIR" \
     --command=loopcraft \
     --filesystem=xdg-data/ArtCraft/versions:ro \
+    --filesystem=xdg-data/craft-fonts:ro \
     --share=network \
     --talk-name=org.freedesktop.Flatpak \
     --socket=wayland \

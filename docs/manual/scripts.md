@@ -55,6 +55,21 @@ error that says which.
 `script.check` reads a script without running it: unknown commands, broken JSON and variables used
 before they are set are errors, and a parameter the command does not list is a warning.
 
+## JSON-lines scripts
+
+`loopcraft-cli script` also runs a file ending in `.jsonl` (or `.json`, `.ndjson`): one
+`{"id": "<command>", "params": {...}}` object per line, `params` optional, blank lines and lines
+starting with `#` or `//` skipped. It has none of the language above: no variables, repeats or
+`stop if`. `loopcraft-cli describe <command>` prints a line to start from, with `"<name>"` where a
+value goes; its `params` text says which parameters are needed and which are alternatives.
+
+It holds to the same size limits as a script (1 MiB, 10,000 lines). The whole file is read and
+checked first: a line that is not JSON, or has no `id`, stops it before anything runs. After that
+it is **not** run whole or not at all: the first command that fails stops the script with its line
+number, and what the commands before it did stays done, files they wrote included (a `file.save` or
+`file.export` partway through). Put file outputs last, or use `--save` and `--bounce`, which only
+run once every line has.
+
 ## Recording a macro
 
 1. **Tools ▸ Scripts ▸ Record macro**. From here on every command you run is kept, whatever you

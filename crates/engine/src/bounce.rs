@@ -62,7 +62,8 @@ pub const COMMANDS: &[Command] = &[
         // are set to (the snap, the piano roll's switches) is no window: it stays.
         let (browser, theme, snap, layout) = (s.view.browser, s.view.theme, s.view.snap, s.view.layout);
         let piano = crate::pianoroll::State { dialog: None, ..s.view.piano.clone() };
-        s.view = crate::View { browser, theme, snap, piano, layout, ..crate::View::default() };
+        let arrange = crate::arrange::State { snap: s.view.arrange.snap, ..Default::default() };
+        s.view = crate::View { browser, theme, snap, piano, arrange, layout, ..crate::View::default() };
         if layout == crate::views::Layout::Windows {
             // As windows, the rack floats over the others and the mixer is closed until opened.
             (s.view.floating, s.view.mixer) = (crate::views::Floating::WINDOWS, false);
@@ -499,6 +500,21 @@ mod tests {
     /// The song as it plays, with three seconds for what rings on after it.
     fn played(s: &Session) -> Vec<f32> {
         loopcraft_audio::render_offline(s.project.clone(), s.bank(), 44100, PlayMode::Song, 3.0).channels.swap_remove(0)
+    }
+
+    #[test]
+    fn excess_clip_commands_leave_a_single_frozen_clip_alone() {
+        let (mut s, dir) = saved_session("freeze-selection");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        let before = s.project.clone();
+        s.execute("playlist.freezeTrack", &json!({"track": 0, "tail": 0})).unwrap();
+        for id in ["playlist.selectStacked", "playlist.selectOverlapping"] {
+            assert_eq!(s.execute(id, &json!({})).unwrap()["clips"], json!([]));
+        }
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
+        assert_eq!(s.project, before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

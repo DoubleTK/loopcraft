@@ -247,7 +247,8 @@ CLAP and VST3 effects installed on your computer load into mixer slots like the 
 is told the song's tempo, time signature and position and whether it is playing, so a synced delay,
 an LFO or a volume ducker keeps time with the song: change the tempo, or let a tempo automation clip
 change it, and its beat follows. While the transport is stopped or counting in, it is told the song
-stands still.
+stands still. While song playback loops over a loop region, it is told the region too, so a looper,
+a sequencer or an arpeggiator can go round with it.
 
 ## Known limits
 
@@ -265,8 +266,8 @@ stands still.
 - Automating a Maximizer's look-ahead or its on/off switch moves its track out of time with the
   others while the automation plays. A Maximizer with look-ahead placed before a sidechained
   Compressor on the same track makes the compressor react early by the look-ahead.
-- An installed effect is not told the loop region, and applied to a selection in the audio editor
-  it is told the song stands still at the start.
+- Applied to a selection in the audio editor, an installed effect is told the song stands still at
+  the start, with no loop region.
 - An impulse response file is cut at the Decay setting, so the reverb plays at most its first
   4 seconds.
 - The Stutter was given its automation clip for this manual but not played under it, and the

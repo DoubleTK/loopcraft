@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
     CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
-    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, clap_event_note, clap_event_param_value, clap_event_transport,
+    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING, clap_event_note,
+    clap_event_param_value, clap_event_transport,
 };
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_gui_resize_hints, clap_host_gui, clap_plugin_gui, clap_window};
 use clap_sys::ext::params::{
@@ -29,7 +30,7 @@ use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use clap_sys::process::{CLAP_PROCESS_CONTINUE, clap_process, clap_process_status};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::CLAP_VERSION;
-use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Touch, Transport};
+use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Touch, Transport};
 
 use crate::clap;
 
@@ -100,8 +101,12 @@ unsafe extern "C" fn yes(_: *const clap_plugin) -> bool {
 unsafe extern "C" fn nothing(_: *const clap_plugin) {}
 /// Asks the host, as strict plugins do, whether this is the audio thread (CLAP: [audio-thread]).
 unsafe extern "C" fn stop_processing(plugin: *const clap_plugin) {
+    // SAFETY: the host calls with the plugin it made, whose data is a live `Stand`.
     let host = unsafe { stand(plugin) }.host;
+    // SAFETY: `host` is the host the plugin was made with, alive while the plugin is; CLAP's
+    // extension names are C strings.
     let check = unsafe { (*host).get_extension.map(|get| get(host, CLAP_EXT_THREAD_CHECK.as_ptr())) }.unwrap_or(ptr::null()).cast::<clap_host_thread_check>();
+    // SAFETY: a thread check the host handed out, as long-lived as the host.
     if !check.is_null() && !unsafe { (*check).is_audio_thread.is_some_and(|audio| audio(host)) } {
         STOPPED_OFF_THREAD.fetch_add(1, Ordering::SeqCst);
     }
@@ -423,7 +428,18 @@ fn a_plugin_is_told_where_the_song_is() {
     let mut half = load("test.half", &[]);
     let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
     // Playing at 90 BPM in 3/4, a quarter note into the fourth bar (its first beat at 9 quarters).
-    let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0, samples: 320_000 };
+    let at = Transport {
+        playing: true,
+        tempo: 90.0,
+        beats: 3,
+        unit: 4,
+        quarters: 10.0,
+        bar_start: 9.0,
+        bar: 3,
+        seconds: 10.0 * 60.0 / 90.0,
+        samples: 320_000,
+        cycle: None,
+    };
     half.process(&[], &at, &mut l, &mut r);
     let Some(told) = TOLD.with(Cell::get) else { panic!("a transport is handed over") };
     assert_eq!((told.header.type_, told.header.size as usize), (CLAP_EVENT_TRANSPORT, size_of::<clap_event_transport>()));
@@ -432,6 +448,15 @@ fn a_plugin_is_told_where_the_song_is() {
     assert_eq!((told.tempo, told.tsig_num, told.tsig_denom, told.bar_number), (90.0, 3, 4, 3));
     assert_eq!((told.song_pos_beats, told.bar_start), (10 * CLAP_BEATTIME_FACTOR, 9 * CLAP_BEATTIME_FACTOR));
     assert_eq!(told.song_pos_seconds, (10.0 * 60.0 / 90.0 * CLAP_SECTIME_FACTOR as f64).round() as i64);
+    assert_eq!((told.loop_start_beats, told.loop_end_beats, told.loop_start_seconds, told.loop_end_seconds), (0, 0, 0, 0), "no loop");
+
+    // Going round a loop over the third and fourth bars: told, in quarter notes and in seconds.
+    let cycle = Cycle { start: 6.0, end: 12.0, start_seconds: 4.0, end_seconds: 8.0 };
+    half.process(&[], &Transport { cycle: Some(cycle), ..at }, &mut l, &mut r);
+    let Some(told) = TOLD.with(Cell::get) else { panic!("a transport is handed over") };
+    assert_eq!(told.flags, all | CLAP_TRANSPORT_IS_PLAYING | CLAP_TRANSPORT_IS_LOOP_ACTIVE);
+    assert_eq!((told.loop_start_beats, told.loop_end_beats), (6 * CLAP_BEATTIME_FACTOR, 12 * CLAP_BEATTIME_FACTOR));
+    assert_eq!((told.loop_start_seconds, told.loop_end_seconds), (4 * CLAP_SECTIME_FACTOR, 8 * CLAP_SECTIME_FACTOR));
 
     // Stopped, and with what makes no sense in it: told as standing still, never as a nonsense time.
     let broken = Transport { tempo: f64::NAN, quarters: f64::INFINITY, seconds: f64::NAN, beats: 0, unit: 0, ..Transport::default() };
@@ -467,9 +492,9 @@ fn a_copy_that_goes_is_destroyed() {
 fn a_copy_let_go_off_the_audio_thread_is_not_told_to_stop_processing_there() {
     let _lib = library();
     let before = STOPPED_OFF_THREAD.load(Ordering::SeqCst);
-    // Played on a thread of its own, which is its audio thread, then let go on this one.
-    let synth = std::thread::spawn(|| {
-        let mut synth = load("test.synth", &[]);
+    // Made and let go on this thread, played on one of its own, as an export's copy is.
+    let mut synth = load("test.synth", &[]);
+    let synth = std::thread::spawn(move || {
         let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
         synth.process(&[], &Transport::default(), &mut l, &mut r);
         synth

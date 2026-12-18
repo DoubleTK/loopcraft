@@ -14,7 +14,7 @@ use std::sync::Arc;
 use loopcraft_audio::MonitorRing;
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_engine::prefs;
-use loopcraft_engine::recording::{Take, longest_take_secs};
+use loopcraft_engine::recording::Take;
 use serde_json::{Value, json};
 
 use crate::LoopcraftApp;
@@ -64,11 +64,15 @@ pub(crate) struct State {
     /// What the host says of the input, asked when the settings change and after a take.
     pub input: Option<InputInfo>,
     /// What the host was last asked to monitor, and what that was decided from: the switch, the
-    /// preferences' revision and whether the settings window shows.
+    /// preferences' revision, whether the settings window shows and the times the output opened
+    /// (it may have come back at another rate).
     monitoring: Option<Value>,
-    pub seen: Option<(bool, u64, bool)>,
+    pub seen: Option<(bool, u64, bool, u64)>,
     /// The take in progress: when it began, and the loop the song was in.
     pub started: f64,
+    /// How long it may be (seconds), as its file was told when it began: an output that comes back
+    /// at another rate does not change it.
+    pub longest: f64,
     pub lap: Option<(u32, u32)>,
     /// The measurement in progress listens until then, then looks for its sweep in what was heard
     /// on a thread of its own (a cross-correlation of a second of sound is a hitch where it is
@@ -131,16 +135,14 @@ impl LoopcraftApp {
             self.rec.input = info;
         }
         self.end_measurement();
-        // (The renderer is asked for its rate only while a take runs.)
-        let longest = self.take.map(|_| longest_take_secs(self.session.with_renderer(|r| r.sample_rate())));
-        if let Some(longest) = longest.filter(|longest| self.now - self.rec.started >= *longest) {
+        if self.take.is_some() && self.now - self.rec.started >= self.rec.longest {
             self.end_take();
             if self.status.is_empty() {
-                self.status =
-                    format!("The take reached {} minutes, the longest LoopCraft records: it was kept, and recording stopped", (longest / 60.0) as u64);
+                let minutes = (self.rec.longest / 60.0) as u64;
+                self.status = format!("The take reached {minutes} minutes, the longest LoopCraft records: it was kept, and recording stopped");
             }
         }
-        let key = (self.session.monitor_input, prefs::revision(), self.session.view.settings.is_some());
+        let key = (self.session.monitor_input, prefs::revision(), self.session.view.settings.is_some(), self.settings.outputs);
         // The input is not reopened under a take.
         if self.rec.seen == Some(key) || self.take.is_some() || self.rec.measuring.is_some() {
             return;
@@ -155,6 +157,7 @@ impl LoopcraftApp {
                 let _ = recorder.monitor(None);
             }
             if wanted.is_some() {
+                rate.1.set_rate(rate.0);
                 let to = Monitored { ring: rate.1, channel: saved.input_channel as usize, stereo: saved.input_stereo, rate: rate.0 };
                 match recorder.monitor(Some(to)) {
                     Ok(()) => self.rec.monitoring = wanted,
@@ -179,6 +182,7 @@ impl LoopcraftApp {
     /// Starts capturing a take into a new file of the recordings folder (see `AudioRecorder`).
     pub(crate) fn start_capture(&mut self) -> Result<(), String> {
         let file = self.session.take_file().map_err(|e| e.to_string())?;
+        self.rec.longest = file.longest();
         self.recorder.as_mut().ok_or("this version of LoopCraft has no audio input")?.start(file)
     }
 
@@ -244,6 +248,7 @@ mod tests {
     use std::rc::Rc;
 
     use loopcraft_engine::Session;
+    use loopcraft_engine::recording::longest_take_secs;
 
     use super::*;
     use crate::rig::{Rig, sandbox};
@@ -267,6 +272,8 @@ mod tests {
         /// What it was asked to monitor: channel, stereo and rate; and the ring it was handed.
         monitored: Vec<Option<(usize, bool, u32)>>,
         ring: Option<Arc<MonitorRing>>,
+        /// The output came back by itself, and has not said so yet.
+        back: bool,
     }
 
     #[derive(Clone, Default)]
@@ -314,7 +321,7 @@ mod tests {
     }
 
     /// An output that says how late it is.
-    struct Output;
+    struct Output(Input);
 
     impl AudioSettingsHost for Output {
         fn outputs(&self) -> Vec<String> {
@@ -327,6 +334,10 @@ mod tests {
 
         fn apply(&mut self, _: &prefs::Prefs) -> Result<String, String> {
             Ok("Speakers\n48000 Hz, 2 ch".into())
+        }
+
+        fn poll(&mut self) -> Option<Result<String, String>> {
+            std::mem::take(&mut self.0.0.borrow_mut().back).then(|| Ok("Speakers".into()))
         }
 
         fn latency(&self) -> Option<Latency> {
@@ -342,8 +353,8 @@ mod tests {
         session.path = Some(dir.join("song.loopproj").to_string_lossy().into_owned());
         let input = Input::default();
         input.0.borrow_mut().heard.sample_rate = RATE;
-        let host = input.clone();
-        let mut rig = Rig::hosted(session, 0.01, move |app| app.with_audio_recorder(Box::new(host)).with_audio_settings(Box::new(Output)));
+        let (host, output) = (input.clone(), Output(input.clone()));
+        let mut rig = Rig::hosted(session, 0.01, move |app| app.with_audio_recorder(Box::new(host)).with_audio_settings(Box::new(output)));
         rig.run("transport.tempo", json!({"bpm": 120}));
         rig.run("transport.mode", json!({"mode": "song"}));
         (rig, input, dir)
@@ -510,6 +521,20 @@ mod tests {
         rig.app().session.with_renderer(|r| r.render(&mut out));
         assert!(out.iter().all(|s| *s == 0.0), "nothing leaks");
 
+        // The output comes back by itself at another rate: the input is not played at the wrong
+        // pitch, even before a frame is drawn, and then monitoring says why it ended.
+        rig.run("options.monitorInput", json!({"on": true}));
+        rig.frames(2);
+        rig.app().session.with_renderer(|r| r.set_sample_rate(44100.0));
+        (0..4096).for_each(|_| ring.push(0.25, 0.25));
+        rig.app().session.with_renderer(|r| r.render(&mut out));
+        assert!(out.iter().all(|s| *s == 0.0), "played at another rate than it was captured at");
+        input.0.borrow_mut().back = true;
+        rig.frames(3);
+        assert!(!rig.app().session.monitor_input && rig.app().status.contains("another rate"), "{}", rig.app().status);
+        assert_eq!(input.0.borrow().monitored.last(), Some(&None), "the input is let go of");
+        rig.h.state_mut().status.clear();
+
         // An input that cannot be monitored says why, and the switch goes back off.
         rig.app().session.with_renderer(|r| r.set_sample_rate(44100.0));
         rig.run("options.monitorInput", json!({"on": true}));
@@ -628,6 +653,23 @@ mod tests {
         assert!(rig.app().take.is_some() && unfinished.exists());
         rig.run("transport.cancelRecording", json!({}));
         assert!(rig.app().take.is_none() && !unfinished.exists() && rig.app().session.project.clips.len() == clips);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_output_back_at_a_higher_rate_does_not_end_a_long_take() {
+        let (mut rig, input, dir) = rig("raised");
+        const HIGH: u32 = 192000;
+        input.0.borrow_mut().heard = click(RATE, 48000, 30000, 0, 1);
+        rig.run("tools.recordAudio", json!({}));
+        rig.frames(2);
+        // Longer by now than a take begun at the new rate could be.
+        rig.h.state_mut().rec.started -= longest_take_secs(HIGH as f32) + 60.0;
+        rig.app().session.with_renderer(|r| r.set_sample_rate(HIGH as f32));
+        rig.frames(2);
+        assert!(rig.app().take.is_some(), "{}", rig.app().status);
+        rig.run("transport.stop", json!({}));
+        assert_eq!((rig.app().session.project.clips.len(), landed(&rig).1), (1, HIGH), "{}", rig.app().status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -219,7 +219,7 @@ window is covered step by step in the [user manual](docs/manual/README.md).
   duckers and arpeggiators keep time with it.
   Options ▸ Manage plugins adds folders of your own, hides or stars plugins and looks again; each plugin file
   is opened by a process of its own, so one that crashes is only left out.
-- **Mixer.** A master and as many insert tracks as you need, ten effect slots each, sends, sidechains
+- **Mixer.** A master and as many insert tracks as you need, up to 25 effect slots each, sends, sidechains
   and delay compensation. Meters with peak hold, master volume and pitch, and track states saved to files.
 - **Audio editor.** Cut, copy, paste, fade, normalise (peak or LUFS), time-stretch, pitch-shift, repair
   clicks, draw a gain envelope, and run any effect over a selection, as a waveform or a spectrogram.
@@ -288,9 +288,10 @@ The installers aren't code-signed yet, so Windows asks before the first launch.
 
 ### FreeBSD
 
-| Build | File |
-|---|---|
-| x86_64 | `loopcraft-<ver>-freebsd-x86_64.tar.gz` |
+| Format | x86_64 | aarch64 (ARM64) | Notes |
+|---|---|---|---|
+| Package | `loopcraft-<ver>-freebsd-x86_64.pkg` | `loopcraft-<ver>-freebsd-aarch64.pkg` | FreeBSD 15 |
+| Tarball | `loopcraft-<ver>-freebsd-x86_64.tar.gz` | `loopcraft-<ver>-freebsd-aarch64.tar.gz` | A `/usr/local`-style tree |
 
 ### Web (WebAssembly)
 

@@ -92,6 +92,7 @@ pub enum Snap {
     #[default]
     Auto,
     Step,
+    HalfBeat,
     Beat,
     Bar,
     None,
@@ -102,16 +103,31 @@ impl Snap {
         match self {
             Snap::Auto => "Line",
             Snap::Step => "Step",
+            Snap::HalfBeat => "Half beat",
             Snap::Beat => "Beat",
             Snap::Bar => "Bar",
             Snap::None => "(none)",
         }
     }
 
+    /// The ticks between its lines, where `auto` is the editor's own grid and `beat` and `bar` the
+    /// signature's in force.
+    pub fn cell(self, auto: u32, beat: u32, bar: u32) -> u32 {
+        match self {
+            Snap::Auto => auto,
+            Snap::Step => loopcraft_project::STEP,
+            Snap::HalfBeat => (beat / 2).max(1),
+            Snap::Beat => beat,
+            Snap::Bar => bar.max(1),
+            Snap::None => 1,
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Snap::Auto => Snap::Step,
-            Snap::Step => Snap::Beat,
+            Snap::Step => Snap::HalfBeat,
+            Snap::HalfBeat => Snap::Beat,
             Snap::Beat => Snap::Bar,
             Snap::Bar => Snap::None,
             Snap::None => Snap::Auto,

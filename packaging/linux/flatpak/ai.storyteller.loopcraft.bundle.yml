@@ -17,6 +17,8 @@ runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 command: loopcraft
 finish-args:
+  # Read fonts kept in Craft apps only from the shared store.
+  - --filesystem=xdg-data/craft-fonts:ro
   - --filesystem=xdg-data/ArtCraft/versions:ro
   # Release checks and downloads use HTTPS.
   - --share=network
