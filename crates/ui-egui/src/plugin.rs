@@ -1316,6 +1316,32 @@ mod tests {
     }
 
     #[test]
+    fn the_piano_is_found_in_the_picker_and_played_with_through_its_knobs() {
+        use loopcraft_project::{Target, piano};
+        let mut session = loopcraft_engine::Session::default();
+        session.view.browser = false;
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.run("view.pluginPicker", json!({"search": "piano"}));
+        rig.click("picker.plugin.piano");
+        let channel = rig.app().session.project.channels.len() - 1;
+        let get = |rig: &crate::rig::Rig| rig.app().session.project.channels[channel].plugin.get(piano::TONE);
+        assert_eq!((rig.app().session.project.channels[channel].plugin.kind, get(&rig)), (PluginKind::Piano, 0.5));
+        // Its window opened as it was added: a knob for each parameter, with what every knob does.
+        rig.frames(3);
+        let tag = format!("plugin.Channel({channel})");
+        assert!(PluginKind::Piano.params().iter().all(|d| rig.has(&format!("{tag}.{}", d.id))) && rig.has(&format!("{tag}.presets")));
+        let (knob, steps) = (rig.rect(&format!("{tag}.tone")).center(), rig.app().session.history().0.len());
+        rig.drag(knob, knob - vec2(0.0, 40.0));
+        assert!(get(&rig) > 0.5 && rig.app().session.history().0.len() == steps + 1, "{}", get(&rig));
+        rig.double_click(&format!("{tag}.tone"));
+        assert_eq!(get(&rig), 0.5);
+        rig.pick(knob, &format!("{tag}.tone.menu"), "createAutomationClip");
+        let id = rig.app().session.project.channels[channel].id;
+        let target = Target::ChannelParam { channel: id, param: piano::TONE };
+        assert!(rig.app().session.project.automation.iter().any(|clip| clip.target == target), "{}", rig.app().status);
+    }
+
+    #[test]
     fn knobs_fill_rows_of_six_unless_the_table_has_its_own_shape() {
         assert_eq!(grid(&[], 6, 8), [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (0, 1), (1, 1)]);
         assert!(grid(&[], 6, 0).is_empty());

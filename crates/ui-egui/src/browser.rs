@@ -1400,14 +1400,21 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
     inner.spacing_mut().item_spacing.y = 0.0;
     let items = library::favorite_items();
-    egui::ScrollArea::vertical().id_salt("browser").auto_shrink(false).show_rows(&mut inner, ROW, nodes.len(), |ui, rows| {
-        // The row the keyboard moved to, Back went to or a file's folder was opened on is brought into view, drawn yet or not.
-        if let Some(to) = reveal_row.or(match key {
+    let mut area = egui::ScrollArea::vertical().id_salt("browser").auto_shrink(false);
+    if let Some(to) = reveal_row.filter(|_| centre) {
+        // Position the viewport before show_rows chooses which files to draw.
+        let offset = (to as f32 + 0.5) * ROW - body.height() * 0.5;
+        let max_offset = (nodes.len() as f32 * ROW - body.height()).max(0.0);
+        area = area.vertical_scroll_offset(offset.clamp(0.0, max_offset));
+    }
+    area.show_rows(&mut inner, ROW, nodes.len(), |ui, rows| {
+        // Bring the keyboard or Back destination into view even when its row is off screen.
+        if let Some(to) = reveal_row.filter(|_| !centre).or(match key {
             Some((to, Act::Arrive)) => Some(to),
             _ => None,
         }) {
             let top = ui.max_rect().top() + (to as f32 - rows.start as f32) * ROW;
-            ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, ROW)), centre.then_some(egui::Align::Center));
+            ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, ROW)), None);
         }
         for (i, node) in nodes.iter().enumerate().take(rows.end).skip(rows.start) {
             let path = if let Kind::File(path, _) = &node.kind { path.as_str() } else { "" };
@@ -1809,12 +1816,16 @@ mod tests {
         // In a folder longer than a listing shows, past its end.
         let big = root.join("Big");
         std::fs::create_dir_all(&big).unwrap();
-        for n in 0..2000 {
+        for n in 0..1999 {
             std::fs::write(big.join(format!("a{n:04}.wav")), b"").unwrap();
         }
+        let neighbour = big.join("a1999.wav");
+        crate::tests_journeys::write_wav(&neighbour, 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
         std::fs::write(big.join("zrim.wav"), b"").unwrap();
         open(&mut rig, "zrim", &text(big.join("zrim.wav")));
-        assert!(rig.has(&format!("browser.file.{}", text(big.join("a1999.wav")))), "the file before it is in view too");
+        let neighbour = text(neighbour);
+        rig.click(&format!("browser.file.{neighbour}"));
+        assert_eq!(state(&rig).info.map(|(of, _)| of), Some(neighbour));
         assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
         let _ = std::fs::remove_dir_all(dir);
     }

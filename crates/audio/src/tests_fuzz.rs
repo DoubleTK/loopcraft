@@ -256,6 +256,37 @@ fn no_tick_count_or_index_in_a_project_makes_the_renderer_panic_or_shout() {
     }
 }
 
+/// The Piano at both ends of every knob and with knobs no file can hold, from the lowest key to
+/// the highest, struck softer than soft and harder than hard and bent as far as a voice goes:
+/// finite and inside full scale. Every note after the first takes the partials the last one left.
+#[test]
+fn the_piano_stays_finite_and_bounded_at_every_extreme_and_reuses_its_voices() {
+    let kind = PluginKind::Piano;
+    let all = |pick: fn(&loopcraft_project::ParamDesc) -> f32| kind.params().iter().map(pick).collect::<Vec<_>>();
+    let mut settings = vec![all(|d| d.default), all(|d| d.min), all(|d| d.max), vec![f32::NAN; 5], vec![f32::INFINITY; 5], vec![-1e30; 5]];
+    for (i, d) in kind.params().iter().enumerate() {
+        for end in [d.min, d.max] {
+            let mut one = all(|d| d.default);
+            one[i] = end;
+            settings.push(one);
+        }
+    }
+    let (bank, mut spare) = (SampleBank::new(), voice::Spare::new(4));
+    for params in settings {
+        let ch = Channel { plugin: Plugin { params: params.clone(), ..Plugin::new(kind) }, ..Channel::default() };
+        for (key, sr, vel, bend) in
+            [(0, 8000.0, 1.5, -48.0), (21, 44100.0, 0.0, 0.0), (60, 44100.0, f32::NAN, 12.0), (108, 48000.0, 1.0, 48.0), (127, 384_000.0, 0.01, 48.0)]
+        {
+            let mut v = voice::Voice::start(0, &ch, &bank, None, sr, key, vel, 0.0, 0, 3000.0, 0.0, &mut spare).unwrap();
+            v.glide(100, bend, 500.0);
+            let out: Vec<(f32, f32)> = std::iter::from_fn(|| v.next()).take(4000).collect();
+            assert!(out.iter().all(|(l, r)| l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0), "{params:?}: key {key} at {sr} Hz");
+            v.reclaim(&mut spare);
+        }
+    }
+    assert_eq!(spare.made, 1, "one set of partials, reused by every note after the first");
+}
+
 #[test]
 fn no_sample_rate_or_position_makes_the_renderer_panic_or_shout() {
     let (project, bank) = everything();

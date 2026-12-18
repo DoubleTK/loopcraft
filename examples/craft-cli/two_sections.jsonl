@@ -1,0 +1,20 @@
+# Two sections at 90 bpm in 3/4: a pad intro then a drum section. Run:
+#   loopcraft-cli script examples/craft-cli/two_sections.jsonl --bounce out.ogg
+# The Drum Machine picks its piece by key: 60 kick, 61 snare, 62 closed hat, 63 open hat, 70 cymbal.
+{"id":"file.newFromTemplate","params":{"template":"empty"}}
+{"id":"transport.tempo","params":{"bpm":90}}
+{"id":"marker.signature","params":{"bar":1,"numerator":3,"denominator":4}}
+{"id":"channel.add","params":{"kind":"drum-machine","name":"Drums"}}
+{"id":"channel.add","params":{"kind":"super-saw","name":"Pad"}}
+{"id":"pattern.set","params":{"pattern":0,"name":"intro"}}
+{"id":"note.add","params":{"channel":1,"pattern":0,"start":0,"key":57,"len":576,"vel":0.6}}
+{"id":"note.add","params":{"channel":1,"pattern":0,"start":0,"key":60,"len":576,"vel":0.6}}
+{"id":"pattern.add","params":{"name":"drums"}}
+{"id":"note.add","params":{"channel":0,"pattern":1,"start":0,"key":60,"len":48,"vel":0.9}}
+{"id":"note.add","params":{"channel":0,"pattern":1,"start":96,"key":61,"len":48,"vel":0.6}}
+{"id":"note.add","params":{"channel":0,"pattern":1,"start":192,"key":62,"len":48,"vel":0.5}}
+{"id":"playlist.addClip","params":{"track":0,"start":0,"pattern":0,"len":576}}
+{"id":"playlist.addClip","params":{"track":0,"start":576,"pattern":1,"len":288}}
+{"id":"playlist.addClip","params":{"track":0,"start":864,"pattern":1,"len":288}}
+{"id":"marker.add","params":{"tick":0,"name":"intro"}}
+{"id":"marker.add","params":{"tick":576,"name":"drums"}}

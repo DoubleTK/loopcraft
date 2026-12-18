@@ -29,8 +29,13 @@ recording was checked against a scripted clock; what needs a device was not.
   selected channel, and the keyboard plays like an instrument:
   - **Velocity**: beside each port, a curve for how hard its notes play. **Soft** makes light
     touches louder, **Hard** asks for a firmer strike, **Fixed** plays every note at one velocity;
-    the percentage is how far the curve bends (or that one velocity). It comes before the channel's
-    own **Vel > vol** and **Fixed vel**.
+    the percentage is how far the curve bends (or that one velocity). **Custom** follows points you
+    place: its **Edit** button opens a graph under the ports, with how hard a key is struck running
+    to the right and how hard it plays upwards. Click to add a point (up to 16), drag one to move
+    it, right-click one to take it away, and **Straight** takes them all away. Beside the graph the
+    same works from the keyboard: pick a point, set its **Struck** and **Plays** velocities with the
+    arrow keys, or **Add** and **Remove** points. The last key struck on that port shows where it
+    lands. It comes before the channel's own **Vel > vol** and **Fixed vel**.
   - **Sustain pedal**: while it is down, keys you let go keep sounding (keys of the typing keyboard
     and the Touch controller too) until it lifts. A recorded note lasts until then.
   - **Pitch wheel**: bends the selected channel by up to its **Bend range** (a channel setting, two
@@ -54,7 +59,8 @@ A click on the piano roll's ruler places the cursor. Nothing has to be playing.
 
 ## Recording notes
 
-1. Pattern mode, select the channel, arm **Record** (<kbd>Shift</kbd>+<kbd>R</kbd>), press Play.
+1. Pattern mode, select the channel, arm **Record** (<kbd>Shift</kbd>+<kbd>R</kbd>), press Play (with
+   **Record starts playback** on, arming Record plays).
 2. Play. The notes land in the looping pattern, on the grid.
 3. Stop. The take is one undo step. **Tools ▸ Macros ▸ Cancel recording** throws the take away
    instead.
@@ -89,6 +95,9 @@ Options that change how a take is made, all in the Options menu:
 | Start on input | The song waits; the first note or sound starts it. With Record off, the first note starts playback and is not written |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
 | Loop record | On: the pattern keeps looping and every lap adds notes. Off: writing stops after the first lap |
+| Record as steps | Each note is written as a channel rack step on the step nearest where its key went down (whatever the snap), as the key goes down and however long it is held, with the key and velocity you played (it replaces the step already there). Edit it in the rack's graph editor |
+| Record starts playback | Arming Record with the song stopped also starts it: one press begins a take |
+| Stop disarms Record | Stop also turns Record off, so the next Play only plays |
 | Punch in and out | Audio takes keep only what falls inside the time selection, else the loop region |
 | Monitor input | The live audio input is heard through a mixer track (off by default: use headphones) |
 | Auto scrolling | The playlist and the piano roll follow the playhead, turning a page when it reaches the edge |
