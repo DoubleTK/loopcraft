@@ -800,7 +800,8 @@ fn row(app: &mut LoopcraftApp, ui: &mut Ui, node: &Node, cursor: bool, star: boo
     widgets::access(app, ui, resp.id, |told| {
         told.set_role(egui::accesskit::Role::TreeItem);
         told.set_label(node.text.as_str());
-        told.set_selected(node.current);
+        // A file has no current one of its own: it is selected as the browser has it selected.
+        told.set_selected(node.current || (cursor && matches!(node.kind, Kind::File(..))));
     });
     if let Some(payload) = payload.filter(|_| resp.drag_started_by(egui::PointerButton::Primary)) {
         app.start_drag(payload, &node.text);
@@ -1468,6 +1469,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
             // A file says where it is; the one just auditioned, what it holds.
             let hint = st.info.as_ref().filter(|(of, _)| of == path).map_or(node.hint(), |(_, info)| info);
             let resp = row(app, ui, node, node.id == st.selected, favorite, hint);
+            // The keyboard, and a screen reader, follow the file to its folder (the row they were on has gone).
+            if centre && reveal_row == Some(i) && (app.focus.heard || ui.memory(|m| m.focused().is_some())) {
+                resp.request_focus();
+            }
             if let Some(item) = menu(app, &resp, node, favorite, &tags) {
                 act = Some((i, Act::Menu(item)));
             } else if resp.double_clicked() {
@@ -1826,6 +1831,20 @@ mod tests {
         open.sort();
         assert_eq!(open, [text(root.clone()), text(drums.clone()), text(acoustic.clone())]);
         assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
+        // A screen reader hears the same: of the two kicks now listed, the opened one is the selected
+        // tree item, and the keyboard is on it.
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let told: Vec<(Option<bool>, bool)> = rig
+            .h
+            .query_all_by_role_and_label(egui::accesskit::Role::TreeItem, "kick.wav")
+            .map(|node| (node.accesskit_node().is_selected(), node.is_focused()))
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told.iter().filter(|(selected, _)| *selected == Some(true)).count(), 1, "{told:?}");
+        assert!(told.iter().all(|(selected, focused)| (*selected == Some(true)) == *focused), "{told:?}");
+        assert_eq!(rig.h.ctx.memory(|m| m.focused()), Some(egui::Id::unique(format!("browser.file.{second}"))));
+        let neighbour = rig.h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "ride.wav");
+        assert_eq!(neighbour.accesskit_node().is_selected(), Some(false));
         // A neighbour is a click away from being heard.
         rig.click(&format!("browser.file.{ride}"));
         assert_eq!(state(&rig).info.map(|(of, _)| of), Some(ride));
