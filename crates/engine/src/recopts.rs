@@ -1,23 +1,24 @@
 //! Recording options and the recording in progress: the Options-menu switches (count-in, start on
-//! input, blend, loop record, step edit, auto scrolling), the pass over a pattern that played notes
-//! are recorded in, step recording, and the score log of what was played lately.
+//! input, blend, loop record, step edit, auto and smooth scrolling), the pass over a pattern that
+//! played notes are recorded in, step recording, and the score log of what was played lately.
 //!
 //! A frontend arms Record (`transport.record`), sends every key of the typing keyboard and of its
 //! MIDI inputs through `record.key`, and while a pattern plays with Record armed reports the pass
 //! with `record.pass`: where it starts, each note, where it wraps and where it ends. The count-in
 //! and the wait for input are the renderer's ([`LeadIn`]), so they are exact to the sample.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 pub use loopcraft_audio::LeadIn;
 use loopcraft_audio::{Renderer, ticks_to_secs};
-use loopcraft_project::{MAX_TICK, Note, Project, ROOT_KEY, STEP, Tick};
+use loopcraft_project::{ClipSource, MAX_TICK, Note, Project, ROOT_KEY, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, index, no_history, notes_mut, num, pattern_mut, tick};
+use crate::commands::{Command, cmd, flag, free_track, index, no_history, notes_mut, num, pattern_mut, tick};
 use crate::recording::core;
+use crate::steps::is_step;
 use crate::{Error, Result, Session};
 
 const ON: &str = "on? (toggles when omitted)";
@@ -42,13 +43,15 @@ pub const COMMANDS: &[Command] = &[
         step_edit,
     ),
     cmd("options.loopRecord", "Loop record", "Options/Loop record", "", ON, |s, p| option(s, p, |o| &mut o.loop_record)),
+    cmd("options.recordSteps", "Record as steps", "Options/Record as steps", "", ON, |s, p| option(s, p, |o| &mut o.record_steps)),
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
+    cmd("options.rememberStart", "Remember start position", "Options/Remember start position", "", ON, |s, p| option(s, p, |o| &mut o.remember_start)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
+    cmd("options.smoothScroll", "Smooth scrolling", "Options/Smooth scrolling", "", ON, |s, p| option(s, p, |o| &mut o.smooth_scroll)),
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
-    cmd("transport.record", "Record", "", "Shift+R", ON, |s, p| {
-        s.live.armed = flag(p, "on").unwrap_or(!s.live.armed);
-        Ok(json!({"on": s.live.armed}))
-    }),
+    cmd("options.playOnRecord", "Record starts playback", "Options/Record starts playback", "", ON, |s, p| option(s, p, |o| &mut o.play_on_record)),
+    cmd("options.disarmOnStop", "Stop disarms Record", "Options/Stop disarms Record", "", ON, |s, p| option(s, p, |o| &mut o.disarm_on_stop)),
+    cmd("transport.record", "Record", "", "Shift+R", "on? (toggles when omitted), play? (false: arming never starts the song)", arm),
     no_history(cmd("transport.cancelRecording", "Cancel recording", "Tools/Macros/Cancel recording", "", "", cancel)),
     cmd("tools.recordAudio", "One-click audio recording", "Tools/One-click audio recording", "", "", one_click),
     cmd(
@@ -82,7 +85,7 @@ pub const COMMANDS: &[Command] = &[
         "Record notes",
         "",
         "",
-        "channel?, any of: from (the pass starts at this tick), key + start + len? + vel? (a note played in it), to (it has got to this tick: with from, it wrapped)",
+        "channel?, any of: from (the pass starts at this tick) + song? (the ticks are the song's), key + start + len? + vel? + live? (a note played in it; live: its key sounds it, so a step Record as steps makes of it does not start again as it is reached) + struck? (where the playhead was as it sounded, when not at start), to (it has got to this tick: with from, it wrapped or, with seek, was repositioned)",
         pass,
     ),
 ];
@@ -101,15 +104,27 @@ pub struct RecordOptions {
     pub blend_notes: bool,
     /// Recording goes on when the pattern wraps; off, it ends there.
     pub loop_record: bool,
+    /// A note recorded into the playing pattern is written as a step of the channel rack: on the
+    /// step nearest where its key went down, a step long however long it was held.
+    pub record_steps: bool,
     /// With Record armed and the song stopped, played notes are written at the step cursor.
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
     pub auto_scroll: bool,
+    /// Following scrolls on every frame, the playhead held mid-window; off, a page at a time.
+    pub smooth_scroll: bool,
     /// With Record armed and the song playing, a parameter that is moved writes its automation clip
     /// (see [`crate::autoedit`]).
     pub record_automation: bool,
     /// An audio take keeps only what falls inside the time selection, else the loop region.
     pub punch: bool,
+    /// Stop goes back to the song position last set (a click on the ruler), not to the start, so
+    /// every take starts there.
+    pub remember_start: bool,
+    /// Arming Record with the song stopped also starts it.
+    pub play_on_record: bool,
+    /// Stop lets go of Record.
+    pub disarm_on_stop: bool,
 }
 
 impl Default for RecordOptions {
@@ -120,10 +135,15 @@ impl Default for RecordOptions {
             start_on_input: false,
             blend_notes: true,
             loop_record: true,
+            record_steps: false,
             step_edit: false,
             auto_scroll: true,
+            smooth_scroll: false,
             record_automation: false,
             punch: false,
+            remember_start: false,
+            play_on_record: false,
+            disarm_on_stop: false,
         }
     }
 }
@@ -137,8 +157,12 @@ pub struct Live {
     pub step: Tick,
     /// A recording was cancelled: a frontend capturing audio lets its take go and resets this.
     pub cancelled: bool,
+    /// The song position the last `transport.seek` set: where Stop goes back to while
+    /// [`RecordOptions::remember_start`] is on.
+    pub start: f64,
     /// The keys that are down.
     held: u32,
+    sounding_channels: BTreeMap<u32, Arc<u32>>,
     /// The grid of the chord written at the step cursor: the cursor moves on when its keys are up.
     stepped: Option<Tick>,
     pass: Option<Pass>,
@@ -152,10 +176,115 @@ pub struct Live {
 struct Pass {
     /// Where it began.
     from: Tick,
-    /// The notes recorded in it: what a pass that replaces leaves alone.
-    kept: Vec<Note>,
+    /// The pattern selected at the start of the take.
+    pattern: Option<usize>,
+    /// The channel armed at the start of a pass over a pattern, used until the take receives input.
+    channel: Option<u32>,
+    played: BTreeSet<u32>,
+    /// Number of notes already present on each channel when this lap began.
+    old: BTreeMap<u32, usize>,
+    /// Steps Record as steps wrote for the next lap, last on each channel: new notes of that lap, not old ones.
+    ahead: BTreeMap<u32, usize>,
     /// The project before the take's first change: what cancelling goes back to.
     before: Option<Arc<Project>>,
+    /// Playlist positions and pattern offsets used by a take over the song.
+    song: Option<SongTake>,
+}
+
+fn note_counts(project: &Project, pattern: usize) -> BTreeMap<u32, usize> {
+    project.patterns.get(pattern).into_iter().flat_map(|p| p.notes.iter().map(|(&id, notes)| (id, notes.len()))).collect()
+}
+
+/// Recording segments in song order. Each ends where the next begins.
+struct SongTake {
+    targets: Vec<Target>,
+}
+
+impl SongTake {
+    fn new(project: &Project, pattern: usize, from: Tick) -> Self {
+        let source = ClipSource::Pattern { index: pattern };
+        let clip = project.clips.iter().find(|c| c.source == source && (c.start..c.end()).contains(&from));
+        let main = clip.map_or(Target { start: from, offset: 0 }, |c| Target { start: c.start, offset: c.offset });
+        let mut take = Self { targets: vec![main] };
+        let end = main.offset.saturating_add(clip.map_or(1, |c| c.len));
+        let mut prefixes: Vec<_> = project.clips.iter().filter(|c| c.source == source && c.end() <= main.start && c.offset >= end).collect();
+        prefixes.sort_by_key(|c| c.offset);
+        for clip in prefixes {
+            if clip.end() <= take.targets[0].start {
+                take.prepend(project, pattern, Target { start: clip.start, offset: clip.offset });
+            }
+        }
+        take
+    }
+
+    fn unused(project: &Project, pattern: usize) -> Tick {
+        let source = ClipSource::Pattern { index: pattern };
+        project
+            .all_clips()
+            .filter(|c| c.source == source)
+            .map(|c| c.offset.saturating_add(c.len))
+            .max()
+            .unwrap_or(0)
+            .max(project.pattern_len(pattern))
+            .max(project.patterns.get(pattern).map_or(0, |p| p.end()))
+    }
+
+    fn prepend(&mut self, project: &Project, pattern: usize, prefix: Target) {
+        let Some(&last) = self.targets.last() else { return };
+        let reserved = prefix.offset.saturating_add(self.targets[0].start - prefix.start);
+        // An unwritten continuation can move in source time. An existing clip keeps
+        // its mapping up to the new prefix's source offset and continues beyond it.
+        let start = if self.targets.len() > 1 && (last.offset >= prefix.offset || last.clip(project, pattern).is_none()) {
+            self.targets.pop();
+            last.start
+        } else {
+            last.start.saturating_add(prefix.offset - last.offset)
+        };
+        let existing = project.clips.iter().find(|c| c.source == ClipSource::Pattern { index: pattern } && c.start == start && c.offset >= reserved);
+        let offset = existing.map_or_else(|| Self::unused(project, pattern).max(reserved), |c| c.offset);
+        self.targets.insert(0, prefix);
+        self.targets.push(Target { start, offset });
+    }
+
+    /// Clip and exclusive song end for each portion of the take, in playback order.
+    fn pieces(&self) -> impl Iterator<Item = (Target, Tick)> {
+        self.targets.iter().copied().zip(self.targets.iter().skip(1).map(|t| t.start).chain([MAX_TICK]))
+    }
+
+    fn target(&self, start: Tick) -> (Target, Tick) {
+        self.pieces().find(|(_, end)| start < *end || *end == MAX_TICK).unwrap_or((self.targets[0], MAX_TICK))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    start: Tick,
+    offset: Tick,
+}
+
+impl Target {
+    fn at(self, song: Tick) -> Tick {
+        song.saturating_add(self.offset).saturating_sub(self.start).min(MAX_TICK)
+    }
+
+    fn clip(self, project: &Project, pattern: usize) -> Option<usize> {
+        project.clips.iter().position(|c| c.source == ClipSource::Pattern { index: pattern } && c.start == self.start && c.offset == self.offset)
+    }
+
+    fn place(self, s: &mut Session, pattern: usize, start: Tick, len: Tick, end: Tick) -> Result<()> {
+        let extent = s.project.pattern_len(pattern).max(start.saturating_add(len));
+        let len = extent.saturating_sub(self.offset).min(end.saturating_sub(self.start)).max(1);
+        if let Some(i) = self.clip(&s.project, pattern) {
+            let clip = &mut s.edit().clips[i];
+            clip.len = clip.len.max(len);
+        } else {
+            core(s, "playlist.addClip", &json!({"track": free_track(&s.project), "start": self.start, "pattern": pattern, "len": len}))?;
+            if let Some(clip) = s.edit().clips.last_mut() {
+                clip.offset = self.offset;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A note in the score log.
@@ -174,7 +303,57 @@ const LOG_SECS: f64 = 300.0;
 /// …and at most this many notes.
 const LOG_NOTES: usize = 4096;
 
+/// Identifies the same sounding channel across rack moves until that channel is removed.
+#[derive(Clone, Debug)]
+pub struct HeldChannel(std::sync::Weak<u32>);
+
+impl HeldChannel {
+    pub fn id(&self) -> Option<u32> {
+        self.0.upgrade().map(|id| *id)
+    }
+
+    pub fn index(&self, project: &Project) -> Option<usize> {
+        let id = self.id()?;
+        project.channels.iter().position(|channel| channel.id == id)
+    }
+}
+
 impl Live {
+    pub fn hold_channel(&mut self, id: u32) -> HeldChannel {
+        HeldChannel(Arc::downgrade(self.sounding_channels.entry(id).or_insert_with(|| Arc::new(id))))
+    }
+
+    pub(crate) fn retain_channels(&mut self, ids: &[u32]) {
+        self.sounding_channels.retain(|id, _| ids.contains(id));
+        if let Some(pass) = &mut self.pass {
+            pass.channel = pass.channel.filter(|id| ids.contains(id));
+            pass.played.retain(|id| ids.contains(id));
+            pass.old.retain(|id, _| ids.contains(id));
+        }
+    }
+
+    pub fn release_key(&mut self) {
+        self.held = self.held.saturating_sub(1);
+        if let Some(grid) = self.stepped.take_if(|_| self.held == 0) {
+            self.advance(grid);
+        }
+    }
+
+    /// Whether a note take is still open (cancelling discards it immediately).
+    pub fn recording_pass(&self) -> bool {
+        self.pass.as_ref().is_some_and(|pass| pass.pattern.is_some())
+    }
+
+    pub(crate) fn follow_patterns(&mut self, now: &impl Fn(usize) -> Option<usize>) {
+        if let Some(pass) = &mut self.pass {
+            pass.pattern = pass.pattern.and_then(now);
+            if pass.pattern.is_none() {
+                self.armed = false;
+                pass.before = None;
+            }
+        }
+    }
+
     fn advance(&mut self, grid: Tick) {
         self.step = self.step.saturating_add(grid).min(MAX_TICK);
     }
@@ -190,6 +369,20 @@ impl Live {
             down.secs = Some((note.at - down.at).max(0.0));
         }
     }
+}
+
+/// Arms or disarms Record. Arming it with the song stopped starts the song when Record starts
+/// playback, unless `play` is false (a record marker arms Record and must not restart a stopped song).
+fn arm(s: &mut Session, p: &Value) -> Result<Value> {
+    let was = s.live.armed;
+    s.live.armed = flag(p, "on").unwrap_or(!was);
+    let play = s.record.play_on_record && flag(p, "play").unwrap_or(true);
+    if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
+        // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
+        s.sync();
+        core(s, "transport.play", &json!({}))?;
+    }
+    Ok(json!({"on": s.live.armed}))
 }
 
 fn option(s: &mut Session, p: &Value, pick: fn(&mut RecordOptions) -> &mut bool) -> Result<Value> {
@@ -229,8 +422,8 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A key of the typing keyboard or of a MIDI keyboard going down or coming up: it sounds, the
-/// score log remembers it, and with Record armed it starts a song that waits for input, or (step
-/// edit, the song stopped) is written at the step cursor. Keys held together share a step.
+/// score log remembers it, it starts a song that waits for input, and with Record armed (step
+/// edit, the song stopped) it is written at the step cursor. Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "on").unwrap_or(true);
     core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
@@ -240,22 +433,23 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         s.live.log(Played { channel: id, key, vel: num(p, "vel").map(|v| (v as f32).clamp(0.0, 1.0)), at, secs: None }, on);
     }
     if !on {
-        s.live.held = s.live.held.saturating_sub(1);
-        if let Some(grid) = s.live.stepped.take_if(|_| s.live.held == 0) {
-            s.live.advance(grid);
-        }
+        s.live.release_key();
     } else {
         s.live.held = s.live.held.saturating_add(1);
-        if s.live.armed {
-            let playing = s.with_renderer(|r| {
-                r.go();
-                r.playing
-            });
-            if s.record.step_edit && !playing {
-                let grid = step_grid(p);
-                core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
-                s.live.stepped = Some(grid);
-            }
+        // A key down is input to the take, whenever (or whether) its note is written: the armed
+        // channel no longer stands in for a silent pass.
+        if let (Some(pass), Some(ch)) = (&mut s.live.pass, s.project.channels.get(channel)) {
+            pass.channel = None;
+            pass.played.insert(ch.id);
+        }
+        let playing = s.with_renderer(|r| {
+            r.go();
+            r.playing
+        });
+        if s.live.armed && s.record.step_edit && !playing {
+            let grid = step_grid(p);
+            core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
+            s.live.stepped = Some(grid);
         }
     }
     Ok(json!({"step": s.live.step}))
@@ -263,8 +457,9 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The addressed channel's notes in the selected pattern, to read; none when there is no such channel.
 fn notes_of<'a>(s: &'a Session, p: &Value) -> &'a [Note] {
+    let pattern = index(p, "pattern", s.pattern).ok().and_then(|i| s.project.patterns.get(i));
     let channel = index(p, "channel", s.channel).ok().and_then(|i| s.project.channels.get(i));
-    channel.and_then(|ch| s.project.patterns.get(s.pattern)?.notes.get(&ch.id)).map_or(&[], Vec::as_slice)
+    channel.and_then(|ch| pattern?.notes.get(&ch.id)).map_or(&[], Vec::as_slice)
 }
 
 fn pass(s: &mut Session, p: &Value) -> Result<Value> {
@@ -276,47 +471,163 @@ fn pass(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// One event of a recording pass. A frontend marks every `record.pass` of a take with the same
-/// `drag`, so the take is one undo step.
+/// `drag`, so the take is one undo step. A take over the song (`song` with its `from`) reports
+/// song ticks: it records into the pattern where the clip of it at the take's start plays it from,
+/// and that clip grows to what the pattern holds. With no such clip, one is placed there.
 fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> {
     let (from, to, before) = (tick(p, "from"), tick(p, "to"), s.project.clone());
-    match (to, open.as_mut()) {
-        (Some(to), Some(pass)) => {
-            if !s.record.blend_notes {
-                let replaced = |n: &Note| (pass.from..to).contains(&n.start) && !pass.kept.contains(n);
-                // Only a pass with something to replace touches the project.
-                if notes_of(s, p).iter().any(replaced) {
-                    notes_mut(s, p)?.retain(|n| !replaced(n));
-                }
-            }
-            pass.kept.clear();
-            match from.filter(|_| s.record.loop_record) {
-                Some(from) => pass.from = from,
-                // The end of the take: Stop, or the wrap when loop recording is off.
-                None => {
-                    s.live.armed &= from.is_none();
+    if from.is_some() && to.is_none() && open.as_ref().is_some_and(|pass| pass.pattern.is_none()) {
+        *open = None;
+    }
+    let mut event = Value::Object(p.as_object().cloned().unwrap_or_default());
+    let pattern = match open {
+        Some(pass) => match pass.pattern {
+            Some(pattern) => pattern,
+            None => {
+                // Drain late key releases from the deleted pattern until this take closes.
+                if to.is_some() && from.is_none() {
                     *open = None;
                 }
+                return Ok(json!({"recording": false}));
+            }
+        },
+        None => index(p, "pattern", s.pattern)?,
+    };
+    event["pattern"] = json!(pattern);
+    if let (Some(to), Some(pass)) = (to, open.as_mut()) {
+        if !s.record.blend_notes {
+            let mut ranges = Vec::new();
+            if let Some(song) = &pass.song {
+                for (target, end) in song.pieces() {
+                    if let Some(i) = target.clip(&before, pattern) {
+                        ranges.push(target.at(pass.from.max(target.start))..target.at(to.min(end).min(before.clips[i].end())));
+                    }
+                }
+            } else {
+                ranges.push(pass.from..to);
+            }
+            let channels = pass.played.iter().chain(pass.channel.as_ref());
+            let replaced = |n: &Note| ranges.iter().any(|r| r.contains(&n.start));
+            for id in channels {
+                let Some(notes) = before.patterns.get(pattern).and_then(|p| p.notes.get(id)) else { continue };
+                let old = pass.old.get(id).copied().unwrap_or(0).min(notes.len());
+                if notes[..old].iter().any(replaced)
+                    && let Some(notes) = s.edit().patterns[pattern].notes.get_mut(id)
+                {
+                    notes.extract_if(..old, |n| replaced(n)).for_each(drop);
+                }
             }
         }
-        (_, None) => {
-            if let Some(from) = from.filter(|_| s.live.armed) {
-                // A new take is a new undo step, even straight after the last one.
-                s.last_drag = None;
-                *open = Some(Pass { from, kept: Vec::new(), before: None });
+        if let Some(from) = from.filter(|_| s.record.loop_record || flag(p, "seek") == Some(true)) {
+            pass.from = from;
+            pass.old = note_counts(&s.project, pattern);
+            for (id, ahead) in std::mem::take(&mut pass.ahead) {
+                pass.old.entry(id).and_modify(|old| *old = old.saturating_sub(ahead));
             }
+            if let Some(song) = &mut pass.song
+                && from < song.targets[0].start
+            {
+                // Reserve enough source time for the whole remainder of the loop and any existing clip.
+                let reserved = song.pieces().map(|(target, end)| target.at(if end == MAX_TICK { to.max(target.start) } else { end }));
+                let offset = reserved.max().unwrap_or(0).max(SongTake::unused(&before, pattern));
+                song.prepend(&before, pattern, Target { start: from, offset });
+            }
+        } else {
+            s.live.armed &= from.is_none();
+            *open = None;
         }
-        (None, Some(_)) => {}
+    } else if open.is_none()
+        && let Some(from) = from.filter(|_| s.live.armed)
+    {
+        s.last_drag = None;
+        let song = flag(p, "song").unwrap_or(false).then(|| SongTake::new(&before, pattern, from));
+        // A take over the song replaces notes only on the channels played: one that plays none
+        // (recording audio or automation alone) leaves them as they are.
+        let channel = s.project.channels.get(index(p, "channel", s.channel)?).map(|ch| ch.id).filter(|_| song.is_none());
+        *open = Some(Pass {
+            from,
+            pattern: Some(pattern),
+            channel,
+            played: BTreeSet::new(),
+            old: note_counts(&before, pattern),
+            ahead: BTreeMap::new(),
+            before: None,
+            song,
+        });
     }
     if p.get("key").is_some() {
-        core(s, "note.add", p)?;
-        if let (Some(pass), Some(note)) = (open.as_mut(), notes_of(s, p).last()) {
-            pass.kept.push(note.clone());
+        let song = open.as_ref().and_then(|pass| pass.song.as_ref());
+        let target = song.zip(tick(p, "start")).map(|(song, start)| {
+            let (target, limit) = song.target(start);
+            event["start"] = json!(target.at(start.max(target.start)));
+            (target, limit)
+        });
+        // Where in the pattern the key was struck (for a step queued for a song loop's next lap, where
+        // the playhead was as it was written), and over the song, what of the pattern the clip recorded
+        // through plays: only what playback reaches, from the loop's start to its end or the End marker.
+        let struck =
+            num(p, "struck").or(num(p, "start")).map(|at| target.map_or(at, |(t, _)| at.max(f64::from(t.start)) - f64::from(t.start) + f64::from(t.offset)));
+        let mut next_lap = false;
+        let (lap, until) = s.with_renderer(|r| r.song_recording_boundary()).unwrap_or((None, MAX_TICK));
+        let played = target.map(|(target, end)| (target.at(lap.unwrap_or(0).max(target.start)), target.at(end.min(until))));
+        if s.record.record_steps {
+            (event, next_lap) = as_step(s, &event, open.as_mut(), played)?;
+        }
+        core(s, "note.add", &event)?;
+        if let (Some((target, limit)), Some(note)) = (target, notes_of(s, &event).last()) {
+            target.place(s, pattern, note.start, note.len, limit)?;
+        }
+        if let Some(pass) = open
+            && let Some(ch) = s.project.channels.get(index(p, "channel", s.channel)?)
+        {
+            pass.channel = None;
+            pass.played.insert(ch.id);
+        }
+        // The key struck sounds the step already: the playhead reaching it does not start it again.
+        if s.record.record_steps
+            && flag(p, "live") == Some(true)
+            && let (Some(ch), Some(n), Some(struck)) = (s.project.channels.get(index(p, "channel", s.channel)?), notes_of(s, &event).last(), struck)
+        {
+            let (id, start, key) = (ch.id, n.start, n.key);
+            s.with_renderer(|r| r.struck_live(pattern, id, start, key, struck, next_lap));
         }
     }
     if let Some(pass) = open.as_mut().filter(|_| !Arc::ptr_eq(&before, &s.project)) {
         pass.before.get_or_insert(before);
     }
     Ok(json!({"recording": open.is_some()}))
+}
+
+/// A played note as Record as steps writes it: moved to the step nearest where it began and a
+/// step long, in place of the step that cell had, so the rack shows one trigger there with the
+/// played key and velocity. Over the song it stays within `played`, what of the pattern the clip
+/// it records through plays (from its first step there; at its start when no step falls inside);
+/// over the pattern, past its end it is the first step, of the next lap (the `true` returned).
+fn as_step(s: &mut Session, event: &Value, pass: Option<&mut Pass>, played: Option<(Tick, Tick)>) -> Result<(Value, bool)> {
+    let mut note = event.clone();
+    let Some(start) = tick(event, "start") else { return Ok((note, false)) };
+    let nearest = start.saturating_add(STEP / 2) / STEP * STEP;
+    let (at, next_lap) = match played {
+        Some((from, to)) => (nearest.max(from.next_multiple_of(STEP)).min(to.saturating_sub(1) / STEP * STEP).max(from), false),
+        None if nearest < s.project.pattern_len(index(event, "pattern", s.pattern)?) => (nearest, false),
+        None => (0, true),
+    };
+    let id = s.project.channels.get(index(event, "channel", s.channel)?).map(|c| c.id);
+    let cell = |n: &Note| is_step(n) && n.start / STEP == at / STEP;
+    let notes = notes_mut(s, event)?;
+    // The notes there when the lap began, which Blend off replaces, are counted without the step replaced here,
+    // and the steps written for the next lap (the last ones) likewise, with this one if it is for the next lap.
+    if let Some((pass, id)) = pass.zip(id) {
+        if let Some(old) = pass.old.get_mut(&id) {
+            *old -= notes.iter().take(*old).filter(|n| cell(n)).count();
+        }
+        let ahead = pass.ahead.entry(id).or_default();
+        *ahead -= notes.iter().rev().take(*ahead).filter(|n| cell(n)).count();
+        *ahead += usize::from(next_lap);
+    }
+    notes.retain(|n| !cell(n));
+    (note["start"], note["len"]) = (json!(at), json!(STEP));
+    Ok((note, next_lap))
 }
 
 /// Stops, and takes back what the take in progress recorded: its notes by undoing its one step
@@ -373,10 +684,11 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// What Play starts with: nothing unless Record is armed; then the wait for input, else the count-in.
+    /// What Play starts with: the wait for input when it is on, armed or not; else the count-in
+    /// with Record armed; else nothing.
     pub(crate) fn lead_in(&self) -> LeadIn {
         match (self.live.armed, self.record.start_on_input, self.record.precount) {
-            (true, true, _) => LeadIn::Input,
+            (_, true, _) => LeadIn::Input,
             (true, false, true) => LeadIn::Count,
             _ => LeadIn::None,
         }
@@ -392,12 +704,18 @@ impl Session {
             "options.blendNotes" => o.blend_notes,
             "options.stepEdit" => o.step_edit,
             "options.loopRecord" => o.loop_record,
+            "options.recordSteps" => o.record_steps,
             "options.autoScroll" => o.auto_scroll,
+            "options.smoothScroll" => o.smooth_scroll,
             "options.recordAutomation" => o.record_automation,
             "options.punch" => o.punch,
+            "options.rememberStart" => o.remember_start,
+            "options.playOnRecord" => o.play_on_record,
+            "options.disarmOnStop" => o.disarm_on_stop,
             "options.monitorInput" => self.monitor_input,
             "options.metronome" => self.metronome,
             "options.typingKeyboard" => self.typing_keyboard,
+            "options.playCutNotes" => self.project.play_cut_notes,
             "options.recordAudio" => self.record_audio,
             "perform.toggle" => self.perform.on,
             "script.record" => self.scripts.recording().is_some(),
@@ -465,6 +783,10 @@ mod tests {
             ("options.stepEdit", "step_edit", false),
             ("options.loopRecord", "loop_record", true),
             ("options.autoScroll", "auto_scroll", true),
+            ("options.smoothScroll", "smooth_scroll", false),
+            ("options.rememberStart", "remember_start", false),
+            ("options.playOnRecord", "play_on_record", false),
+            ("options.disarmOnStop", "disarm_on_stop", false),
         ] {
             assert_eq!((s.checked(id), &s.inspect()["options"][name]), (Some(default), &json!(default)), "{id}");
             assert_eq!(run(&mut s, id, json!({}))["on"], !default);
@@ -473,7 +795,7 @@ mod tests {
         }
         assert!(s.checked("file.save").is_none() && s.checked("options.metronome") == Some(false) && !s.can_undo() && !s.dirty);
 
-        // Play counts in or waits only with Record armed; the wait wins over the count.
+        // Play counts in only with Record armed; the wait wins over the count.
         let lead_in = |s: &Session| s.with_renderer(|r| (r.lead_in, r.leading()));
         run(&mut s, "options.precount", json!({}));
         run(&mut s, "transport.play", json!({}));
@@ -491,8 +813,57 @@ mod tests {
         assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
         run(&mut s, "record.key", json!({"key": 60}));
         assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)), "the first note starts the song");
+        run(&mut s, "transport.stop", json!({}));
+
+        // Unarmed, the wait still holds Play, and the note that ends it is heard but not written.
         run(&mut s, "transport.record", json!({"on": false}));
-        assert_eq!(lead_in(&s).0, LeadIn::None);
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
+        run(&mut s, "record.key", json!({"key": 60}));
+        assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)));
+        assert!(notes(&s).is_empty());
+        run(&mut s, "transport.stop", json!({}));
+        run(&mut s, "options.startOnInput", json!({"on": false}));
+        assert_eq!(lead_in(&s).0, LeadIn::None, "unarmed, the count-in does not hold Play");
+    }
+
+    #[test]
+    fn stop_goes_back_to_the_remembered_start_while_the_switch_is_on() {
+        let mut s = Session::default();
+        run(&mut s, "transport.mode", json!({"mode": "song"}));
+        let pos = |s: &Session| s.with_renderer(|r| r.pos_ticks());
+        // Plays into the next bar and stops, twice: where each Play starts and where each Stop
+        // leaves the playhead.
+        let takes = |s: &mut Session| {
+            [0; 2].map(|_| {
+                run(s, "transport.play", json!({}));
+                let start = pos(s);
+                s.with_renderer(|r| r.seek(r.pos_ticks() + 384.0));
+                run(s, "transport.stop", json!({}));
+                (start, pos(s))
+            })
+        };
+        let stops = |takes: [(f64, f64); 2]| takes.map(|(_, stop)| stop);
+        let bar = |n: f64| (n - 1.0) * 384.0;
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [(bar(5.0), 0.0), (0.0, 0.0)], "off: Stop goes back to the start");
+
+        run(&mut s, "options.rememberStart", json!({"on": true}));
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [(bar(5.0), bar(5.0)); 2], "every take starts where the ruler was clicked");
+        run(&mut s, "transport.seek", json!({"tick": bar(3.0)}));
+        assert_eq!(takes(&mut s), [(bar(3.0), bar(3.0)); 2], "the latest seek wins");
+        // A jump to a marker sets it as a click on the marker does.
+        run(&mut s, "marker.add", json!({"tick": 1152}));
+        run(&mut s, "transport.toMarker", json!({"delta": 1}));
+        assert_eq!(takes(&mut s), [(bar(4.0), bar(4.0)); 2]);
+
+        // Switching mode forgets it, and so does turning the switch off.
+        run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+        assert_eq!(stops(takes(&mut s)), [0.0; 2]);
+        run(&mut s, "transport.seek", json!({"tick": 96}));
+        run(&mut s, "options.rememberStart", json!({"on": false}));
+        assert_eq!(stops(takes(&mut s)), [0.0; 2]);
     }
 
     #[test]
@@ -583,6 +954,383 @@ mod tests {
         }
         take(&mut s, json!({"from": 0}));
         take(&mut s, json!({"to": 384}));
+    }
+
+    #[test]
+    fn record_as_steps_writes_a_held_key_as_one_editable_step() {
+        let mut s = armed(&[]);
+        assert_eq!(run(&mut s, "options.recordSteps", json!({}))["on"], true);
+        assert_eq!((s.checked("options.recordSteps"), &s.inspect()["options"]["record_steps"]), (Some(true), &json!(true)));
+        // A longer note already starts in the third step's cell: it stays, and is not what the rack edits there.
+        run(&mut s, "note.add", json!({"start": 2 * STEP, "len": 4 * STEP, "key": 70, "vel": 0.9}));
+        // A key struck just before the third step and held through the sixth.
+        take(&mut s, json!({"from": 0}));
+        take(&mut s, json!({"key": 40, "start": 2 * STEP - 3, "len": 6 * STEP - (2 * STEP - 3), "vel": 0.4}));
+        // Struck again on that step, it takes the place of the step; just before the pattern ends, it is the first step.
+        take(&mut s, json!({"key": 41, "start": 3 * STEP + 11, "len": STEP * 3, "vel": 0.6}));
+        take(&mut s, json!({"key": 42, "start": 3 * STEP + 2, "len": STEP * 3, "vel": 0.9}));
+        take(&mut s, json!({"key": 43, "start": 384 - 5, "len": 48}));
+        take(&mut s, json!({"to": 384}));
+        assert_eq!(notes(&s), [(0, 43, STEP), (2 * STEP, 40, STEP), (2 * STEP, 70, 4 * STEP), (3 * STEP, 42, STEP)]);
+        let note = notes_of(&s, &json!({})).iter().find(|n| n.key == 40).cloned().unwrap();
+        assert_eq!(note.vel, 0.4);
+
+        // A step like any other: the graph editor edits it, and the edit is in the saved file.
+        run(&mut s, "step.set", json!({"step": 2, "velocity": 0.25, "pitch": -12}));
+        let dir = std::env::temp_dir().join(format!("loopcraft-record-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = run(&mut s, "file.save", json!({"path": dir.join("steps").to_str().unwrap()}))["path"].as_str().unwrap().to_string();
+        run(&mut s, "file.new", json!({}));
+        run(&mut s, "file.open", json!({"path": path}));
+        let mut cell: Vec<_> = notes_of(&s, &json!({})).iter().filter(|n| n.start == 2 * STEP).map(|n| (n.key, n.vel, n.len)).collect();
+        cell.sort_by_key(|n| n.0);
+        assert_eq!(cell, [(ROOT_KEY - 12, 0.25, STEP), (70, 0.9, 4 * STEP)], "only the recorded step changed");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Off, a held key is as long as it was held.
+        run(&mut s, "options.recordSteps", json!({"on": false}));
+        take(&mut s, json!({"key": 50, "start": 300, "len": 72}));
+        assert!(notes(&s).contains(&(300, 50, 72)));
+    }
+
+    #[test]
+    fn record_as_steps_with_blend_off_and_over_the_song() {
+        // Blend off: the step a strike replaced is no longer one of the lap's old notes, so the
+        // strike itself is kept when the lap closes.
+        let mut s = armed(&[(2 * STEP, 60), (200, 70)]);
+        run(&mut s, "options.recordSteps", json!({"on": true}));
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        take(&mut s, json!({"from": 0}));
+        take(&mut s, json!({"key": 40, "start": 2 * STEP - 2, "len": 96}));
+        take(&mut s, json!({"to": 384}));
+        assert_eq!(notes(&s), [(2 * STEP, 40, STEP)]);
+        run(&mut s, "edit.undo", json!({}));
+        // Struck (twice) just before the pattern ends, the first step is a note of the next lap: a
+        // stop early in that lap keeps it, while the lap before replaced what it passed over.
+        take(&mut s, json!({"from": 0}));
+        take(&mut s, json!({"key": 42, "start": 380}));
+        take(&mut s, json!({"key": 43, "start": 382}));
+        take(&mut s, json!({"to": 384, "from": 0}));
+        take(&mut s, json!({"to": 6}));
+        assert_eq!(notes(&s), [(0, 43, STEP)]);
+        run(&mut s, "edit.undo", json!({}));
+
+        // Over the song, the strike is a step where the clip plays the pattern.
+        let bar = s.project.bar_ticks();
+        take(&mut s, json!({"from": 2 * bar, "song": true}));
+        take(&mut s, json!({"key": 41, "start": 2 * bar + 3 * STEP + 10, "len": 96}));
+        take(&mut s, json!({"to": 3 * bar}));
+        assert!(notes(&s).contains(&(3 * STEP, 41, STEP)), "{:?}", notes(&s));
+
+        // A clip that plays the pattern from its sixth tick: a strike where it begins is the first
+        // step it plays, and the step at 0, which it does not play, stays.
+        let mut s = armed(&[(0, 60)]);
+        run(&mut s, "options.recordSteps", json!({"on": true}));
+        run(&mut s, "playlist.addClip", json!({"start": 2 * bar, "len": bar}));
+        s.edit().clips[0].offset = 6;
+        take(&mut s, json!({"from": 2 * bar, "song": true}));
+        take(&mut s, json!({"key": 41, "start": 2 * bar, "len": 96}));
+        take(&mut s, json!({"to": 3 * bar}));
+        assert_eq!(notes(&s), [(0, 60, STEP), (STEP, 41, STEP)]);
+        assert_eq!(playback(&s), [(2 * bar + STEP - 6, 41)], "replayed, the strike sounds");
+    }
+
+    #[test]
+    fn a_take_over_the_song_places_its_pattern_where_it_began_or_grows_the_clip_there() {
+        let mut s = armed(&[]);
+        let bar = s.project.bar_ticks();
+        let clips = |s: &Session| s.project.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect::<Vec<_>>();
+        let steps = s.history().0.len();
+        take(&mut s, json!({"from": 2 * bar, "song": true}));
+        take(&mut s, json!({"key": 64, "start": 2 * bar}));
+        take(&mut s, json!({"key": 65, "start": 3 * bar + 96, "len": 48}));
+        take(&mut s, json!({"to": 4 * bar}));
+        assert_eq!(notes(&s), [(0, 64, STEP), (bar + 96, 65, 48)], "at their places in the pattern");
+        assert_eq!(clips(&s), [(0, 2 * bar, 2 * bar, ClipSource::Pattern { index: 0 })], "placed where the take began, as long as what it holds");
+        assert_eq!(s.history().0.len(), steps + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(notes(&s).is_empty() && s.project.clips.is_empty(), "one undo takes the whole take back");
+
+        // An empty clip placed in advance on a chosen track is recorded into and grows: no second clip.
+        run(&mut s, "playlist.addClip", json!({"track": 3, "start": 2 * bar}));
+        take(&mut s, json!({"from": 2 * bar + 10, "song": true}));
+        take(&mut s, json!({"key": 64, "start": 2 * bar + 24}));
+        take(&mut s, json!({"key": 65, "start": 3 * bar + 24}));
+        take(&mut s, json!({"to": 4 * bar}));
+        assert_eq!(notes(&s), [(24, 64, STEP), (bar + 24, 65, STEP)]);
+        assert_eq!(clips(&s), [(3, 2 * bar, 2 * bar, ClipSource::Pattern { index: 0 })]);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(notes(&s).is_empty() && clips(&s) == [(3, 2 * bar, bar, ClipSource::Pattern { index: 0 })]);
+
+        // A take that plays nothing places nothing.
+        take(&mut s, json!({"from": 5 * bar, "song": true}));
+        take(&mut s, json!({"to": 6 * bar}));
+        assert_eq!(s.project.clips.len(), 1);
+    }
+
+    #[test]
+    fn a_silent_song_pass_only_replaces_notes_under_its_target() {
+        let mut s = armed(&[(0, 60), (96, 62), (144, 64)]);
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        let steps = s.history().0.len();
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"to": 1152}));
+        assert_eq!(s.history().0.len(), steps);
+        assert_eq!(notes(&s), [(0, 60, STEP), (96, 62, STEP), (144, 64, STEP)]);
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 96}));
+        take(&mut s, json!({"from": 0, "song": true}));
+        take(&mut s, json!({"start": 0, "key": 67}));
+        take(&mut s, json!({"to": 48}));
+        assert_eq!(notes(&s), [(0, 60, STEP), (96, 67, STEP), (144, 64, STEP)]);
+    }
+
+    #[test]
+    fn changing_the_selected_pattern_keeps_the_take_in_its_original_pattern() {
+        let mut s = armed(&[]);
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "note.add", json!({"key": 65, "start": 0}));
+        run(&mut s, "playlist.addClip", json!({"pattern": 1, "start": 768}));
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        let before = s.project.clone();
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"key": 60, "start": 768}));
+        run(&mut s, "pattern.select", json!({"pattern": 1}));
+        take(&mut s, json!({"key": 62, "start": 792}));
+        take(&mut s, json!({"to": 900}));
+        assert_eq!(notes(&s), [(0, 65, STEP)]);
+        assert_eq!(s.project.patterns[0].notes[&s.project.channels[0].id].len(), 2);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn blend_off_replaces_only_channels_played_in_the_take() {
+        let mut s = armed(&[(0, 60)]);
+        run(&mut s, "note.add", json!({"channel": 1, "key": 64, "start": 0}));
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        let original = s.project.clone();
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"channel": 0, "start": 768, "key": 62}));
+        run(&mut s, "channel.select", json!({"channel": 1}));
+        take(&mut s, json!({"to": 864}));
+        assert_eq!(notes(&s), [(0, 64, STEP)]);
+        assert_eq!(notes_of(&s, &json!({"channel": 0})).iter().map(|n| n.key).collect::<Vec<_>>(), [62]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, original);
+
+        take(&mut s, json!({"from": 768, "song": true}));
+        for (channel, key) in [(0, 65), (1, 67)] {
+            take(&mut s, json!({"channel": channel, "start": 768, "key": key}));
+        }
+        take(&mut s, json!({"to": 864}));
+        for (channel, key) in [(0, 65), (1, 67)] {
+            assert_eq!(notes_of(&s, &json!({"channel": channel})).iter().map(|n| n.key).collect::<Vec<_>>(), [key]);
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, original);
+    }
+
+    #[test]
+    fn removing_the_only_played_channel_preserves_the_armed_channels_notes() {
+        let mut s = armed(&[(0, 60)]);
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        take(&mut s, json!({"from": 768, "song": true}));
+        run(&mut s, "channel.select", json!({"channel": 1}));
+        take(&mut s, json!({"start": 768, "key": 64}));
+        run(&mut s, "channel.remove", json!({"channel": 1}));
+        take(&mut s, json!({"to": 864}));
+        assert_eq!(notes_of(&s, &json!({"channel": 0})).iter().map(|n| n.key).collect::<Vec<_>>(), [60]);
+    }
+
+    #[test]
+    fn a_key_down_on_another_channel_keeps_the_armed_channels_notes() {
+        let keys = |s: &Session| notes_of(s, &json!({"channel": 0})).iter().map(|n| n.key).collect::<Vec<_>>();
+        for removed in [false, true] {
+            let mut s = armed(&[(0, 60)]);
+            run(&mut s, "playlist.addClip", json!({"start": 768}));
+            run(&mut s, "options.blendNotes", json!({"on": false}));
+            take(&mut s, json!({"from": 768, "song": true}));
+            run(&mut s, "channel.select", json!({"channel": 1}));
+            run(&mut s, "record.key", json!({"key": 64}));
+            if removed {
+                // Its channel goes while the key is held: no note of it is ever written.
+                run(&mut s, "channel.remove", json!({"channel": 1}));
+                take(&mut s, json!({"to": 864}));
+            } else {
+                // Its note is rounded into the next lap: the lap it was played in closes first.
+                take(&mut s, json!({"from": 768, "to": 1536}));
+                take(&mut s, json!({"channel": 1, "start": 768, "key": 64}));
+                take(&mut s, json!({"to": 864}));
+            }
+            assert_eq!(keys(&s), [60], "removed: {removed}");
+        }
+    }
+
+    #[test]
+    fn moving_and_removing_the_recorded_pattern_follows_its_contents() {
+        for command in ["pattern.move", "pattern.moveDown"] {
+            let mut s = armed(&[(0, 60)]);
+            run(&mut s, "pattern.add", json!({}));
+            run(&mut s, "note.add", json!({"start": 0, "key": 70}));
+            run(&mut s, "playlist.addClip", json!({"start": 768, "pattern": 1}));
+            run(&mut s, "pattern.select", json!({"pattern": 0}));
+            run(&mut s, "options.blendNotes", json!({"on": false}));
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"start": 768, "key": 62}));
+            run(&mut s, command, json!({"pattern": 0, "to": 1}));
+            take(&mut s, json!({"start": 800, "key": 64}));
+            take(&mut s, json!({"to": 864}));
+            assert_eq!(notes(&s), [(0, 62, STEP), (32, 64, STEP)]);
+            assert_eq!(notes_of(&s, &json!({"pattern": 0}))[0].key, 70);
+
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"start": 768, "key": 67}));
+            run(&mut s, "pattern.remove", json!({"pattern": 1}));
+            assert!(!s.live.armed && !s.live.recording_pass());
+            take(&mut s, json!({"start": 768, "key": 65}));
+            assert_eq!(run(&mut s, "transport.cancelRecording", json!({}))["notes"], false);
+            take(&mut s, json!({"to": 900}));
+            assert_eq!(notes(&s), [(0, 70, STEP)]);
+        }
+    }
+
+    #[test]
+    fn restoring_history_ends_the_pass_before_its_pattern_index_changes() {
+        let mut s = armed(&[]);
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "note.add", json!({"start": 0, "key": 70}));
+        run(&mut s, "playlist.addClip", json!({"start": 768, "pattern": 1}));
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        run(&mut s, "options.blendNotes", json!({"on": false}));
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"start": 768, "key": 62}));
+        let original = s.project.clone();
+        run(&mut s, "pattern.move", json!({"pattern": 0, "to": 1}));
+        let moved = s.project.clone();
+        for (command, snapshot) in [("edit.undo", original), ("edit.redo", moved)] {
+            run(&mut s, command, json!({}));
+            assert!(!s.live.recording_pass() && !s.live.armed);
+            take(&mut s, json!({"start": 792, "key": 64}));
+            take(&mut s, json!({"to": 864}));
+            assert_eq!(s.project, snapshot);
+            run(&mut s, "transport.record", json!({"on": true}));
+            take(&mut s, json!({"from": 768, "song": true}));
+        }
+    }
+
+    fn playback(s: &Session) -> Vec<(Tick, u8)> {
+        let notes = notes(s);
+        let mut played = Vec::new();
+        for c in &s.project.clips {
+            for &(at, key, _) in &notes {
+                if (c.offset..c.offset + c.len).contains(&at) {
+                    played.push((c.start + (at - c.offset), key));
+                }
+            }
+        }
+        played.sort_unstable();
+        played
+    }
+
+    #[test]
+    fn extending_a_split_take_keeps_the_prefix_and_continuation_separate() {
+        for blend in [false, true] {
+            let mut s = armed(&[]);
+            run(&mut s, "options.blendNotes", json!({"on": blend}));
+            run(&mut s, "transport.loop", json!({"start": 0, "end": 1536}));
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"start": 768, "key": 60}));
+            take(&mut s, json!({"from": 0, "to": 1536}));
+            take(&mut s, json!({"start": 0, "key": 62}));
+            take(&mut s, json!({"to": 96}));
+            run(&mut s, "transport.clearLoop", json!({}));
+            let first = s.project.clone();
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"start": 1536, "key": 64}));
+            take(&mut s, json!({"to": 1600}));
+            let mut expected = vec![(0, 62), (1536, 64)];
+            if blend {
+                expected.insert(1, (768, 60));
+            }
+            assert_eq!(playback(&s), expected);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.project, first);
+        }
+    }
+
+    #[test]
+    fn an_earlier_loop_landing_records_before_the_previous_prefix() {
+        for blend in [false, true] {
+            let mut s = armed(&[]);
+            run(&mut s, "options.blendNotes", json!({"on": blend}));
+            run(&mut s, "transport.loop", json!({"start": 384, "end": 1536}));
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"start": 768, "key": 60}));
+            take(&mut s, json!({"from": 384, "to": 1536}));
+            take(&mut s, json!({"start": 384, "key": 62}));
+            take(&mut s, json!({"to": 480}));
+            run(&mut s, "transport.loop", json!({"start": 0, "end": 1536}));
+            let first = s.project.clone();
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"start": 864, "key": 63}));
+            take(&mut s, json!({"from": 0, "to": 1536}));
+            take(&mut s, json!({"start": 0, "key": 64}));
+            take(&mut s, json!({"to": 96}));
+            let mut expected = vec![(0, 64), (384, 62), (864, 63)];
+            if blend {
+                expected.insert(2, (768, 60));
+            }
+            assert_eq!(playback(&s), expected);
+            let second = s.project.clone();
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"start": 1536, "key": 65}));
+            take(&mut s, json!({"to": 1600}));
+            assert!(playback(&s).contains(&(0, 64)) && playback(&s).contains(&(1536, 65)));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.project, second);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.project, first);
+        }
+    }
+
+    #[test]
+    fn blend_decides_whether_an_identical_old_note_survives() {
+        for blend in [false, true] {
+            let mut s = armed(&[(0, 60)]);
+            run(&mut s, "options.blendNotes", json!({"on": blend}));
+            take(&mut s, json!({"from": 768, "song": true}));
+            take(&mut s, json!({"key": 60, "start": 768}));
+            take(&mut s, json!({"to": 800}));
+            assert_eq!(notes(&s), vec![(0, 60, STEP); 1 + usize::from(blend)]);
+        }
+    }
+
+    #[test]
+    fn wrapped_song_notes_replay_at_their_song_positions() {
+        let mut s = armed(&[]);
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"key": 60, "start": 768}));
+        take(&mut s, json!({"to": 1536, "from": 0}));
+        for (key, start) in [(62, 0), (64, 384), (65, 960)] {
+            take(&mut s, json!({"key": key, "start": start}));
+        }
+        take(&mut s, json!({"to": 1152}));
+        let first = s.project.clone();
+        run(&mut s, "transport.loop", json!({"start": 0, "end": 1536}));
+        take(&mut s, json!({"from": 768, "song": true}));
+        take(&mut s, json!({"key": 67, "start": 864}));
+        take(&mut s, json!({"to": 1536, "from": 0}));
+        take(&mut s, json!({"key": 69, "start": 192}));
+        take(&mut s, json!({"to": 384}));
+        run(&mut s, "transport.clearLoop", json!({}));
+        assert_eq!(s.project.clips.len(), 2);
+        assert_eq!(playback(&s), [(0, 62), (192, 69), (384, 64), (768, 60), (864, 67), (960, 65)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, first);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(notes(&s).is_empty() && s.project.clips.is_empty());
     }
 
     #[test]
@@ -684,6 +1432,40 @@ mod tests {
         assert_eq!(s.live.log.len(), LOG_NOTES);
         run(&mut s, "record.key", json!({"key": 60, "seconds": LOG_SECS + 1.0005}));
         assert_eq!(s.live.log.len(), LOG_NOTES - 990, "the notes of the first second went: they are older than the window");
+    }
+
+    #[test]
+    fn record_can_start_the_song_and_stop_can_disarm_it() {
+        let mut s = Session::default();
+        let playing = |s: &Session| s.with_renderer(|r| r.playing);
+        run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "options.playOnRecord", json!({"on": true}));
+        run(&mut s, "options.disarmOnStop", json!({"on": true}));
+        for (disarms, key) in [(true, 64), (false, 67)] {
+            run(&mut s, "options.disarmOnStop", json!({"on": disarms}));
+            assert_eq!(run(&mut s, "transport.record", json!({}))["on"], true);
+            assert!(playing(&s) && !s.song_mode, "Record started the pattern");
+            take(&mut s, json!({"from": 0}));
+            take(&mut s, json!({"key": key, "start": 0}));
+            run(&mut s, "transport.stop", json!({}));
+            take(&mut s, json!({"to": 96}));
+            assert_eq!(s.live.armed, !disarms, "disarm on stop: {disarms}");
+            run(&mut s, "transport.record", json!({"on": false}));
+        }
+        assert_eq!((s.pattern, notes(&s)), (1, vec![(0, 64, 24), (0, 67, 24)]), "both phrases are in the selected pattern");
+
+        // Off, Record only arms; on, arming again what is armed starts nothing.
+        run(&mut s, "options.playOnRecord", json!({"on": false}));
+        run(&mut s, "transport.record", json!({}));
+        assert!(!playing(&s) && s.live.armed);
+        run(&mut s, "options.playOnRecord", json!({"on": true}));
+        run(&mut s, "transport.record", json!({"on": true}));
+        assert!(!playing(&s) && s.live.armed);
+        // A record marker only arms.
+        run(&mut s, "transport.record", json!({"on": false}));
+        run(&mut s, "transport.record", json!({"on": true, "play": false}));
+        assert!(!playing(&s) && s.live.armed);
     }
 
     #[test]

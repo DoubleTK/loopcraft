@@ -460,6 +460,12 @@ pub const FACTORY: &[Preset] = &[
     preset(K::ToneGen, "Brown Noise", &[("signal", 2.0), ("level", -6.0)]),
     preset(K::ToneGen, "Reference Tone", &[("signal", 3.0), ("level", -18.0)]),
     preset(K::ToneGen, "Ten Second Sweep", &[("signal", 4.0), ("level", -18.0), ("sweep", 10.0)]),
+    // The Piano: set by the numbers, not yet by ear.
+    preset(K::Piano, "Grand", &[]),
+    preset(K::Piano, "Soft Felt", &[("tone", 0.15), ("touch", 0.8), ("hammer", 0.15), ("decay", 6.0), ("release", 0.5)]),
+    preset(K::Piano, "Bright Pop", &[("tone", 0.9), ("touch", 0.4), ("hammer", 0.6), ("release", 0.25)]),
+    preset(K::Piano, "Held Pedal", &[("decay", 14.0), ("release", 2.5)]),
+    preset(K::Piano, "Staccato Keys", &[("tone", 0.6), ("hammer", 0.5), ("decay", 3.0), ("release", 0.08)]),
     // Look-ahead and the Peak Controller: set by the numbers, not yet by ear.
     preset(K::Maximizer, "Clean Look-Ahead", &[("gain", 3.0), ("ceiling", -1.0), ("release", 120.0), ("lookahead", 5.0)]),
     preset(K::Maximizer, "Loud Look-Ahead", &[("gain", 9.0), ("ceiling", -0.3), ("release", 60.0), ("lookahead", 5.0)]),
@@ -703,5 +709,35 @@ mod tests {
             assert!(s.execute("preset.apply", &bad).is_err(), "{bad}");
         }
         assert!(s.execute("preset.list", &json!({"kind": "nope"})).is_err());
+    }
+
+    #[test]
+    fn a_piano_is_added_edited_automated_and_kept_like_any_instrument() {
+        use loopcraft_project::piano;
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let mut s = Session::default();
+        let channel = run(&mut s, "channel.add", json!({"kind": "piano"}))["channel"].as_u64().unwrap() as usize;
+        let piano = |s: &Session| s.project.channels[channel].plugin.clone();
+        assert_eq!(piano(&s), Plugin::new(PluginKind::Piano));
+        // Its knobs are the standard parameters: set by id, clamped to their range, one undo step each.
+        run(&mut s, "channel.param", json!({"channel": channel, "param": "tone", "value": 0.9}));
+        run(&mut s, "channel.param", json!({"channel": channel, "param": "release", "value": 99}));
+        assert_eq!((piano(&s).get(piano::TONE), piano(&s).get(piano::RELEASE)), (0.9, 4.0));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((piano(&s).get(piano::TONE), piano(&s).get(piano::RELEASE)), (0.9, 0.3));
+        let id = s.project.channels[channel].id;
+        run(&mut s, "automation.add", json!({"target": {"type": "channel-param", "channel": id, "param": piano::DECAY}, "points": [[0, 0.0], [384, 1.0]]}));
+        // Its factory presets, and a file that keeps all of it.
+        assert_eq!(run(&mut s, "preset.list", json!({"kind": "piano"})).as_array().unwrap().len(), of(PluginKind::Piano).count());
+        run(&mut s, "preset.apply", json!({"channel": channel, "name": "Soft Felt"}));
+        assert_eq!((piano(&s).get(piano::TONE), piano(&s).get(piano::DECAY)), (0.15, 6.0));
+        let path = std::env::temp_dir().join(format!("loopcraft-piano-{}.loopproj", std::process::id()));
+        run(&mut s, "file.save", json!({"path": path.to_str().unwrap()}));
+        let saved = s.project.clone();
+        run(&mut s, "file.new", json!({}));
+        run(&mut s, "file.open", json!({"path": path.to_str().unwrap()}));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(*s.project, *saved);
+        assert_eq!(s.project.channels[channel].plugin.kind, PluginKind::Piano);
     }
 }

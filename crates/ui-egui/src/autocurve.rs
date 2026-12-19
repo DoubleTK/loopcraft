@@ -3,7 +3,7 @@
 //! playlist's automation clips and the automation editor both draw and edit their curves here.
 
 use egui::{Color32, Pos2, Rangef, Shape, Stroke, Ui, pos2};
-use loopcraft_project::{AutoPoint, AutomationClip, CurveMode};
+use loopcraft_project::{AutoPoint, AutomationClip, CurveMode, MAX_POINTS};
 use serde_json::json;
 
 use crate::theme as t;
@@ -22,6 +22,60 @@ const STEPS: [u8; 8] = [2, 3, 4, 6, 8, 12, 16, 32];
 /// The grid line nearest `tick`.
 pub fn nearest(tick: f32, grid: u32) -> u32 {
     snap(tick + grid.max(1) as f32 / 2.0, grid.max(1))
+}
+
+/// The grid lines `step` ticks apart: the one at or before a tick, and the one after it.
+pub fn every(step: u32) -> impl Fn(u32) -> (u32, u32) {
+    let step = step.max(1);
+    move |tick| {
+        let at = tick - tick % step;
+        (at, at.saturating_add(step))
+    }
+}
+
+/// The grid lines a stroke of the pencil crosses going from `from` to `to` (each a tick and a
+/// level), in the order it meets them: past `from`, as far as `to` and that one too, each with the
+/// level the straight line between them has there. `lines(tick)` is the grid line at or before a
+/// tick and the one after it. No more than a curve holds: a stroke past that could not be kept.
+pub fn crossings(from: (f32, f32), to: (f32, f32), lines: impl Fn(u32) -> (u32, u32)) -> Vec<(u32, f32)> {
+    let ((a, was), (b, now)) = (from, to);
+    let mut crossed = Vec::new();
+    if b > a {
+        let mut line = lines(a as u32).1;
+        while line as f32 <= b && crossed.len() < MAX_POINTS {
+            crossed.push(line);
+            let next = lines(line).1;
+            if next <= line {
+                break;
+            }
+            line = next;
+        }
+    } else {
+        let mut at = a.ceil() as u32;
+        while at > 0 && crossed.len() < MAX_POINTS {
+            let line = lines(at - 1).0;
+            if (line as f32) < b {
+                break;
+            }
+            crossed.push(line);
+            at = line;
+        }
+    }
+    // (With no way gone there is no line crossed, and nothing to divide by.)
+    crossed.into_iter().map(|line| (line, was + (now - was) * (line as f32 - a) / (b - a))).collect()
+}
+
+/// How many points a stroke may write over `from..=to` of a curve: what a curve holds, less the
+/// points it keeps outside that stretch.
+pub fn room(points: &[AutoPoint], from: u32, to: u32) -> usize {
+    let (from, to) = (from.min(to), from.max(to));
+    let kept = points.partition_point(|pt| pt.tick < from) + points.len().saturating_sub(points.partition_point(|pt| pt.tick <= to));
+    MAX_POINTS.saturating_sub(kept)
+}
+
+/// Says that a stroke stopped where the curve ran out of room: what it wrote up to there stays.
+pub fn full(app: &mut LoopcraftApp) {
+    app.status = format!("The curve is full: an automation clip holds at most {MAX_POINTS} points, and the stroke stops there");
 }
 
 /// What the playlist remembers of its curves between frames.

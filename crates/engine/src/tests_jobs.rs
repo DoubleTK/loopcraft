@@ -82,6 +82,8 @@ fn a_job_writes_byte_for_byte_what_the_render_at_once_writes() {
         ("loud.flac", json!({"format": "flac", "mode": "pattern", "normalize": -1.0, "master_fx": false})),
         ("song.mp3", json!({"format": "mp3", "mode": "loop", "sample_rate": 32000, "bitrate": 128, "normalize": -3.0})),
         ("tracks", json!({"split": "tracks", "mode": "loop", "normalize": 0.0})),
+        ("left.wav", json!({"mode": "pattern", "channels": "left", "bits": 16, "dither": true, "normalize": -1.0})),
+        ("mono tracks", json!({"split": "tracks", "mode": "loop", "channels": "mono"})),
         ("channels", json!({"split": "channels", "mode": "pattern", "format": "flac", "tail_mode": "wrap"})),
     ];
     for (name, options) in cases {

@@ -24,8 +24,8 @@ pub const COMMANDS: &[Command] = &[
         "Change preferences",
         "",
         "",
-        "any of: theme (charcoal|dark|light), layout (tiled|windows), metronome, typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, step_edit, \
-         auto_scroll, record_automation, punch, output_device, input_device ('' = system default), \
+        "any of: theme (charcoal|dark|light), layout (tiled|windows), metronome, typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
+         auto_scroll, smooth_scroll, record_automation, punch, remember_start, output_device, input_device ('' = system default), \
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
@@ -61,7 +61,9 @@ pub const COMMANDS: &[Command] = &[
         "MIDI input velocity curve",
         "",
         "",
-        "port (a MIDI input port's name), curve? (linear|soft|hard|fixed), amount? (0–1: how far soft or hard bends; the velocity fixed plays at)",
+        "port (a MIDI input port's name), curve? (linear|soft|hard|fixed|custom), amount? (0–1: how far soft or hard bends; the velocity fixed plays at), \
+         points? ([[struck, played], …] MIDI velocities 0–127 that custom runs through in straight lines, from [0, 0] to [127, 127]; at most 16, one per struck velocity; \
+         given alone, they make the curve custom)",
         velocity,
     ),
     cmd("options.midi", "MIDI settings", "Options/MIDI settings", "", "", |s, _| open(s, Tab::Midi)),
@@ -87,8 +89,9 @@ pub const COMMANDS: &[Command] = &[
 /// motion could not follow the system, and every file written named them: one from then that has
 /// them as they came (100%, off, off) follows the system for each, since nothing in it tells a
 /// value chosen from one left alone; one set otherwise holds. After that the user's choice holds
-/// again.
-pub const PREFS_VERSION: u32 = 4;
+/// again. Before 5 Find next empty had no keys of its own (F4 and Ctrl+F4 since): a command or
+/// script the user bound to one of them keeps it, and Find next empty goes without.
+pub const PREFS_VERSION: u32 = 5;
 
 /// A page of the settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,13 +255,21 @@ const MODIFIERS: [&str; 3] = ["Ctrl", "Shift", "Alt"];
 
 /// How hard the notes of a MIDI input port play, from how hard its keys are struck: what
 /// [`Velocity::apply`] makes of a velocity, before the channel's own response to it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Velocity {
     pub curve: VelocityCurve,
     /// 0–1: how far a soft or hard curve bends, or the velocity a fixed one plays at.
     pub amount: f64,
+    /// The `[struck, played]` MIDI velocities (0–127) a custom curve runs through in straight
+    /// lines, by struck velocity, one point to a struck velocity; from 0 to the first and from the
+    /// last to 127 it runs to `[0, 0]` and `[127, 127]`. Kept when another curve is chosen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<[u8; 2]>,
 }
+
+/// Most points a custom velocity curve keeps.
+pub const MAX_VELOCITY_POINTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -272,47 +283,76 @@ pub enum VelocityCurve {
     Hard,
     /// Every note at `amount`.
     Fixed,
+    /// Through `points`.
+    Custom,
 }
 
 impl Default for Velocity {
     fn default() -> Self {
-        Velocity { curve: VelocityCurve::Linear, amount: 0.5 }
+        Velocity { curve: VelocityCurve::Linear, amount: 0.5, points: Vec::new() }
     }
 }
 
 impl Velocity {
-    fn clamped(self) -> Self {
-        Velocity { amount: if self.amount.is_finite() { self.amount.clamp(0.0, 1.0) } else { 0.5 }, ..self }
+    fn clamped(mut self) -> Self {
+        self.amount = self.amount();
+        // In order of struck velocity, the last given for one kept.
+        let mut points = BTreeMap::new();
+        for [x, y] in self.points {
+            points.insert(x.min(127), y.min(127));
+        }
+        self.points = points.into_iter().take(MAX_VELOCITY_POINTS).map(|(x, y)| [x, y]).collect();
+        self
+    }
+
+    fn amount(&self) -> f64 {
+        if self.amount.is_finite() { self.amount.clamp(0.0, 1.0) } else { 0.5 }
     }
 
     /// The MIDI velocity (1–127) a key struck at `vel` plays at; 0, a key let go, stays 0.
-    pub fn apply(self, vel: u8) -> u8 {
+    pub fn apply(&self, vel: u8) -> u8 {
         if vel == 0 {
             return 0;
         }
-        let (x, amount) = (f64::from(vel.min(127)) / 127.0, self.clamped().amount);
+        let (x, amount) = (f64::from(vel.min(127)) / 127.0, self.amount());
         // Up to x^4 hard and x^(1/4) soft: at amount 0 both are linear.
         let y = match self.curve {
             VelocityCurve::Linear => x,
             VelocityCurve::Soft => x.powf(1.0 / (1.0 + 3.0 * amount)),
             VelocityCurve::Hard => x.powf(1.0 + 3.0 * amount),
             VelocityCurve::Fixed => amount,
+            VelocityCurve::Custom => self.through(vel.min(127)) / 127.0,
         };
         (y * 127.0).round().clamp(1.0, 127.0) as u8
+    }
+
+    /// Where the custom curve is at the struck velocity `vel`, 0–127, between the points either side.
+    fn through(&self, vel: u8) -> f64 {
+        let below = self.points.iter().rev().find(|[x, _]| *x <= vel).unwrap_or(&[0, 0]);
+        let above = self.points.iter().find(|[x, _]| *x >= vel).unwrap_or(&[127, 127]);
+        let ([x0, y0], [x1, y1]) = (below.map(f64::from), above.map(f64::from));
+        if x1 <= x0 { y0 } else { y0 + (y1 - y0) * (f64::from(vel) - x0) / (x1 - x0) }
     }
 }
 
 /// The velocity curve of the MIDI input port `port`.
 pub fn velocity_of(port: &str) -> Velocity {
-    with(|prefs| prefs.midi_velocity.get(port).copied().unwrap_or_default())
+    with(|prefs| prefs.midi_velocity.get(port).cloned().unwrap_or_default())
 }
 
 fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
     let port = text(p, "port").ok_or_else(|| Error::BadParam("'port' (a MIDI input port's name) is required".into()))?;
     let mut prefs = s.prefs();
-    let mut velocity = prefs.midi_velocity.get(port).copied().unwrap_or_default();
+    let mut velocity = prefs.midi_velocity.get(port).cloned().unwrap_or_default();
+    // Points given make the curve custom, unless a curve is named too.
+    if let Some(points) = p.get("points") {
+        velocity.points = serde_json::from_value(points.clone())
+            .map_err(|_| Error::BadParam(format!("'points' is a list of [struck, played] velocities (0–127), not {points}")))?;
+        velocity.curve = VelocityCurve::Custom;
+    }
     if let Some(curve) = p.get("curve") {
-        velocity.curve = serde_json::from_value(curve.clone()).map_err(|_| Error::BadParam(format!("{curve} is not a curve: linear, soft, hard or fixed")))?;
+        velocity.curve =
+            serde_json::from_value(curve.clone()).map_err(|_| Error::BadParam(format!("{curve} is not a curve: linear, soft, hard, fixed or custom")))?;
     }
     if let Some(amount) = p.get("amount") {
         velocity.amount = amount.as_f64().ok_or_else(|| Error::BadParam(format!("'amount' is 0–1, not {amount}")))?;
@@ -563,6 +603,14 @@ impl Prefs {
             self.ui_scale = self.ui_scale.filter(|scale| *scale != 1.0);
             self.high_contrast = self.high_contrast.filter(|on| *on);
             self.reduce_motion = self.reduce_motion.filter(|on| *on);
+        }
+        if self.version < 5 {
+            for id in ["pattern.nextEmpty", "pattern.nextEmptyNoName"] {
+                let mut saved = self.shortcuts.values().chain(self.script_shortcuts.values());
+                if saved.any(|keys| spelled(keys).as_deref() == own_shortcut(id)) {
+                    self.shortcuts.entry(id.to_string()).or_default();
+                }
+            }
         }
         self.version = self.version.max(PREFS_VERSION);
         self.buffer_size = or_default(self.buffer_size, 16, 8192);
@@ -1111,6 +1159,22 @@ pub(crate) mod tests {
         s.execute("script.save", &json!({"name": "Faster", "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
         store(None);
         assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("", "Ctrl+Shift+Y"));
+        // Find next empty took F4 and Ctrl+F4 in version 5: a script that had one before keeps it,
+        // and the command goes without; from version 5 on the command's own key wins as ever.
+        let kept = std::fs::read(&path).unwrap();
+        for (version, script, command) in [(4, "Ctrl+F4", ""), (5, "", "Ctrl+F4")] {
+            std::fs::write(&path, json!({"version": version, "script_shortcuts": {"Slower": "Ctrl+F4"}}).to_string()).unwrap();
+            store(None);
+            assert_eq!((stored().script_shortcut("Slower"), stored().shortcut_of("pattern.nextEmptyNoName")), (script, command), "{version}");
+            assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
+        }
+        // So does a command the user gave one of them.
+        std::fs::write(&path, json!({"version": 4, "shortcuts": {"view.mixer": "Ctrl+F4"}}).to_string()).unwrap();
+        store(None);
+        assert_eq!((stored().shortcut_of("view.mixer"), stored().shortcut_of("pattern.nextEmptyNoName")), ("Ctrl+F4", ""));
+        assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
+        std::fs::write(&path, kept).unwrap();
+        store(None);
 
         // A combination is never shared: set directly, a command keeps its own, and of two
         // scripts the first by name keeps it; so does a later run.
@@ -1219,13 +1283,32 @@ pub(crate) mod tests {
         assert_eq!(out["midi_velocity"], json!({"Keys": {"curve": "hard", "amount": 0.5}}));
         set(s, json!({"port": "Keys", "amount": 7})).unwrap();
         store(None);
-        assert_eq!(velocity_of("Keys"), Velocity { curve: VelocityCurve::Hard, amount: 1.0 }, "held to 0–1, and on disk");
+        assert_eq!(velocity_of("Keys"), Velocity { curve: VelocityCurve::Hard, amount: 1.0, ..Velocity::default() }, "held to 0–1, and on disk");
+        // Points make the curve custom: in order, one per struck velocity, held to 0–127, and on disk.
+        let out = set(s, json!({"port": "Drums", "points": [[96, 88], [32, 40], [200, 255], [32, 48]]})).unwrap();
+        assert_eq!(out["midi_velocity"]["Drums"], json!({"curve": "custom", "amount": 0.5, "points": [[32, 48], [96, 88], [127, 127]]}));
+        set(s, json!({"port": "Drums", "points": (0..40).map(|x| [x, x]).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(velocity_of("Drums").points.len(), MAX_VELOCITY_POINTS);
+        set(s, json!({"port": "Drums", "points": [[32, 48], [96, 88]]})).unwrap();
+        // Another curve keeps them for when custom is chosen again.
+        set(s, json!({"port": "Drums", "curve": "soft"})).unwrap();
+        set(s, json!({"port": "Drums", "curve": "custom"})).unwrap();
+        store(None);
+        assert_eq!([32, 96, 0].map(|vel| velocity_of("Drums").apply(vel)), [48, 88, 0], "the same response after a restart");
+        s.execute("options.set", &json!({"midi_velocity": {}})).unwrap();
+        set(s, json!({"port": "Keys", "curve": "hard", "amount": 1.0})).unwrap();
         // Back to linear it is not kept; a bad curve or amount is an error that changes nothing.
         set(s, json!({"port": "Pads", "curve": "fixed", "amount": 0.25})).unwrap();
         let out = set(s, json!({"port": "Keys", "curve": "linear", "amount": 0.5})).unwrap();
         assert_eq!(out["midi_velocity"], json!({"Pads": {"curve": "fixed", "amount": 0.25}}));
         let kept = s.prefs();
-        for bad in [json!({"port": "Pads", "curve": "steep"}), json!({"port": "Pads", "amount": "loud"}), json!({"curve": "soft"})] {
+        for bad in [
+            json!({"port": "Pads", "curve": "steep"}),
+            json!({"port": "Pads", "amount": "loud"}),
+            json!({"curve": "soft"}),
+            json!({"port": "Pads", "points": [[32, -1]]}),
+            json!({"port": "Pads", "points": [32, 48]}),
+        ] {
             assert!(matches!(set(s, bad.clone()), Err(Error::BadParam(_))), "{bad} was accepted");
         }
         assert_eq!(s.prefs(), kept);
@@ -1233,7 +1316,7 @@ pub(crate) mod tests {
 
     #[test]
     fn velocity_curves_bend_how_hard_a_key_plays() {
-        let curve = |curve, amount| Velocity { curve, amount };
+        let curve = |curve, amount| Velocity { curve, amount, ..Velocity::default() };
         use VelocityCurve::*;
         for vel in [1, 40, 64, 100, 127] {
             assert_eq!(curve(Linear, 0.9).apply(vel), vel, "as struck");
@@ -1246,6 +1329,19 @@ pub(crate) mod tests {
         assert_eq!((curve(Hard, 1.0).apply(1), curve(Fixed, 0.0).apply(100)), (1, 1), "a key that is struck sounds");
         assert_eq!((curve(Fixed, 1.0).apply(0), curve(Soft, f64::NAN).apply(0)), (0, 0), "a key let go stays let go");
         assert_eq!(curve(Soft, f64::NAN).apply(16), curve(Soft, 0.5).apply(16), "a damaged amount is the middle");
+    }
+
+    #[test]
+    fn a_custom_velocity_curve_runs_through_its_points() {
+        let custom = |points: &[[u8; 2]]| Velocity { curve: VelocityCurve::Custom, points: points.to_vec(), ..Velocity::default() };
+        let shaped = custom(&[[32, 48], [96, 88]]);
+        assert_eq!([0, 1, 16, 32, 64, 96, 127, 200].map(|vel| shaped.apply(vel)), [0, 2, 24, 48, 68, 88, 127, 127]);
+        for vel in [1, 64, 127] {
+            assert_eq!(custom(&[]).apply(vel), vel, "no points is linear");
+        }
+        // Points at the ends take the place of [0, 0] and [127, 127]; a struck key still sounds.
+        let flat = custom(&[[0, 0], [64, 0], [127, 100]]);
+        assert_eq!([1, 64, 127].map(|vel| flat.apply(vel)), [1, 1, 100]);
     }
 
     /// Part of the one test below.
@@ -1344,7 +1440,7 @@ pub(crate) mod tests {
             "high_contrast": true, "reduce_motion": true, "version": PREFS_VERSION,
         });
         // (More than one `json!` takes at once.)
-        let recording = json!({"precount_bars": 2, "punch": true, "input_channel": 2, "input_stereo": false, "mono_files": false, "record_offset_ms": 3.5, "monitor_track": 4});
+        let recording = json!({"precount_bars": 2, "punch": true, "record_steps": true, "smooth_scroll": true, "remember_start": true, "play_on_record": true, "disarm_on_stop": true, "input_channel": 2, "input_stereo": false, "mono_files": false, "record_offset_ms": 3.5, "monitor_track": 4});
         let sync = json!({"midi_clock_in": true, "midi_timecode": true, "timecode_fps": 30});
         let installed = json!({"plugin_folders": [], "favorite_installed": ["clap:c:/p/keys.clap:keys"], "hidden_installed": []});
         for more in [recording, sync, installed, json!({"always_piano_roll": true})] {
@@ -1353,7 +1449,8 @@ pub(crate) mod tests {
         assert_eq!(s.execute("options.set", &wanted).unwrap(), wanted);
         assert_eq!(s.execute("options.get", &json!({})).unwrap(), wanted);
         assert!(s.metronome && !s.typing_keyboard && s.record_audio && s.view.theme == Theme::Light && s.with_renderer(|r| r.metronome));
-        assert!(s.record.precount && s.record.precount_bars == 2 && s.record.step_edit && !s.record.blend_notes && !s.record.auto_scroll);
+        assert_eq!(s.record.precount_bars, 2);
+        assert!(s.record.precount && s.record.step_edit && !s.record.blend_notes && !s.record.auto_scroll && s.record.smooth_scroll && s.record.remember_start);
         assert!(!s.can_undo() && !s.dirty, "preferences are not project edits");
         store(None);
         let mut next = Session::default();

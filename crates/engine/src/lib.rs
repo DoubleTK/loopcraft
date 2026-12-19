@@ -336,6 +336,9 @@ pub struct Session {
     pub pattern: usize,
     pub channel: usize,
     pub insert: usize,
+    /// The mixer tracks selected together, whose faders move as one: see [`Session::inserts`].
+    /// Positions, so whatever renumbers the tracks ends it.
+    pub together: Vec<usize>,
     pub song_mode: bool,
     pub metronome: bool,
     /// The region (start, end) in ticks that song-mode playback loops over.
@@ -412,6 +415,7 @@ impl Session {
             pattern: 0,
             channel: 0,
             insert: 0,
+            together: Vec::new(),
             song_mode: false,
             metronome: false,
             loop_range: None,
@@ -478,10 +482,12 @@ impl Session {
         if self.rack_held.stale(&self.project, |then, now| ids(then) == ids(now)) {
             let now = ids(&self.project);
             self.view.rack.selected.retain(|id| now.contains(id));
+            self.live.retain_channels(&now);
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
-        let (lead_in, count_bars) = (self.lead_in(), self.record.precount_bars);
+        let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
+        let start = if self.record.remember_start { self.live.start } else { 0.0 };
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
@@ -496,7 +502,13 @@ impl Session {
                 let staged = staged.take_if(|staged| r.current(staged))?;
                 r.metronome = metronome;
                 r.set_monitor(monitor);
-                (r.lead_in, r.count_bars) = (lead_in, count_bars);
+                if recording != r.recording {
+                    r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
+                }
+                if recording != r.recording || mode != r.mode {
+                    r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
+                }
+                (r.lead_in, r.count_bars, r.recording, r.start) = (lead_in, count_bars, recording, start);
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);
@@ -628,6 +640,20 @@ impl Session {
         !self.redo.is_empty()
     }
 
+    /// The selected mixer tracks, ascending: those selected together while the selected insert is
+    /// one of them, else the selected insert alone.
+    pub fn inserts(&self) -> Vec<usize> {
+        if self.together.contains(&self.insert) { self.together.clone() } else { vec![self.insert] }
+    }
+
+    /// The mixer tracks went from `before` to the project now by the command `id`: when they may
+    /// have been renumbered, those selected together are other tracks now, and the selection ends.
+    fn renumbered(&mut self, before: &Project, id: &str) {
+        if id == "mixer.moveInsert" || before.mixer.len() != self.project.mixer.len() {
+            self.together.clear();
+        }
+    }
+
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some((p, label)) = from.pop() else { return false };
@@ -635,8 +661,12 @@ impl Session {
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
         to.push((std::mem::replace(&mut self.project, p), label));
+        // The step may hold any number of mixer track moves (a script's), and tracks alike look the
+        // same in either order: the tracks selected together may be others now.
+        self.together.clear();
         self.dirty = true;
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         true
     }
 
@@ -647,8 +677,10 @@ impl Session {
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
         self.perform = perform::State::default();
+        self.live.start = 0.0;
         self.with_renderer(|r| {
             r.perform(false, 0.0);
+            r.start = 0.0;
             r.stop();
         });
         self.cancel_placing_jobs();
@@ -660,10 +692,13 @@ impl Session {
         self.dirty = false;
         self.controllers.forget();
         (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, false, None);
+        self.together.clear();
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        self.live.retain_channels(&[]);
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         autoedit::forget(self);
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
@@ -697,6 +732,7 @@ impl Session {
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
             midiio::follow_channel(self);
+            self.renumbered(&before, id);
         }
         // A command that took the project to edit and left it as it was has changed nothing: no
         // undo step, no unsaved work. (The whole project is compared, but only after the copy the
@@ -758,7 +794,7 @@ impl Session {
         let Snapshot { playing, tick: pos, peaks, lanes, load, voices, .. } = heard;
         json!({
             "project": &*self.project,
-            "selection": {"pattern": self.pattern, "channel": self.channel, "insert": self.insert},
+            "selection": {"pattern": self.pattern, "channel": self.channel, "insert": self.insert, "inserts": self.inserts()},
             "transport": {"playing": playing, "tick": pos, "mode": if self.song_mode { "song" } else { "pattern" }, "loop": self.looped(pos).map(|(start, end)| json!({"start": start, "end": end})), "metronome": self.metronome, "typing_keyboard": self.typing_keyboard, "song_ticks": self.project.song_len(), "song_secs": loopcraft_audio::song_secs(&self.project, f64::from(self.project.song_len())), "pattern_ticks": self.project.pattern_len(self.pattern)},
             "options": self.options(),
             "controllers": &self.controllers,

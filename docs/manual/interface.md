@@ -42,9 +42,11 @@ Bottom row:
   with it; double-click it to go back to 0. Audio clips keep the pitch they were recorded at.
 - **Song position slider**: drag or click to move the playhead along the song (or the pattern).
 - **Typing keyboard to piano** and **Step edit**.
-- **Snap**: what edits align to. Click for the next of Line, Step, Beat, Bar and none.
+- **Snap**: what edits align to. Click for the next of Line, Step, Half beat, Beat, Bar and none.
 - **Pattern selector**: the arrows step through the patterns, the name opens the list, **+** makes
-  a new pattern (<kbd>F4</kbd>). <kbd>F2</kbd> renames the selected pattern. In the list, drag a
+  a new pattern. <kbd>F4</kbd> (or **Find next empty** at the top of the list) selects the next
+  empty pattern after the selected one, or makes one, and asks for its name; <kbd>Ctrl</kbd>+<kbd>F4</kbd>
+  does the same without asking. <kbd>F2</kbd> renames the selected pattern. In the list, drag a
   pattern to another place, or right-click it for its menu: see
   [Managing patterns](channel-rack.md#managing-patterns).
 - **Window buttons**: playlist (<kbd>F5</kbd>), piano roll (<kbd>F7</kbd>), channel rack
