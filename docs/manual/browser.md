@@ -38,7 +38,11 @@ folders and removes them. The browser shows audio files, SoundFonts and MIDI fil
   20,000-note limit or one-second limit on held notes affects playback. Hover over the hint bar
   to read the full warning.
 - Right-click it for **Preview**, **Load into selected channel**, **Add as new channel**,
-  **Add to favourites** and **Show in file manager**.
+  **Add to favourites** and **Show in file manager**. A file found by a search, a tag or in the
+  favourites also has **Open containing folder**: the search and the tags are cleared, its folder
+  opens in the tree with the file selected and in view, and the sounds beside it are a click away.
+  If a tagged or favourite file is more than eight folders below your nearest added folder, add its
+  containing folder with **Add a folder…** on the FILES tab and try again.
 - Right-click a folder to **Rescan** it, or to **Process…** its audio files: trim, mix to mono,
   convert or normalise every one into another folder ([audio editor](audio-editor.md#processing-a-folder)).
 

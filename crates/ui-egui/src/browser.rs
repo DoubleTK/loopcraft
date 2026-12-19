@@ -45,7 +45,7 @@ const STAR: &str = "Add to favourites";
 const UNSTAR: &str = "Remove from favourites";
 /// The most rows Back remembers.
 const MAX_BACK: usize = 64;
-/// How deep the file tree goes before a folder has to be added on its own.
+/// The folders below an added one the file tree goes into, as deep as a search looks.
 const MAX_DEPTH: usize = 8;
 /// File matches one search shows; past that it asks for a narrower one.
 const MAX_FOUND: usize = 300;
@@ -54,6 +54,8 @@ const INDENT: f32 = 13.0;
 /// Room left of the tree's first level.
 const GUTTER: f32 = 13.0;
 pub(crate) const REVEAL: &str = "Show in file manager";
+/// A file's menu item, away from the folder tree, that opens its folder in the tree with it selected.
+const BROWSE: &str = "Open containing folder";
 /// A folder's menu item that opens the batch dialog of the audio editor on it.
 const PROCESS: &str = "Process…";
 
@@ -216,6 +218,8 @@ struct State {
     filter: Vec<String>,
     /// The file the panel over the footer is about: its path, then its date and size.
     about: Option<(String, String, String)>,
+    /// Whether the selected row is to be brought into view on the next frame.
+    reveal: bool,
 }
 
 impl State {
@@ -540,7 +544,8 @@ impl Tree {
         for (name, full, kind) in listed.into_iter().flatten() {
             if kind != "folder" {
                 self.file("file", depth + 1, name, full, kind);
-            } else if depth < MAX_DEPTH {
+            // An added folder is at depth 1, so the folders below it go down to depth `MAX_DEPTH + 1`.
+            } else if depth <= MAX_DEPTH {
                 self.directory(listing, full, name, depth + 1, false);
             }
         }
@@ -589,6 +594,13 @@ fn starred(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: 
         tree.fixed("browser.favorites.none".into(), 0, Glyph::None, note, t::TEXT_DIM(), Kind::Note);
     }
     tree.nodes
+}
+
+/// The files a search for `query` (trimmed, in lower case) finds in the folders `roots`.
+fn find(app: &mut LoopcraftApp, query: &str, roots: Vec<String>) -> Found {
+    let reply = app.exec("browser.search", json!({"query": query, "limit": MAX_FOUND})).unwrap_or_default();
+    let (files, truncated) = (entries(&reply["matches"]), reply["truncated"] == true);
+    Found { query: query.to_string(), roots, files, truncated }
 }
 
 fn file_name(path: &str) -> &str {
@@ -741,9 +753,7 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
         }
         if searching {
             if st.found.as_ref().is_none_or(|f| f.query != tree.query || f.roots != roots) {
-                let reply = app.exec("browser.search", json!({"query": tree.query, "limit": MAX_FOUND})).unwrap_or_default();
-                let (files, truncated) = (entries(&reply["matches"]), reply["truncated"] == true);
-                st.found = Some(Found { query: tree.query.clone(), roots, files, truncated });
+                st.found = Some(find(app, &tree.query, roots));
             }
             let found = st.found.as_ref();
             for (name, path, kind) in found.into_iter().flat_map(|f| &f.files) {
@@ -790,7 +800,8 @@ fn row(app: &mut LoopcraftApp, ui: &mut Ui, node: &Node, cursor: bool, star: boo
     widgets::access(app, ui, resp.id, |told| {
         told.set_role(egui::accesskit::Role::TreeItem);
         told.set_label(node.text.as_str());
-        told.set_selected(node.current);
+        // A file has no current one of its own: it is selected as the browser has it selected.
+        told.set_selected(node.current || (cursor && matches!(node.kind, Kind::File(..))));
     });
     if let Some(payload) = payload.filter(|_| resp.drag_started_by(egui::PointerButton::Primary)) {
         app.start_drag(payload, &node.text);
@@ -843,8 +854,10 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bo
                 "soundfont" => &["Add as new channel"],
                 _ => &["Open"],
             };
+            // A file in the folder tree is in its folder already.
+            let browse: &[&str] = if node.id.starts_with("browser.file.") { &[] } else { &[BROWSE] };
             // The web build has no file manager to show anything in.
-            [own, star, if cfg!(target_arch = "wasm32") { &[] } else { &[REVEAL] }].concat()
+            [own, star, browse, if cfg!(target_arch = "wasm32") { &[] } else { &[REVEAL] }].concat()
         }
         // (The web build has no folders to write processed files into.)
         Kind::Dir { root, .. } => {
@@ -909,12 +922,110 @@ pub(crate) fn reveal(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Reads a folder on disk into the tree; one that cannot be read closes.
-fn list(app: &mut LoopcraftApp, path: &str) {
-    match app.exec("browser.list", json!({"path": path})) {
-        Some(listed) => app.browser_listing.edit().insert(path.to_string(), entries(&listed["entries"])),
-        None => app.browser_listing.edit().remove(path),
+/// Reads a folder into the tree and reports whether its listing was truncated. An unreadable folder closes.
+fn list(app: &mut LoopcraftApp, path: &str) -> bool {
+    let Some(listed) = app.exec("browser.list", json!({"path": path})) else {
+        app.browser_listing.edit().remove(path);
+        return false;
     };
+    app.browser_listing.edit().insert(path.to_string(), entries(&listed["entries"]));
+    listed["truncated"] == true
+}
+
+/// Extend a truncated listing with the playable or loadable files immediately around the target.
+/// Keep only the closest file on each side while scanning, regardless of the folder's size.
+fn neighbours(listed: &mut Vec<Entry>, target: &Path) {
+    let Some(parent) = target.parent() else { return };
+    let Ok(files) = std::fs::read_dir(parent) else { return };
+    let target_name = target.file_name().unwrap_or_default().to_string_lossy();
+    let target_key = (target_name.to_lowercase(), target_name.into_owned());
+    let (mut before, mut after) = (None, None);
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let order = (name.to_lowercase(), name);
+        let slot = match order.cmp(&target_key) {
+            std::cmp::Ordering::Less if before.as_ref().is_none_or(|(best, _)| order > *best) => &mut before,
+            std::cmp::Ordering::Greater if after.as_ref().is_none_or(|(best, _)| order < *best) => &mut after,
+            _ => continue,
+        };
+        let path = file.path();
+        let kind = library::kind_of(&path);
+        if !order.1.starts_with('.') && kind != "other" && path.is_file() {
+            *slot = Some((order, (path.to_string_lossy().into_owned(), kind.to_owned())));
+        }
+    }
+    let Some(at) = listed.iter().position(|(_, path, _)| Path::new(path) == target) else { return };
+    for (index, neighbour) in [(at + 1, after), (at, before)] {
+        if let Some(((_, name), (full, kind))) = neighbour
+            && !listed.iter().any(|(_, path, _)| path == &full)
+        {
+            listed.insert(index, (name, full, kind));
+        }
+    }
+}
+
+/// Opens the folder `path` is in, in the Files tree: the search and the tags are cleared, the
+/// folders from the added one down to it are read, and the file is selected and brought into view.
+/// A file gone, or no longer in any added folder, leaves the browser as it is and says so.
+fn browse(app: &mut LoopcraftApp, st: &mut State, path: &str) {
+    let target = Path::new(path);
+    let mut dir = library::folders().into_iter().filter(|root| target.starts_with(root)).max_by_key(|root| Path::new(root).components().count());
+    if let Some(rest) = dir.as_ref().and_then(|root| target.strip_prefix(root).ok())
+        && rest.components().count() > MAX_DEPTH + 1
+    {
+        app.status = format!("{BROWSE}: add a folder closer to {} on the Files tab", file_name(path));
+        return;
+    }
+    // Down the tree, a folder at a time, by the paths the listings give (the rows' ids are made of them).
+    let row = loop {
+        let Some(at) = dir.take() else { break None };
+        // A folder that cannot be read any more is closed, and the walk ends there.
+        let truncated = list(app, &at);
+        // The step from this folder towards the file: a folder, or the file itself.
+        let Some(next) = target.strip_prefix(&at).ok().and_then(|rest| rest.components().next()).map(|step| Path::new(&at).join(step)) else {
+            break None;
+        };
+        let Some(listed) = app.browser_listing.edit().get_mut(&at) else { break None };
+        let full = match listed.iter().find(|(_, full, _)| Path::new(full) == next) {
+            Some((_, full, _)) => full.clone(),
+            // Past the end of a long folder's listing: the step is added in its place among the rest.
+            None if next.exists() => {
+                let folder = next.is_dir();
+                let full = next.to_string_lossy().into_owned();
+                let entry = (file_name(&full).to_string(), full.clone(), if folder { "folder" } else { library::kind_of(&next) }.to_string());
+                let order = |(name, _, kind): &Entry| (kind != "folder", name.to_lowercase());
+                let place = listed.partition_point(|other| order(other) < order(&entry));
+                listed.insert(place, entry);
+                full
+            }
+            None => break None,
+        };
+        if next == target {
+            if !next.is_file() {
+                break None;
+            }
+            if truncated && listed.last().is_some_and(|(name, _, _)| name.to_lowercase() == file_name(&full).to_lowercase()) {
+                neighbours(listed, &next);
+            }
+            break Some(full);
+        }
+        dir = Some(full);
+    };
+    let Some(row) = row else {
+        // What the search found is read again first: reading it clears the status line.
+        let query = st.query.trim().to_lowercase();
+        st.found = (!query.is_empty()).then(|| find(app, &query, library::folders()));
+        app.status = format!("{BROWSE}: {} is no longer in your folders", file_name(path));
+        return;
+    };
+    st.query.clear();
+    st.filter.clear();
+    app.browser_closed.retain(|key| *key != "files");
+    if app.browser_tab != 0 {
+        app.browser_tab = 3;
+    }
+    st.selected = format!("browser.file.{row}");
+    st.reveal = true;
 }
 
 /// Auditions an audio or MIDI file and keeps what it said about itself for the hint bar: a MIDI
@@ -947,6 +1058,7 @@ fn file(app: &mut LoopcraftApp, st: &mut State, path: &str, kind: &str, act: Act
                 app.status = format!("{REVEAL}: {e}");
             }
         }
+        Act::Menu(BROWSE) => browse(app, st, path),
         Act::Arrive | Act::Click | Act::Menu(_) if kind == "audio" || kind == "midi" => preview(app, st, path),
         _ => {}
     }
@@ -1324,7 +1436,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         about(app, ui, panel, &mut st, path);
         foot = panel.top();
     }
-    let reveal_row = nodes.iter().position(|node| went_back && node.id == st.selected);
+    // A file whose folder was just opened is centred, with its neighbours around it.
+    let centre = std::mem::take(&mut st.reveal);
+    let reveal_row = nodes.iter().position(|node| (went_back || centre) && node.id == st.selected);
     let key = keys(ui, &st, &nodes, hovered, typing);
     let mut act = key;
     let tags = library::tags();
@@ -1333,9 +1447,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
     inner.spacing_mut().item_spacing.y = 0.0;
     let items = library::favorite_items();
-    egui::ScrollArea::vertical().id_salt("browser").auto_shrink(false).show_rows(&mut inner, ROW, nodes.len(), |ui, rows| {
-        // The row the keyboard moved to, or Back went to, is brought into view, drawn yet or not.
-        if let Some(to) = reveal_row.or(match key {
+    let mut area = egui::ScrollArea::vertical().id_salt("browser").auto_shrink(false);
+    if let Some(to) = reveal_row.filter(|_| centre) {
+        // Position the viewport before show_rows chooses which files to draw.
+        let offset = (to as f32 + 0.5) * ROW - body.height() * 0.5;
+        let max_offset = (nodes.len() as f32 * ROW - body.height()).max(0.0);
+        area = area.vertical_scroll_offset(offset.clamp(0.0, max_offset));
+    }
+    let scroll = area.show_rows(&mut inner, ROW, nodes.len(), |ui, rows| {
+        // Bring the keyboard or Back destination into view even when its row is off screen.
+        if let Some(to) = reveal_row.filter(|_| !centre).or(match key {
             Some((to, Act::Arrive)) => Some(to),
             _ => None,
         }) {
@@ -1348,6 +1469,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
             // A file says where it is; the one just auditioned, what it holds.
             let hint = st.info.as_ref().filter(|(of, _)| of == path).map_or(node.hint(), |(_, info)| info);
             let resp = row(app, ui, node, node.id == st.selected, favorite, hint);
+            // The keyboard, and a screen reader, follow the file to its folder (the row they were on has gone).
+            if centre && reveal_row == Some(i) && (app.focus.heard || ui.memory(|m| m.focused().is_some())) {
+                resp.request_focus();
+            }
             if let Some(item) = menu(app, &resp, node, favorite, &tags) {
                 act = Some((i, Act::Menu(item)));
             } else if resp.double_clicked() {
@@ -1373,6 +1498,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         }
         st.selected.clone_from(&node.id);
         apply(app, &mut st, node, act);
+        if st.reveal {
+            // The folder can be much longer than the results. Discard their scroll bounds and momentum.
+            egui::scroll_area::State::default().store(ui.ctx(), scroll.id);
+        }
     }
     ui.data_mut(|d| d.insert_temp(State::id(), st));
 }
@@ -1661,5 +1790,153 @@ mod tests {
         rig.frames(3);
         assert!(!rig.app().session.project.automation[0].favorite && !rig.has("browser.automation0"));
         assert!(rig.has("browser.favorites.none"));
+    }
+
+    #[test]
+    fn a_search_result_opens_its_own_folder_in_the_tree() {
+        let dir = crate::rig::sandbox("browser-browse");
+        let root = dir.join("Samples");
+        let (drums, acoustic) = (root.join("Drums"), root.join("Drums").join("Acoustic"));
+        std::fs::create_dir_all(&acoustic).unwrap();
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        for file in [drums.join("kick.wav"), drums.join("snare.wav"), acoustic.join("kick.wav"), acoustic.join("ride.wav")] {
+            crate::tests_journeys::write_wav(&file, 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
+        }
+        let text = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+        let (first, second, ride) = (text(drums.join("kick.wav")), text(acoustic.join("kick.wav")), text(acoustic.join("ride.wav")));
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.run("browser.addFolder", json!({"path": text(root.clone())}));
+        // Both kicks tagged and the tree narrowed to the tag, then searched for: two results, the nearer first.
+        for kick in [&first, &second] {
+            rig.run("browser.tag", json!({"key": kick, "tag": "Kicks"}));
+        }
+        rig.click("browser.tags");
+        rig.click("browser.tags.menu.kicks");
+        rig.run("tools.browserFind", json!({"query": "kick"}));
+        rig.frames(3);
+        let state = |rig: &crate::rig::Rig| rig.h.ctx.data(|d| d.get_temp::<State>(State::id())).unwrap_or_default();
+        let found: Vec<String> = state(&rig).found.map(|f| f.files.into_iter().map(|(_, path, _)| path).collect()).unwrap_or_default();
+        assert_eq!(found, [first.clone(), second.clone()]);
+        assert!(!rig.has(&format!("browser.file.{ride}")), "the neighbours are not listed yet");
+
+        let before = (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len());
+        let row = format!("browser.found.{second}");
+        rig.send("ui.click", json!({"id": row, "button": "secondary"}));
+        rig.click(&format!("{row}.menu.openContainingFolder"));
+        // Its own folder is open, with the file selected and in view, and nothing else searched or narrowed.
+        let st = state(&rig);
+        assert_eq!((st.selected, st.query.as_str(), st.filter.len()), (format!("browser.file.{second}"), "", 0));
+        assert!(rig.has(&format!("browser.file.{second}")) && rig.has(&format!("browser.file.{ride}")));
+        let mut open: Vec<String> = rig.app().browser_listing.dirs.keys().cloned().collect();
+        open.sort();
+        assert_eq!(open, [text(root.clone()), text(drums.clone()), text(acoustic.clone())]);
+        assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
+        // A screen reader hears the same: of the two kicks now listed, the opened one is the selected
+        // tree item, and the keyboard is on it.
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let told: Vec<(Option<bool>, bool)> = rig
+            .h
+            .query_all_by_role_and_label(egui::accesskit::Role::TreeItem, "kick.wav")
+            .map(|node| (node.accesskit_node().is_selected(), node.is_focused()))
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told.iter().filter(|(selected, _)| *selected == Some(true)).count(), 1, "{told:?}");
+        assert!(told.iter().all(|(selected, focused)| (*selected == Some(true)) == *focused), "{told:?}");
+        assert_eq!(rig.h.ctx.memory(|m| m.focused()), Some(egui::Id::unique(format!("browser.file.{second}"))));
+        let neighbour = rig.h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "ride.wav");
+        assert_eq!(neighbour.accesskit_node().is_selected(), Some(false));
+        // A neighbour is a click away from being heard.
+        rig.click(&format!("browser.file.{ride}"));
+        assert_eq!(state(&rig).info.map(|(of, _)| of), Some(ride));
+
+        // A folder taken away since the search: the browser says so and stays as it is.
+        rig.run("tools.browserFind", json!({"query": "kick"}));
+        rig.click("browser.tab.files");
+        std::fs::remove_dir_all(&acoustic).unwrap();
+        rig.send("ui.click", json!({"id": row, "button": "secondary"}));
+        rig.click(&format!("{row}.menu.openContainingFolder"));
+        // The search is read again (the gone file leaves it) and the message stays.
+        assert!(rig.app().status.contains("no longer in your folders"), "{}", rig.app().status);
+        assert!(!rig.has(&row) && rig.has(&format!("browser.found.{first}")));
+        let st = state(&rig);
+        assert_eq!((st.query.as_str(), st.selected), ("kick", row.clone()));
+        assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
+
+        // The other cached kick is now a directory with the very same path.
+        std::fs::remove_file(&first).unwrap();
+        std::fs::create_dir(&first).unwrap();
+        let replaced = format!("browser.found.{first}");
+        rig.send("ui.click", json!({"id": replaced, "button": "secondary"}));
+        rig.click(&format!("{replaced}.menu.openContainingFolder"));
+        assert!(rig.app().status.contains("no longer in your folders"));
+        let st = state(&rig);
+        assert_eq!((st.query.as_str(), &st.selected), ("kick", &replaced));
+        assert!(!rig.has(&replaced));
+
+        // Searched for, then its folder opened from the result.
+        let open = |rig: &mut crate::rig::Rig, query: &str, path: &str| {
+            rig.run("tools.browserFind", json!({"query": query}));
+            rig.click("browser.tab.files");
+            let row = format!("browser.found.{path}");
+            rig.send("ui.click", json!({"id": row, "button": "secondary"}));
+            rig.click(&format!("{row}.menu.openContainingFolder"));
+            assert_eq!(state(&*rig).selected, format!("browser.file.{path}"));
+            assert!(rig.has(&format!("browser.file.{path}")), "{path} is in view");
+        };
+        // As deep as a search looks: eight folders below the added one.
+        let deep = (1..=8).fold(root.clone(), |dir, level| dir.join(format!("Level {level}")));
+        std::fs::create_dir_all(&deep).unwrap();
+        for name in ["tom.wav", "conga.wav"] {
+            crate::tests_journeys::write_wav(&deep.join(name), 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
+        }
+        let conga = text(deep.join("conga.wav"));
+        open(&mut rig, "tom", &text(deep.join("tom.wav")));
+        rig.click(&format!("browser.file.{conga}"));
+        assert_eq!(state(&rig).info.map(|(of, _)| of), Some(conga));
+        // A favourite below the tree's depth limit stays visible with directions to reach it.
+        let ninth = deep.join("Level 9");
+        std::fs::create_dir_all(&ninth).unwrap();
+        let bell = text(ninth.join("bell.wav"));
+        std::fs::write(&bell, b"").unwrap();
+        rig.run("browser.favorite", json!({"path": bell, "on": true}));
+        rig.click("browser.tab.favorites");
+        let favorite = format!("browser.favorite.{bell}");
+        rig.send("ui.click", json!({"id": favorite, "button": "secondary"}));
+        rig.click(&format!("{favorite}.menu.openContainingFolder"));
+        assert_eq!(rig.app().browser_tab, FAVOURITES);
+        assert_eq!(state(&rig).selected, favorite);
+        assert!(rig.has(&favorite));
+        assert!(rig.app().status.contains("add a folder closer"), "{}", rig.app().status);
+        rig.run("browser.addFolder", json!({"path": text(ninth)}));
+        rig.send("ui.click", json!({"id": favorite, "button": "secondary"}));
+        rig.click(&format!("{favorite}.menu.openContainingFolder"));
+        assert_eq!(state(&rig).selected, format!("browser.file.{bell}"));
+        assert!(rig.has(&format!("browser.file.{bell}")));
+        // In a folder longer than a listing shows, past its end.
+        let big = root.join("Big");
+        std::fs::create_dir_all(&big).unwrap();
+        for n in 0..2000 {
+            std::fs::write(big.join(format!("a{n:04}.wav")), b"").unwrap();
+        }
+        for name in ["zclap.wav", "zrim.wav", "zsnare.wav"] {
+            crate::tests_journeys::write_wav(&big.join(name), 4_800, |i| (i as f32 * 0.05).sin() * 0.3);
+        }
+        // A scrollable search with the target near the top and its file row near the end of the folder.
+        let extra = big.join("More");
+        std::fs::create_dir(&extra).unwrap();
+        for n in 0..64 {
+            std::fs::write(extra.join(format!("zrim{n:02}.wav")), b"").unwrap();
+        }
+        let rim = text(big.join("zrim.wav"));
+        open(&mut rig, "zrim", &rim);
+        rig.frames(90);
+        assert!(rig.has(&format!("browser.file.{rim}")), "the selected row stays in view after scrolling settles");
+        for name in ["zclap.wav", "zsnare.wav"] {
+            let neighbour = text(big.join(name));
+            rig.click(&format!("browser.file.{neighbour}"));
+            assert_eq!(state(&rig).info.map(|(of, _)| of), Some(neighbour));
+        }
+        assert_eq!(before, (rig.app().session.channel, rig.app().session.project.channels.len(), rig.app().session.history().0.len()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
