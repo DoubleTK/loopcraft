@@ -492,7 +492,7 @@ impl Session {
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
-        let (lead_in, recording) = (self.lead_in(), self.live.armed);
+        let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
         let start = if self.record.remember_start { self.live.start } else { 0.0 };
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
@@ -514,7 +514,7 @@ impl Session {
                 if recording != r.recording || mode != r.mode {
                     r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
                 }
-                (r.lead_in, r.recording, r.start) = (lead_in, recording, start);
+                (r.lead_in, r.count_bars, r.recording, r.start) = (lead_in, count_bars, recording, start);
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);

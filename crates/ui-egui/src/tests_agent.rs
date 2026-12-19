@@ -519,6 +519,40 @@ fn a_count_in_comes_before_the_take_and_loop_record_replaces_lap_by_lap() {
 }
 
 #[test]
+fn a_count_in_of_two_bars_in_three_four_waits_six_beats_and_keeps_nothing_played_in_it() {
+    let mut session = bare();
+    session.execute("transport.tempo", &json!({"bpm": 120})).unwrap();
+    session.execute("pattern.timeSignature", &json!({"name": "3/4"})).unwrap();
+    let mut rig = rig(session);
+    use loopcraft_engine::recopts::LeadIn;
+
+    // The count-in switch's right-click menu chooses the bars, and turns it on.
+    let switch = rig.rect("options.precount").center();
+    rig.click_at(switch, json!({"button": "secondary"}));
+    rig.click("options.precount.menu.2Bars");
+    assert_eq!((rig.app().session.record.precount, rig.app().session.record.precount_bars), (true, 2), "{}", rig.app().status);
+
+    // Two bars of three beats are three seconds: a note played and let go in them is not kept.
+    let start = 96;
+    rig.run("transport.seek", json!({"tick": start}));
+    rig.run("transport.record", json!({}));
+    rig.run("transport.play", json!({}));
+    advance(&mut rig, 1.0);
+    hold(&mut rig, "X", 0.5);
+    rig.run("options.precount", json!({"bars": 1}));
+    advance(&mut rig, 1.25);
+    assert_eq!(transport(&rig), (true, f64::from(start), LeadIn::Count, true), "changing the choice leaves the current count running");
+    let hint_visible =
+        rig.h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == "Counting in before recording"));
+    assert!(hint_visible, "the hint describes the running count after the choice changes");
+    assert!(notes(&rig).is_empty());
+    advance(&mut rig, 0.25);
+    assert_eq!(transport(&rig), (true, f64::from(start), LeadIn::None, true), "the six beats end at the chosen start tick");
+    hold(&mut rig, "Z", 0.5);
+    assert_eq!(notes(&rig), [(start, 60, 96)], "{}", rig.app().status);
+}
+
+#[test]
 fn step_entry_writes_typed_notes_at_the_cursor_while_the_song_stands() {
     let mut rig = rig(bare());
     rig.run("options.stepEdit", json!({"on": true}));

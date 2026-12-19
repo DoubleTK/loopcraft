@@ -91,7 +91,7 @@ Options that change how a take is made, all in the Options menu:
 | Option | What it does |
 |---|---|
 | Metronome (<kbd>Ctrl</kbd>+<kbd>M</kbd>) | A click on every beat while playing |
-| Recording precount | Recording starts after one bar of count-in |
+| Recording precount | Recording starts after a count-in of one to four bars (right-click the switch in the top bar to choose how many) |
 | Start on input | The song waits; the first note or sound starts it. With Record off, the first note starts playback and is not written |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
 | Loop record | On: the pattern keeps looping and every lap adds notes. Off: writing stops after the first lap |

@@ -99,7 +99,7 @@ pub enum PlayMode {
 pub enum LeadIn {
     #[default]
     None,
-    /// One bar of metronome clicks at the tempo.
+    /// [`Renderer::count_bars`] bars of metronome clicks at the tempo.
     Count,
     /// Whatever the player does first: see [`Renderer::go`].
     Input,
@@ -592,6 +592,8 @@ pub struct Renderer {
     clicks: Vec<(usize, f32, f32)>,
     /// The lead-in [`Renderer::play`] starts with.
     pub lead_in: LeadIn,
+    /// How many bars a count-in ([`LeadIn::Count`]) clicks; 0 counts as 1.
+    pub count_bars: u32,
     /// The tick [`Renderer::stop`] goes back to outside a performance: 0 unless a start
     /// position is remembered.
     pub start: f64,
@@ -605,7 +607,7 @@ pub struct Renderer {
     pub stopped_at: Option<f64>,
     /// First departure and latest landing since the recording frontend read the playhead.
     recording_move: Option<RecordingMove>,
-    /// The lead-in in progress: the ticks of the count bar still to come, infinite while waiting
+    /// The lead-in in progress: the ticks of the count bars still to come, infinite while waiting
     /// for [`Renderer::go`].
     lead: Option<f64>,
     /// A file being auditioned from the browser, and how far into it we are (in its frames).
@@ -817,6 +819,7 @@ impl Renderer {
             metronome: false,
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
+            count_bars: 1,
             start: 0.0,
             recording: false,
             recording_start: None,
@@ -1037,7 +1040,7 @@ impl Renderer {
         self.ended_tempo = None;
         self.lead = match self.lead_in {
             LeadIn::None => None,
-            LeadIn::Count => Some(f64::from(self.metre(self.pos).len)),
+            LeadIn::Count => Some(f64::from(self.metre(self.pos).len) * f64::from(self.count_bars.max(1))),
             LeadIn::Input => Some(f64::INFINITY),
         };
     }
@@ -2005,12 +2008,13 @@ impl Renderer {
         if left.is_infinite() {
             return frames;
         }
-        // The count is a bar like the one the song starts in, clicked from its first beat.
+        // Count on a timeline ending at tick zero. Reuse the block end as the next
+        // block's start so a beat at their boundary belongs to exactly one block.
         let count = Section { tick: 0, ..self.metre(self.pos) };
-        let (n, at) = (((left / tps).ceil() as usize).min(frames), f64::from(count.len) - left);
-        self.click(at, at + left.min(n as f64 * tps), 0, tps, Some(count));
-        let left = left - n as f64 * tps;
-        self.lead = (left > 0.0).then_some(left);
+        let n = ((left / tps).ceil() as usize).min(frames);
+        let remaining = (left - n as f64 * tps).max(0.0);
+        self.click(-left, -remaining, 0, tps, Some(count));
+        self.lead = (remaining > 0.0).then_some(remaining);
         n
     }
 

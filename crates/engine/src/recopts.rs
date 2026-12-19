@@ -24,7 +24,14 @@ use crate::{Error, Result, Session};
 const ON: &str = "on? (toggles when omitted)";
 
 pub const COMMANDS: &[Command] = &[
-    cmd("options.precount", "Recording precount", "Options/Recording precount", "", ON, |s, p| option(s, p, |o| &mut o.precount)),
+    cmd(
+        "options.precount",
+        "Recording precount",
+        "Options/Recording precount",
+        "",
+        "on? (toggles when omitted), bars? (1–4: how many bars are counted in; turns it on unless on is false)",
+        precount,
+    ),
     cmd("options.startOnInput", "Start on input", "Options/Start on input", "", ON, |s, p| option(s, p, |o| &mut o.start_on_input)),
     cmd("options.blendNotes", "Blend recorded notes", "Options/Blend recorded notes", "", ON, |s, p| option(s, p, |o| &mut o.blend_notes)),
     cmd(
@@ -87,8 +94,10 @@ pub const COMMANDS: &[Command] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordOptions {
-    /// Record and Play count one bar of clicks before the song moves.
+    /// Record and Play count [`RecordOptions::precount_bars`] bars of clicks before the song moves.
     pub precount: bool,
+    /// How many bars the count-in lasts (1 to [`MAX_PRECOUNT_BARS`]).
+    pub precount_bars: u32,
     /// Record and Play wait for the first note or sound (and then count nothing).
     pub start_on_input: bool,
     /// Recorded notes join what the pattern holds; off, a pass replaces what it passes over.
@@ -122,6 +131,7 @@ impl Default for RecordOptions {
     fn default() -> Self {
         RecordOptions {
             precount: false,
+            precount_bars: 1,
             start_on_input: false,
             blend_notes: true,
             loop_record: true,
@@ -379,6 +389,22 @@ fn option(s: &mut Session, p: &Value, pick: fn(&mut RecordOptions) -> &mut bool)
     let on = pick(&mut s.record);
     *on = flag(p, "on").unwrap_or(!*on);
     Ok(json!({"on": *on}))
+}
+
+/// The longest count-in, in bars.
+pub const MAX_PRECOUNT_BARS: u32 = 4;
+
+/// The count-in switch, and how many bars it counts: choosing a number of bars turns it on.
+fn precount(s: &mut Session, p: &Value) -> Result<Value> {
+    match p.get("bars") {
+        None => drop(option(s, p, |o| &mut o.precount)?),
+        Some(bars) => {
+            let bars = bars.as_u64().filter(|bars| (1..=u64::from(MAX_PRECOUNT_BARS)).contains(bars));
+            let bars = bars.ok_or_else(|| Error::BadParam(format!("bars is a whole number from 1 to {MAX_PRECOUNT_BARS}")))?;
+            (s.record.precount_bars, s.record.precount) = (bars as u32, flag(p, "on").unwrap_or(true));
+        }
+    }
+    Ok(json!({"on": s.record.precount, "bars": s.record.precount_bars}))
 }
 
 /// The length of a step-edit step: the frontend's snap grid, or a step when snap is off.
@@ -838,6 +864,23 @@ mod tests {
         run(&mut s, "transport.seek", json!({"tick": 96}));
         run(&mut s, "options.rememberStart", json!({"on": false}));
         assert_eq!(stops(takes(&mut s)), [0.0; 2]);
+    }
+
+    #[test]
+    fn the_count_in_counts_the_bars_chosen() {
+        let mut s = armed(&[]);
+        assert_eq!(run(&mut s, "options.precount", json!({"bars": 2})), json!({"on": true, "bars": 2}), "choosing bars turns it on");
+        assert_eq!((s.inspect()["options"]["precount_bars"].clone(), json!(s.prefs())["precount_bars"].clone()), (json!(2), json!(2)));
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(s.with_renderer(|r| (r.leading(), r.count_bars)), (LeadIn::Count, 2));
+        run(&mut s, "transport.stop", json!({}));
+        // Toggling keeps the bars; bars with on false only choose them.
+        assert_eq!(run(&mut s, "options.precount", json!({})), json!({"on": false, "bars": 2}));
+        assert_eq!(run(&mut s, "options.precount", json!({"bars": 4, "on": false})), json!({"on": false, "bars": 4}));
+        for bad in [json!(0), json!(5), json!(1.5), json!("2")] {
+            assert!(s.execute("options.precount", &json!({"bars": bad})).is_err(), "{bad}");
+        }
+        assert_eq!((s.record.precount, s.record.precount_bars), (false, 4));
     }
 
     #[test]
