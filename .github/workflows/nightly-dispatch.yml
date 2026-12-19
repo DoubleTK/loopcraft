@@ -1,6 +1,7 @@
 name: Dispatch release-ref nightly
 
-# Transport only, never authorization. No checkout, payload parsing or release environment.
+# Transport only, never authorization. No checkout or release environment. It refuses to transport
+# a producer whose platforms the signer branch's policy does not all verify.
 on:
   workflow_run:
     workflows: [LoopCraft unsigned nightly]
@@ -18,6 +19,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      # Reads the signer branch's policy so a lagging signer is refused, never to authorize.
+      contents: read
     steps:
       - name: Dispatch only the exact completed producer run and attempt
         shell: python
@@ -50,6 +53,50 @@ jobs:
           run_id, attempt = producer.get('id'), producer.get('run_attempt')
           require(type(run_id) is int and run_id > 0, 'invalid producer run id')
           require(type(attempt) is int and attempt == 1, 'invalid automatic producer attempt')
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise RuntimeError('dispatch redirects are forbidden')
+          opener = urllib.request.build_opener(NoRedirect())
+          api = 'https://api.github.com/repos/storytold/loopcraft'
+
+          def get(path, accept='application/vnd.github+json'):
+              request = urllib.request.Request(api + path, headers={
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': accept,
+                  'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'loopcraft-nightly-dispatch'})
+              with opener.open(request, timeout=20) as response:
+                  require(response.status == 200, 'API read failed: ' + path)
+                  return json.load(response)
+
+          # Fail closed while the signer lags the producer: the shared admission selects only the
+          # artifacts its policy names, so a platform the signer policy does not list would be
+          # published without its verification. Refuse until nightly-signer lists every produced one.
+          signer_policy = get('/contents/.github/nightly-signing-policy.json?ref=nightly-signer',
+                              'application/vnd.github.raw+json')
+          verified = signer_policy.get('platforms') if isinstance(signer_policy, dict) else None
+          require(isinstance(verified, dict) and verified, 'signer policy lists no platforms')
+          suffix = '-%d-%d' % (run_id, attempt)
+          produced, seen, total = set(), 0, None
+          for page in range(1, 11):
+              reply = get('/actions/runs/%d/artifacts?per_page=100&page=%d' % (run_id, page))
+              rows = reply.get('artifacts') if isinstance(reply, dict) else None
+              require(isinstance(rows, list) and type(reply.get('total_count')) is int, 'invalid artifact page')
+              total = reply['total_count'] if total is None else total
+              for row in rows:
+                  name = row.get('name') if isinstance(row, dict) else None
+                  require(isinstance(name, str), 'invalid artifact row')
+                  if name.startswith('nightly-unsigned-') and name.endswith(suffix):
+                      produced.add(name[len('nightly-unsigned-'):-len(suffix)])
+              seen += len(rows)
+              if len(rows) < 100 or seen >= total:
+                  break
+          else:
+              raise RuntimeError('artifact pagination bound reached')
+          require(produced, 'producer has no unsigned platform artifacts')
+          unverified = sorted(produced - set(verified))
+          require(not unverified, 'signer policy on nightly-signer does not verify %s; advance '
+                  'nightly-signer before publishing this producer' % ', '.join(unverified))
+
           body = json.dumps({'ref': 'refs/heads/nightly-signer', 'inputs': {
               'producer_run_id': str(run_id), 'producer_run_attempt': str(attempt)
           }}).encode('utf-8')
@@ -62,10 +109,7 @@ jobs:
                   'X-GitHub-Api-Version': '2022-11-28',
                   'User-Agent': 'loopcraft-nightly-dispatch'
               })
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, req, fp, code, msg, headers, newurl):
-                  raise RuntimeError('dispatch redirects are forbidden')
           # One bounded request, no retry: duplicate transport is not publication authority.
-          with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+          with opener.open(request, timeout=20) as response:
               require(response.status == 204, 'dispatch was not accepted')
           print('Dispatched producer run/attempt to the release-ref validator; not a signing result.')

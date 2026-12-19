@@ -271,10 +271,12 @@ The installers aren't code-signed yet, so Windows asks before the first launch.
 
 ### macOS
 
+Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`. The `universal` download runs on either Mac.
+
 | Build | File | Notes |
 |---|---|---|
-| App, universal (Apple silicon + Intel) | `loopcraft-<ver>-macos-universal.dmg` | Not notarized yet: right-click ▸ Open the first time |
-| Command-line tool, universal | `loopcraft-cli-<ver>-macos-universal.zip` | |
+| App, Apple silicon or Intel | `loopcraft-<ver>-macos-<arch>.dmg` | Not notarized yet: right-click ▸ Open the first time |
+| Command-line tool, Apple silicon or Intel | `loopcraft-cli-<ver>-macos-<arch>.zip` | |
 
 ### Linux
 

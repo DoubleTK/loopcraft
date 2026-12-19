@@ -99,7 +99,7 @@ lints the workflows, scripts and Linux metadata on every change to them.
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (universal: Apple silicon and Intel) | `loopcraft-<v>-macos-universal.dmg`, `loopcraft-cli-<v>-macos-universal.zip` | `macos-15-xlarge` |
+| macOS 11+ (Apple silicon, Intel, and universal) | `loopcraft-<v>-macos-<arch>.dmg`, `loopcraft-cli-<v>-macos-<arch>.zip` | `macos-15-xlarge` |
 | Windows 10+ x64 | `loopcraft-<v>-windows-x64.msi`, `loopcraft-<v>-windows-x64-portable.zip` | `windows-latest` |
 | Windows 10+ x86 (32-bit) | `loopcraft-<v>-windows-x86.msi`, `loopcraft-<v>-windows-x86-portable.zip` | `windows-latest` |
 | Windows 11 ARM64 | `loopcraft-<v>-windows-arm64.msi`, `loopcraft-<v>-windows-arm64-portable.zip` | cross-compiled on `windows-latest` |
@@ -108,6 +108,8 @@ lints the workflows, scripts and Linux metadata on every change to them.
 | FreeBSD 15.1 x86_64 | `loopcraft-<v>-freebsd-x86_64.{tar.gz,pkg}` | a FreeBSD 15.1 VM on `ubuntu-latest` |
 | FreeBSD 15.1 aarch64 | `loopcraft-<v>-freebsd-aarch64.{tar.gz,pkg}` | cross-compiled in a FreeBSD 15.1 x86_64 VM on `ubuntu-latest` |
 | Web | `loopcraft-web-<v>.zip` (a static site; see [web.md](web.md)) | `ubuntu-latest` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 Plus `SHA256SUMS.txt`. The installers contain both `loopcraft` and `loopcraft-cli`, and make
 LoopCraft the app for `.loopproj` projects. The ARM64 MSI is also installed and run on ARM64

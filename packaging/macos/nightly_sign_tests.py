@@ -53,6 +53,9 @@ if name == "uname":
     print({"-s": "Darwin", "-m": "arm64"}.get(args[0], "Darwin"))
 elif name == "lipo":
     print("arm64")
+elif name == "sysctl":
+    # sysctl.proc_translated: 1 under Rosetta translation.
+    print(os.environ.get("SHIM_TRANSLATED", "0"))
 elif name == "ditto":
     paths = [a for a in args if not a.startswith("-")]
     src, dst = paths
@@ -121,7 +124,7 @@ elif name == "cargo":
 # sleep: the retry waits pass at once.
 """
 
-TOOLS = ("uname", "lipo", "ditto", "plutil", "security", "codesign", "xcrun", "spctl", "cargo", "sleep")
+TOOLS = ("uname", "lipo", "sysctl", "ditto", "plutil", "security", "codesign", "xcrun", "spctl", "cargo", "sleep")
 
 
 class Fixture:
@@ -481,6 +484,13 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.verify("--expect", "signed", "--team", TEAM).returncode, 0)
         self.assertNotEqual(self.verify("--expect", "signed", "--team", TEAM, SHIM_TEAM="ZZZZZ99999").returncode, 0)
 
+    def test_refuses_a_translated_host_before_running_the_payload(self):
+        self.f.bundle()
+        result = self.verify("--expect", "unsigned", SHIM_TRANSLATED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("use a native Mac", result.stdout)
+        self.assertFalse(self.f.ran.exists())
+
     def test_refuses_to_run_the_payload_beside_signing_material(self):
         self.f.bundle()
         for name in ("APPLE_PASSWORD", "APPLE_CERTIFICATE", "MACOS_KEYCHAIN"):
@@ -536,6 +546,39 @@ class Build(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stdout)
                 self.assertNotIn("cargo", [call[0] for call in f.calls()])
+
+    def test_compilation_refuses_a_translated_host_before_building(self):
+        f = Fixture(self)
+        result = f.run("nightly.sh", "--arch", "aarch64", **dict.fromkeys(SECRETS), SHIM_TRANSLATED="1",
+                       LOOPCRAFT_BUILD_CHANNEL="nightly-v1", LOOPCRAFT_VERSION=VERSION)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("use a native Mac", result.stdout)
+        self.assertNotIn("cargo", [call[0] for call in f.calls()])
+
+
+class SplitMacArchitecture(unittest.TestCase):
+    def test_each_asset_maps_to_its_exact_cpu(self):
+        lib = Path(__file__).with_name("nightly-lib.sh")
+        for arch, cpu in (("aarch64", "arm64"), ("x86_64", "x86_64")):
+            with self.subTest(arch=arch):
+                asset = f"loopcraft-{VERSION}-macos-{arch}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; mac_nightly_version_from_asset "$2"; mac_nightly_cpu "$3"',
+                     "bash", str(lib), asset, arch], check=True, capture_output=True, text=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [VERSION, cpu])
+
+    def test_signer_rejects_crossed_archive_and_requested_architecture(self):
+        sign = Path(__file__).with_name("nightly-sign.sh")
+        for requested, actual in (("aarch64", "x86_64"), ("x86_64", "aarch64")):
+            with self.subTest(requested=requested):
+                asset = f"/loopcraft-{VERSION}-macos-{actual}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", str(sign), "--arch", requested, "--input", asset,
+                     "--output", "/tmp" + asset], capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("archive architecture differs from --arch", result.stderr)
 
 
 if __name__ == "__main__":
