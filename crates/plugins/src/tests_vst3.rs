@@ -756,15 +756,20 @@ fn a_plugin_whose_controller_crashes_telling_its_parameters_does_not_load() {
 
 #[test]
 fn a_plugin_makes_messages_through_the_host_and_reads_back_what_it_put_in_them() {
+    use std::mem::MaybeUninit;
     use vst3::Steinberg::Vst::{IAttributeList, IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait};
+    use vst3::Steinberg::kOutOfMemory;
     let host = ComWrapper::new(crate::vst3::Host);
     let host = host.as_com_ref::<IHostApplication>().unwrap();
     let id = |iid: &[u8; 16]| -> TUID { iid.map(|b| b as std::ffi::c_char) };
+    // Every place the host writes to is handed over uninitialised, as plugins do.
     let make = |iid: &[u8; 16]| {
-        let (mut cid, mut iid, mut obj) = (id(iid), id(iid), std::ptr::null_mut());
-        // SAFETY: the host's own call, as a plugin makes it.
-        let made = unsafe { host.createInstance(&mut cid, &mut iid, &mut obj) };
-        (made, obj)
+        let (mut cid, mut iid, mut obj) = (id(iid), id(iid), MaybeUninit::<*mut c_void>::uninit());
+        // SAFETY: the host's own call, as a plugin makes it; `obj` is written whatever the answer.
+        unsafe {
+            let made = host.createInstance(&mut cid, &mut iid, obj.as_mut_ptr());
+            (made, obj.assume_init())
+        }
     };
     // As a separate controller tells its component something: a message, its id and its values.
     let (made, obj) = make(&IMessage::IID);
@@ -780,28 +785,35 @@ fn a_plugin_makes_messages_through_the_host_and_reads_back_what_it_put_in_them()
         assert_eq!(list.setInt(c"voices".as_ptr(), 16), kResultOk);
         list.setInt(c"voices".as_ptr(), 32);
         list.setFloat(c"rate".as_ptr(), 48000.0);
-        let name: Vec<u16> = "Lead".encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = "A😀".encode_utf16().chain([0]).collect();
         list.setString(c"name".as_ptr(), name.as_ptr());
         list.setBinary(c"shared".as_ptr(), blob.as_ptr().cast(), blob.len() as u32);
+        // Too many bytes for a list: refused before they are read (this pointer has none behind
+        // it), and what the id held is kept.
+        let past = u32::try_from(64_usize << 20).unwrap() + 1;
+        assert_eq!(list.setBinary(c"shared".as_ptr(), std::ptr::NonNull::<u8>::dangling().as_ptr().cast(), past), kOutOfMemory);
     }
     // ...and as the other half reads it.
-    // SAFETY: as above.
+    // SAFETY: as above; each output is read only once the host said it wrote it.
     unsafe {
         assert_eq!(std::ffi::CStr::from_ptr(message.getMessageID()), c"Engine");
         let list = ComRef::from_raw(message.getAttributes()).unwrap();
-        let (mut voices, mut rate) = (0, 0.0);
-        assert_eq!(list.getInt(c"voices".as_ptr(), &mut voices), kResultOk);
-        assert_eq!(voices, 32, "a value set again replaces the one before");
-        assert_eq!(list.getFloat(c"rate".as_ptr(), &mut rate), kResultOk);
-        assert_eq!(rate, 48000.0);
-        assert_eq!(list.getInt(c"rate".as_ptr(), &mut voices), kResultFalse, "a float is not read as an int");
-        assert_eq!(list.getInt(c"missing".as_ptr(), &mut voices), kResultFalse);
-        let mut name = [0xFFFF_u16; 3];
-        assert_eq!(list.getString(c"name".as_ptr(), name.as_mut_ptr(), 6), kResultOk);
-        assert_eq!(name, ['L' as u16, 'e' as u16, 0], "text that does not fit is cut, and still ends");
-        let (mut data, mut size) = (std::ptr::null(), 0);
-        assert_eq!(list.getBinary(c"shared".as_ptr(), &mut data, &mut size), kResultOk);
-        assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(), size as usize), &blob);
+        let (mut voices, mut rate) = (MaybeUninit::<i64>::uninit(), MaybeUninit::<f64>::uninit());
+        assert_eq!(list.getInt(c"voices".as_ptr(), voices.as_mut_ptr()), kResultOk);
+        assert_eq!(voices.assume_init(), 32, "a value set again replaces the one before");
+        assert_eq!(list.getFloat(c"rate".as_ptr(), rate.as_mut_ptr()), kResultOk);
+        assert_eq!(rate.assume_init(), 48000.0);
+        let mut other = MaybeUninit::<i64>::uninit();
+        assert_eq!(list.getInt(c"rate".as_ptr(), other.as_mut_ptr()), kResultFalse, "a float is not read as an int");
+        assert_eq!(list.getInt(c"missing".as_ptr(), other.as_mut_ptr()), kResultFalse);
+        // Room for two units and the nul: the emoji's two units do not fit, and half of it is not
+        // handed over.
+        let mut name = [MaybeUninit::<u16>::uninit(); 3];
+        assert_eq!(list.getString(c"name".as_ptr(), name.as_mut_ptr().cast(), 6), kResultOk);
+        assert_eq!([name[0].assume_init(), name[1].assume_init()], ['A' as u16, 0], "text that does not fit is cut whole, and still ends");
+        let (mut data, mut size) = (MaybeUninit::<*const c_void>::uninit(), MaybeUninit::<u32>::uninit());
+        assert_eq!(list.getBinary(c"shared".as_ptr(), data.as_mut_ptr(), size.as_mut_ptr()), kResultOk);
+        assert_eq!(std::slice::from_raw_parts(data.assume_init().cast::<u8>(), size.assume_init() as usize), &blob);
     }
     // A list on its own, which some plugins ask for; nothing else is made.
     let (made, obj) = make(&IAttributeList::IID);

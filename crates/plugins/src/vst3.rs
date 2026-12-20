@@ -30,7 +30,7 @@ use vst3::Steinberg::Vst::{
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory,
     IPluginFactory2, IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented,
-    kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
+    kOutOfMemory, kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -274,9 +274,11 @@ impl IHostApplicationTrait for Host {
     }
 
     unsafe fn createInstance(&self, cid: *mut TUID, iid: *mut TUID, obj: *mut *mut c_void) -> tresult {
-        // SAFETY: the plugin hands where to put the object.
-        let Some(obj) = (unsafe { obj.as_mut() }) else { return kInvalidArgument };
-        *obj = ptr::null_mut();
+        if obj.is_null() {
+            return kInvalidArgument;
+        }
+        // SAFETY: where the plugin wants the object, which may hold nothing yet: written, not read.
+        unsafe { obj.write(ptr::null_mut()) };
         // The two objects a host makes for a plugin: a message (how a separate controller and its
         // component talk) and an attribute list. The class and the interface asked for are the same.
         // SAFETY: each id, when given, is 16 bytes of the plugin's.
@@ -290,7 +292,8 @@ impl IHostApplicationTrait for Host {
         };
         match made {
             Some(made) => {
-                *obj = made;
+                // SAFETY: as above.
+                unsafe { obj.write(made) };
                 kResultOk
             }
             None => kNotImplemented,
@@ -306,6 +309,10 @@ fn interface_id<I: Interface>() -> TUID {
     }
     id
 }
+
+/// The most bytes a plugin may keep under one id of an attribute list: a larger request is refused
+/// before its bytes are read.
+const MAX_ATTRIBUTE_BYTES: usize = 64 << 20;
 
 /// The text of an attribute's id.
 fn attribute_key(id: *const std::ffi::c_char) -> Option<Vec<u8>> {
@@ -360,9 +367,15 @@ impl IAttributeListTrait for Attributes {
     }
 
     unsafe fn getInt(&self, id: *const std::ffi::c_char, value: *mut int64) -> tresult {
-        // SAFETY: the plugin hands where to put the value.
-        let Some(out) = (unsafe { value.as_mut() }) else { return kInvalidArgument };
-        self.get(id, |v| matches!(v, Attribute::Int(n) if { *out = *n; true }))
+        if value.is_null() {
+            return kInvalidArgument;
+        }
+        self.get(id, |v| {
+            let Attribute::Int(n) = v else { return false };
+            // SAFETY: where the plugin wants the value, which may hold nothing yet: written, not read.
+            unsafe { value.write(*n) };
+            true
+        })
     }
 
     unsafe fn setFloat(&self, id: *const std::ffi::c_char, value: f64) -> tresult {
@@ -370,9 +383,15 @@ impl IAttributeListTrait for Attributes {
     }
 
     unsafe fn getFloat(&self, id: *const std::ffi::c_char, value: *mut f64) -> tresult {
-        // SAFETY: the plugin hands where to put the value.
-        let Some(out) = (unsafe { value.as_mut() }) else { return kInvalidArgument };
-        self.get(id, |v| matches!(v, Attribute::Float(x) if { *out = *x; true }))
+        if value.is_null() {
+            return kInvalidArgument;
+        }
+        self.get(id, |v| {
+            let Attribute::Float(x) = v else { return false };
+            // SAFETY: as in `getInt`.
+            unsafe { value.write(*x) };
+            true
+        })
     }
 
     unsafe fn setString(&self, id: *const std::ffi::c_char, string: *const u16) -> tresult {
@@ -391,7 +410,11 @@ impl IAttributeListTrait for Attributes {
         }
         self.get(id, |v| {
             let Attribute::Text(text) = v else { return false };
-            let n = text.len().min(room - 1);
+            let mut n = text.len().min(room - 1);
+            // Cut text keeps its last character whole: never the first half of a surrogate pair.
+            if n < text.len() && n > 0 && (0xD800..0xDC00).contains(&text[n - 1]) {
+                n -= 1;
+            }
             // SAFETY: `room` units are the plugin's to fill; `n` of them and the nul after fit.
             unsafe {
                 ptr::copy_nonoverlapping(text.as_ptr(), string, n);
@@ -402,25 +425,37 @@ impl IAttributeListTrait for Attributes {
     }
 
     unsafe fn setBinary(&self, id: *const std::ffi::c_char, data: *const c_void, size_in_bytes: u32) -> tresult {
-        let bytes = if size_in_bytes == 0 {
-            Vec::new()
-        } else if data.is_null() {
+        let size = size_in_bytes as usize;
+        if size > MAX_ATTRIBUTE_BYTES {
+            return kOutOfMemory;
+        }
+        if size > 0 && data.is_null() {
             return kInvalidArgument;
-        } else {
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size).is_err() {
+            return kOutOfMemory;
+        }
+        if size > 0 {
             // SAFETY: the plugin's `size_in_bytes` bytes, copied.
-            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size_in_bytes as usize) }.to_vec()
-        };
+            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) });
+        }
         self.set(id, Attribute::Bytes(bytes))
     }
 
     unsafe fn getBinary(&self, id: *const std::ffi::c_char, data: *mut *const c_void, size_in_bytes: *mut u32) -> tresult {
-        // SAFETY: the plugin hands where to put the bytes' place and size.
-        let (Some(data), Some(size)) = (unsafe { data.as_mut() }, unsafe { size_in_bytes.as_mut() }) else { return kInvalidArgument };
+        if data.is_null() || size_in_bytes.is_null() {
+            return kInvalidArgument;
+        }
         // The bytes stay where they are, in the list, until the value is set again or the list goes.
         self.get(id, |v| {
             let Attribute::Bytes(bytes) = v else { return false };
-            *data = bytes.as_ptr().cast();
-            *size = bytes.len().min(u32::MAX as usize) as u32;
+            // SAFETY: where the plugin wants the bytes' place and size, which may hold nothing yet:
+            // written, not read. The list holds no more than `MAX_ATTRIBUTE_BYTES` under an id.
+            unsafe {
+                data.write(bytes.as_ptr().cast());
+                size_in_bytes.write(bytes.len() as u32);
+            }
             true
         })
     }
