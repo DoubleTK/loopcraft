@@ -382,6 +382,17 @@ unsafe extern "C" fn factory(id: *const c_char) -> *const c_void {
 
 static ENTRY: clap_plugin_entry = clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(init), deinit: Some(deinit), get_factory: Some(factory) };
 
+/// An entry that crashes as it starts.
+#[cfg_attr(not(guarded), allow(dead_code))]
+unsafe extern "C" fn crashing_init(_: *const c_char) -> bool {
+    // SAFETY: none: an access violation, as a plugin with a bug makes one, under the guard.
+    unsafe { (16 as *mut u8).write_volatile(1) };
+    true
+}
+#[cfg_attr(not(guarded), allow(dead_code))]
+static CRASHING_ENTRY: clap_plugin_entry =
+    clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(crashing_init), deinit: Some(deinit), get_factory: Some(factory) };
+
 /// The stand-ins as the file `stand.clap`, kept loaded by the returned handle.
 fn library() -> Arc<clap::Library> {
     let lib = unsafe { clap::Library::with_entry(&ENTRY, Path::new("stand.clap"), None) }.unwrap();
@@ -478,6 +489,42 @@ fn a_plugin_that_crashes_is_stopped_and_passes_its_sound_on() {
     assert!(l.iter().chain(&r).all(|x| *x == 0.3), "what it was handed passes through");
     crash.process(&[], &Transport::default(), &mut l, &mut r);
     assert_eq!(l[0], 0.3, "and it is never called again");
+}
+
+#[test]
+#[cfg(guarded)]
+fn a_plugin_file_that_crashes_as_it_starts_is_left_out_and_the_rest_still_load_and_save() {
+    // SAFETY: a stand-in entry, which lives as long as the program.
+    let error = unsafe { clap::Library::with_entry(&CRASHING_ENTRY, Path::new("crashing.clap"), None) }.err().unwrap();
+    assert!(error.contains("crashed as it loaded") && error.contains("access violation"), "{error}");
+    let _lib = library();
+    let mut synth = load("test.synth", &0.25f32.to_le_bytes());
+    let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
+    synth.process(&[Note { at: 0, key: 60, vel: 1.0, touch: Touch::Key }], &Transport::default(), &mut l, &mut r);
+    assert_eq!(l[0], 0.25);
+    assert_eq!(synth.save(), Some(0.25f32.to_le_bytes().to_vec()));
+}
+
+#[test]
+#[cfg(all(guarded, unix))]
+fn a_signal_raised_outside_a_guarded_call_still_ends_the_process_by_it() {
+    use std::os::unix::process::ExitStatusExt;
+    const RAISE: &str = "LOOPCRAFT_TEST_RAISE_OUTSIDE";
+    if std::env::var_os(RAISE).is_some() {
+        // The guard's handlers in place, then a signal with no fault behind it, outside any call.
+        let _ = crate::guard::call(|| ());
+        // SAFETY: a signal to this process, which is meant to end by it.
+        unsafe { libc::raise(libc::SIGILL) };
+        std::process::exit(0);
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::a_signal_raised_outside_a_guarded_call_still_ends_the_process_by_it", "--test-threads=1"])
+        .env(RAISE, "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGILL), "{status:?}");
 }
 
 #[test]

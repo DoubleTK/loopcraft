@@ -70,14 +70,6 @@ unsafe impl Sync for Library {}
 /// The files loaded now, by path: a second copy of one of their plugins shares the file.
 static LIBRARIES: Mutex<Vec<(PathBuf, Weak<Library>)>> = Mutex::new(Vec::new());
 
-/// The text behind a C string the plugin gave; empty for none.
-///
-/// # Safety
-/// `text` is null or a NUL-terminated string that outlives the call.
-unsafe fn text(text: *const c_char) -> String {
-    if text.is_null() { String::new() } else { unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned() }
-}
-
 impl Library {
     /// The plugin file at `path`, loaded now or shared with the copies that loaded it before.
     pub fn open(path: &Path) -> Result<Arc<Library>, String> {
@@ -87,14 +79,17 @@ impl Library {
         if let Some(lib) = open.iter().filter(|(at, _)| at == path).find_map(|(_, lib)| lib.upgrade()) {
             return Ok(lib);
         }
-        // SAFETY: loading a plugin runs its initialisers: that is what loading it means. It runs
-        // under the guard, and `clap_entry` is the table every CLAP file exports by that name.
-        let lib = guard::call(|| unsafe {
-            let module = libloading::Library::new(module_file(path)).map_err(|e| format!("{}: {e}", path.display()))?;
-            let entry = *module.get::<*const clap_plugin_entry>(b"clap_entry\0").map_err(|_| format!("{} is no CLAP plugin", path.display()))?;
-            Library::with_entry(entry, path, Some(module))
-        })
-        .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))??;
+        // Loading a plugin runs its initialisers: that is what loading it means. It runs under the
+        // guard, and each call into the plugin after it is a guarded call of its own (guard.rs).
+        let module = guard::load(&module_file(path))
+            .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))?
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        // SAFETY: `clap_entry` is the table every CLAP file exports by that name; finding it runs
+        // nothing of the plugin's, and the table lives as long as `module` keeps the file loaded.
+        let entry =
+            unsafe { module.get::<*const clap_plugin_entry>(b"clap_entry\0") }.map(|e| *e).map_err(|_| format!("{} is no CLAP plugin", path.display()))?;
+        // SAFETY: as just said.
+        let lib = unsafe { Library::with_entry(entry, path, Some(module)) }?;
         open.push((path.to_path_buf(), Arc::downgrade(&lib)));
         Ok(lib)
     }
@@ -104,39 +99,87 @@ impl Library {
     /// # Safety
     /// `entry` is null or a `clap_plugin_entry` that outlives `module` (for `None`, the program).
     pub unsafe fn with_entry(entry: *const clap_plugin_entry, path: &Path, module: Option<libloading::Library>) -> Result<Arc<Library>, String> {
+        match unsafe { Library::start(entry, path) } {
+            Ok(Ok((factory, plugins))) => {
+                Ok(Arc::new(Library { entry, factory, path: path.to_path_buf(), plugins, _module: module, crashed: AtomicU32::new(0) }))
+            }
+            Ok(Err(why)) => Err(why),
+            Err(code) => {
+                // A file whose code crashed stays loaded, as the crash left it.
+                std::mem::forget(module);
+                Err(format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))
+            }
+        }
+    }
+
+    /// Starts `entry` and lists the plugins its factory offers. Each call into the plugin is a
+    /// guarded call of its own that borrows what it needs and hands back plain values; the strings
+    /// and the list are made outside them (guard.rs). The crash code if it crashed.
+    ///
+    /// # Safety
+    /// As [`Library::with_entry`].
+    unsafe fn start(entry: *const clap_plugin_entry, path: &Path) -> Result<Result<(*const clap_plugin_factory, Vec<Descriptor>), String>, u32> {
         // SAFETY: the caller vouches for `entry`; what it points to is the plugin's to keep valid.
         unsafe {
-            if entry.is_null() || !clap_version_is_compatible((*entry).clap_version) {
-                return Err(format!("{} is for another version of CLAP", path.display()));
+            if entry.is_null() || !clap_version_is_compatible(guard::call(|| (*entry).clap_version)?) {
+                return Ok(Err(format!("{} is for another version of CLAP", path.display())));
             }
             let at = CString::new(path.to_string_lossy().as_bytes()).unwrap_or_default();
-            if !(*entry).init.is_some_and(|init| init(at.as_ptr())) {
-                return Err(format!("{} would not start", path.display()));
+            if !guard::call(|| (*entry).init.is_some_and(|init| init(at.as_ptr())))? {
+                return Ok(Err(format!("{} would not start", path.display())));
             }
-            let factory = (*entry).get_factory.map_or(ptr::null(), |get| get(CLAP_PLUGIN_FACTORY_ID.as_ptr())).cast::<clap_plugin_factory>();
+            let factory = guard::call(|| (*entry).get_factory.map_or(ptr::null(), |get| get(CLAP_PLUGIN_FACTORY_ID.as_ptr())))?.cast::<clap_plugin_factory>();
             if factory.is_null() {
-                (*entry).deinit.inspect(|deinit| deinit());
-                return Err(format!("{} offers no plugins", path.display()));
+                guard::call(|| (*entry).deinit.inspect(|deinit| deinit()))?;
+                return Ok(Err(format!("{} offers no plugins", path.display())));
             }
-            let count = (*factory).get_plugin_count.map_or(0, |count| count(factory)).min(1024);
+            let count = guard::call(|| (*factory).get_plugin_count.map_or(0, |count| count(factory)))?.min(1024);
             let mut plugins = Vec::new();
             for i in 0..count {
-                let Some(d) = (*factory).get_plugin_descriptor.map(|get| get(factory, i)).filter(|d| !d.is_null()) else { continue };
+                let d = guard::call(|| (*factory).get_plugin_descriptor.map_or(ptr::null(), |get| get(factory, i)))?;
+                if d.is_null() {
+                    continue;
+                }
+                let (id, name, vendor, mut at) = guard::call(|| ((*d).id, (*d).name, (*d).vendor, (*d).features))?;
                 let mut features = Vec::new();
-                let mut at = (*d).features;
-                while !at.is_null() && !(*at).is_null() && features.len() < 64 {
-                    features.push(text(*at));
+                while !at.is_null() && features.len() < 64 {
+                    let feature = guard::call(|| *at)?;
+                    if feature.is_null() {
+                        break;
+                    }
+                    features.push(guarded_text(feature)?);
                     at = at.add(1);
                 }
-                let id = text((*d).id);
+                let id = guarded_text(id)?;
                 if id.is_empty() {
                     continue;
                 }
-                plugins.push(Descriptor { id, name: text((*d).name), vendor: text((*d).vendor), instrument: features.iter().any(|f| f == "instrument") });
+                let instrument = features.iter().any(|f| f == "instrument");
+                plugins.push(Descriptor { id, name: guarded_text(name)?, vendor: guarded_text(vendor)?, instrument });
             }
-            Ok(Arc::new(Library { entry, factory, path: path.to_path_buf(), plugins, _module: module, crashed: AtomicU32::new(0) }))
+            Ok(Ok((factory, plugins)))
         }
     }
+}
+
+/// The plugin's C text at `text`, read under the guard a byte at a time into a buffer of ours (at
+/// most 1 KiB of it), then made a `String` outside the guarded call; the crash code if reading it
+/// crashed.
+///
+/// # Safety
+/// `text` is null or the plugin's own nul-ended text.
+unsafe fn guarded_text(text: *const c_char) -> Result<String, u32> {
+    let mut bytes = [0_u8; 1024];
+    // SAFETY: the plugin's text, read up to its nul or the buffer's end.
+    let len = guard::call(|| unsafe {
+        let mut len = 0;
+        while !text.is_null() && len < bytes.len() && *text.add(len) != 0 {
+            bytes[len] = *text.add(len) as u8;
+            len += 1;
+        }
+        len
+    })?;
+    Ok(String::from_utf8_lossy(&bytes[..len]).into_owned())
 }
 
 impl Drop for Library {
@@ -531,37 +574,40 @@ impl Instance {
 
     /// Its parameters, those it hides left out, in order of id; an error if it crashed telling them. Main thread.
     fn read_params(&self, ext: *const clap_plugin_params) -> Result<Vec<(Param, usize)>, String> {
-        // SAFETY: the plugin's own extension, asked as CLAP says; `info` is plain data it fills.
-        let mut params = self.call(|plugin| unsafe {
-            let Some((count, get)) = ext.as_ref().and_then(|ext| ext.count.zip(ext.get_info)) else { return Vec::new() };
-            (0..count(plugin).min(MOST_PARAMS))
-                .filter_map(|i| {
-                    let mut info: clap_param_info = std::mem::zeroed();
-                    if !get(plugin, i, &mut info) || info.flags & CLAP_PARAM_IS_HIDDEN != 0 {
-                        return None;
-                    }
-                    let name: Vec<u8> = info.name.iter().take_while(|c| **c != 0).map(|c| u8::from_ne_bytes(c.to_ne_bytes())).collect();
-                    let (min, max) = (info.min_value, info.max_value);
-                    if !(min.is_finite() && max.is_finite() && min <= max) {
-                        return None;
-                    }
-                    let default = if info.default_value.is_finite() { info.default_value.clamp(min, max) } else { min };
-                    let param = Param {
-                        id: info.id,
-                        name: String::from_utf8_lossy(&name).into_owned(),
-                        min,
-                        max,
-                        default,
-                        // CLAP's values are its units: a change's 0..1 is laid evenly across them ([`plain`]).
-                        normal_default: if max > min { (default - min) / (max - min) } else { 0.0 },
-                        // A stepped parameter takes whole values (CLAP), one a step.
-                        steps: if info.flags & CLAP_PARAM_IS_STEPPED != 0 { (max - min).round().clamp(1.0, f64::from(u32::MAX)) as u32 } else { 0 },
-                        automatable: info.flags & CLAP_PARAM_IS_AUTOMATABLE != 0 && info.flags & CLAP_PARAM_IS_READONLY == 0,
-                    };
-                    Some((param, info.cookie as usize))
-                })
-                .collect::<Vec<_>>()
-        })?;
+        // Each answer is a guarded call of its own, handing back plain values; the list and the
+        // names are made outside them (guard.rs).
+        // SAFETY: the plugin's own extension, asked as CLAP says.
+        let Some((count, get)) = (unsafe { ext.as_ref() }).and_then(|ext| ext.count.zip(ext.get_info)) else { return Ok(Vec::new()) };
+        // SAFETY: as above.
+        let count = self.call(|plugin| unsafe { count(plugin) })?.min(MOST_PARAMS);
+        let mut params = Vec::new();
+        for i in 0..count {
+            // SAFETY: plain data the plugin fills; read once the call returned.
+            let mut info: clap_param_info = unsafe { std::mem::zeroed() };
+            // SAFETY: as above, into `info`.
+            if !self.call(|plugin| unsafe { get(plugin, i, &mut info) })? || info.flags & CLAP_PARAM_IS_HIDDEN != 0 {
+                continue;
+            }
+            let name: Vec<u8> = info.name.iter().take_while(|c| **c != 0).map(|c| u8::from_ne_bytes(c.to_ne_bytes())).collect();
+            let (min, max) = (info.min_value, info.max_value);
+            if !(min.is_finite() && max.is_finite() && min <= max) {
+                continue;
+            }
+            let default = if info.default_value.is_finite() { info.default_value.clamp(min, max) } else { min };
+            let param = Param {
+                id: info.id,
+                name: String::from_utf8_lossy(&name).into_owned(),
+                min,
+                max,
+                default,
+                // CLAP's values are its units: a change's 0..1 is laid evenly across them ([`plain`]).
+                normal_default: if max > min { (default - min) / (max - min) } else { 0.0 },
+                // A stepped parameter takes whole values (CLAP), one a step.
+                steps: if info.flags & CLAP_PARAM_IS_STEPPED != 0 { (max - min).round().clamp(1.0, f64::from(u32::MAX)) as u32 } else { 0 },
+                automatable: info.flags & CLAP_PARAM_IS_AUTOMATABLE != 0 && info.flags & CLAP_PARAM_IS_READONLY == 0,
+            };
+            params.push((param, info.cookie as usize));
+        }
         params.sort_by_key(|(p, _)| p.id);
         params.dedup_by_key(|(p, _)| p.id);
         Ok(params)

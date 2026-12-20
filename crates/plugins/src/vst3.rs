@@ -119,77 +119,108 @@ impl Module {
             return Ok(module);
         }
         let file = binary(path)?;
-        // SAFETY: loading a plugin runs its initialisers and its entry functions, by the names
-        // every VST3 binary exports them under; all of it under the guard.
-        let module = guard::call(|| unsafe {
-            let library = libloading::Library::new(&file).map_err(|e| format!("{}: {e}", path.display()))?;
-            if cfg!(windows) {
-                if let Ok(init) = library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
-                    init();
-                }
-            } else if let Ok(entry) = library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0")
-                && !entry(ptr::null_mut())
-            {
-                return Err(format!("{} would not start", path.display()));
+        let crashed = |code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code));
+        // Each call into the bundle's code is a guarded call of its own, which borrows what it needs
+        // and hands back plain values (guard.rs). A bundle that crashed stays loaded.
+        let library = guard::load(&file).map_err(crashed)?.map_err(|e| format!("{}: {e}", path.display()))?;
+        let fail = |library: libloading::Library, code| {
+            std::mem::forget(library);
+            crashed(code)
+        };
+        // SAFETY: the entry and factory functions every VST3 binary exports, by the names of this
+        // system. Finding them runs nothing of the bundle's; the pointers are used while `library`
+        // keeps it loaded.
+        let (init, entry, get) = unsafe {
+            (
+                library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0").ok().map(|f| *f).filter(|_| cfg!(windows)),
+                library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0").ok().map(|f| *f).filter(|_| !cfg!(windows)),
+                library.get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0").ok().map(|f| *f),
+            )
+        };
+        // SAFETY: the bundle's own entry function.
+        let started = guard::call(|| unsafe {
+            if let Some(init) = init {
+                init();
             }
-            let get = library
-                .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
-                .map_err(|_| format!("{} is no VST3 plugin", path.display()))?;
-            let factory = ComPtr::from_raw(get()).ok_or_else(|| format!("{} offers no plugins", path.display()))?;
-            Module::with_factory(factory, path, Some(library))
-        })
-        .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))??;
+            entry.is_none_or(|entry| entry(ptr::null_mut()))
+        });
+        match started {
+            Err(code) => return Err(fail(library, code)),
+            Ok(false) => return Err(format!("{} would not start", path.display())),
+            Ok(true) => {}
+        }
+        let Some(get) = get else { return Err(format!("{} is no VST3 plugin", path.display())) };
+        // SAFETY: the factory function, handing back a raw reference; `ComPtr` takes it after.
+        let factory = match guard::call(|| unsafe { get() }) {
+            Err(code) => return Err(fail(library, code)),
+            // SAFETY: a new reference to the bundle's factory, when there is one.
+            Ok(raw) => unsafe { ComPtr::from_raw(raw) }.ok_or_else(|| format!("{} offers no plugins", path.display()))?,
+        };
+        let module = Module::with_factory(factory, path, Some(library))?;
         open.push((path.to_path_buf(), Arc::downgrade(&module)));
         Ok(module)
     }
 
     /// The audio classes `factory` offers, as the bundle at `path`.
     pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<libloading::Library>) -> Result<Arc<Module>, String> {
-        let second = factory.cast::<IPluginFactory2>();
-        // SAFETY: the factory's own listing, with plain structs it fills.
-        let plugins = unsafe {
-            let count = factory.countClasses().clamp(0, 1024);
-            (0..count)
-                .filter_map(|i| {
-                    let (category, cid, name, vendor, sub) = match &second {
-                        Some(second) => {
-                            let mut info: PClassInfo2 = std::mem::zeroed();
-                            if second.getClassInfo2(i, &mut info) != kResultOk {
-                                return None;
-                            }
-                            (field(&info.category), info.cid, field(&info.name), field(&info.vendor), field(&info.subCategories))
-                        }
-                        None => {
-                            let mut info: PClassInfo = std::mem::zeroed();
-                            if factory.getClassInfo(i, &mut info) != kResultOk {
-                                return None;
-                            }
-                            (field(&info.category), info.cid, field(&info.name), String::new(), String::new())
-                        }
-                    };
-                    (category == "Audio Module Class").then(|| Descriptor {
-                        id: hex(&cid),
-                        name,
-                        vendor,
-                        instrument: sub.split('|').any(|s| s == "Instrument"),
-                    })
-                })
-                .collect()
-        };
-        Ok(Arc::new(Module { factory, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        let mut second = None;
+        match Module::classes(&factory, &mut second) {
+            Ok(plugins) => Ok(Arc::new(Module { factory, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) })),
+            Err(code) => {
+                // What the crashed bundle made is not let go, and it stays loaded.
+                std::mem::forget((factory, second, library));
+                Err(format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))
+            }
+        }
     }
 
-    /// An object of class `cid` from the factory, as interface `I`.
-    fn create<I: Interface>(&self, cid: &TUID) -> Option<ComPtr<I>> {
+    /// The audio classes `factory` offers, each answer a guarded call of its own (guard.rs); the
+    /// crash code if it crashed. `second` holds the factory's second interface, when it has one.
+    fn classes(factory: &ComPtr<IPluginFactory>, second: &mut Option<ComPtr<IPluginFactory2>>) -> Result<Vec<Descriptor>, u32> {
+        *second = guard::call(|| factory.cast::<IPluginFactory2>())?;
+        let second = second.as_ref();
+        // SAFETY: the factory's own count.
+        let count = guard::call(|| unsafe { factory.countClasses() })?.clamp(0, 1024);
+        let mut plugins = Vec::new();
+        for i in 0..count {
+            let (category, cid, name, vendor, sub) = match second {
+                Some(second) => {
+                    // SAFETY: a plain struct the factory fills; it is read once the call returned.
+                    let mut info: PClassInfo2 = unsafe { std::mem::zeroed() };
+                    // SAFETY: the factory's own answer, into `info`.
+                    if guard::call(|| unsafe { second.getClassInfo2(i, &mut info) })? != kResultOk {
+                        continue;
+                    }
+                    (field(&info.category), info.cid, field(&info.name), field(&info.vendor), field(&info.subCategories))
+                }
+                None => {
+                    // SAFETY: as above.
+                    let mut info: PClassInfo = unsafe { std::mem::zeroed() };
+                    // SAFETY: as above.
+                    if guard::call(|| unsafe { factory.getClassInfo(i, &mut info) })? != kResultOk {
+                        continue;
+                    }
+                    (field(&info.category), info.cid, field(&info.name), String::new(), String::new())
+                }
+            };
+            if category == "Audio Module Class" {
+                plugins.push(Descriptor { id: hex(&cid), name, vendor, instrument: sub.split('|').any(|s| s == "Instrument") });
+            }
+        }
+        Ok(plugins)
+    }
+
+    /// An object of class `cid` from the factory, as interface `I`; the crash code if it crashed.
+    fn create<I: Interface>(&self, cid: &TUID) -> Result<Option<ComPtr<I>>, u32> {
         let mut object: *mut c_void = ptr::null_mut();
         let factory = &self.factory;
         // SAFETY: the factory makes the object; `ComPtr` takes the reference it hands back.
-        let made = guard::call(|| unsafe { factory.createInstance(cid.as_ptr(), I::IID.as_ptr().cast(), &mut object) }).ok()?;
+        let made = guard::call(|| unsafe { factory.createInstance(cid.as_ptr(), I::IID.as_ptr().cast(), &mut object) })?;
         if made != kResultOk {
-            return None;
+            return Ok(None);
         }
         // SAFETY: a new reference to an object of interface `I`, as asked.
-        unsafe { ComPtr::from_raw(object.cast::<I>()) }
+        Ok(unsafe { ComPtr::from_raw(object.cast::<I>()) })
     }
 }
 
@@ -202,13 +233,11 @@ impl Drop for Module {
             return;
         }
         // The factory goes first, then the bundle is told it is let go.
-        // SAFETY: the bundle's own exit function, by the name every VST3 binary exports it under.
-        let ended = guard::call(|| unsafe {
-            let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
-            if let Ok(exit) = library.get::<unsafe extern "system" fn() -> bool>(name) {
-                exit();
-            }
-        });
+        let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
+        // SAFETY: the exit function every VST3 binary exports by that name; finding it runs nothing.
+        let exit = unsafe { library.get::<unsafe extern "system" fn() -> bool>(name) }.ok().map(|f| *f);
+        // SAFETY: the bundle's own exit function, found above.
+        let ended = guard::call(|| unsafe { exit.map(|exit| exit()) });
         if ended.is_err() {
             std::mem::forget(library);
         }
@@ -856,28 +885,55 @@ impl Instance {
         let edits: Edits = Arc::default();
         let handler = ComWrapper::new(Handler { edits: edits.clone() });
         let context = host.as_com_ref::<IHostApplication>().map_or(ptr::null_mut(), |h| h.as_ptr().cast::<FUnknown>());
-        let component = module.create::<IComponent>(&cid).ok_or_else(|| format!("{} has no plugin {name}", module.path.display()))?;
         let stopped = |code| {
             module.crashed.store(code, Ordering::Release);
             format!("{name} crashed as it started: {}", guard::describe(code))
         };
+        let component = module.create::<IComponent>(&cid).map_err(stopped)?.ok_or_else(|| format!("{} has no plugin {name}", module.path.display()))?;
+        // Every call into it is guarded, its interfaces asked for too. Once it crashed, nothing it
+        // made is let go: that would call its code again, outside the guard.
+        macro_rules! crashed {
+            ($code:expr, $($made:expr),+) => {{
+                std::mem::forget(($($made,)+));
+                return Err(stopped($code));
+            }};
+        }
         // SAFETY: a component the factory made, started as VST3 says, with our host as its context.
-        let started = guard::call(|| unsafe { component.initialize(context) }).map_err(stopped)?;
+        let started = match guard::call(|| unsafe { component.initialize(context) }) {
+            Ok(started) => started,
+            Err(code) => crashed!(code, component),
+        };
         if started != kResultOk {
             return Err(format!("{name} would not start"));
         }
-        let processor = component.cast::<IAudioProcessor>().ok_or_else(|| format!("{name} processes no audio"))?;
+        let processor = match guard::call(|| component.cast::<IAudioProcessor>()) {
+            Ok(processor) => processor,
+            Err(code) => crashed!(code, component),
+        };
+        let Some(processor) = processor else { return Err(format!("{name} processes no audio")) };
         // Its controller: a class of its own, or the component itself.
         let mut controller_cid: TUID = [0; 16];
         // SAFETY: the component's own answer, into a plain id.
-        let named = guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }).map_err(stopped)? == kResultOk;
-        let (controller, separate) = match named.then(|| module.create::<IEditController>(&controller_cid)).flatten() {
+        let named = match guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }) {
+            Ok(named) => named == kResultOk,
+            Err(code) => crashed!(code, processor, component),
+        };
+        let own = match named.then(|| module.create::<IEditController>(&controller_cid)).transpose() {
+            Ok(own) => own.flatten(),
+            Err(code) => crashed!(code, processor, component),
+        };
+        let (controller, separate) = match own {
             Some(controller) => {
                 // SAFETY: as for the component.
-                let ok = guard::call(|| unsafe { controller.initialize(context) }).map_err(stopped)? == kResultOk;
-                (ok.then_some(controller), true)
+                match guard::call(|| unsafe { controller.initialize(context) }) {
+                    Ok(ok) => ((ok == kResultOk).then_some(controller), true),
+                    Err(code) => crashed!(code, controller, processor, component),
+                }
             }
-            None => (component.cast::<IEditController>(), false),
+            None => match guard::call(|| component.cast::<IEditController>()) {
+                Ok(controller) => (controller, false),
+                Err(code) => crashed!(code, processor, component),
+            },
         };
         let mut made = Instance {
             module: module.clone(),
@@ -900,28 +956,38 @@ impl Instance {
             params: Vec::new(),
             values: Vec::new(),
         };
-        made.connect();
-        if let Some(controller) = made.controller.clone() {
-            let handler = made._handler.as_com_ref::<IComponentHandler>().map_or(ptr::null_mut(), |h| h.as_ptr());
-            // SAFETY: the controller is told where its edits go.
-            made.call(|| unsafe { controller.setComponentHandler(handler) })?;
-        }
-        if !state.is_empty() && !made.load(state) {
-            log::warn!("{} did not take its saved state: it starts from its defaults", made.name);
-        } else if state.is_empty() {
-            made.sync_controller();
-        }
-        made.set_up(rate, max_block, instrument)?;
-        match made.read_params() {
-            Ok(params) => (made.params, made.values) = params.into_iter().unzip(),
-            Err(error) => {
-                // It crashed: letting go of what it holds would call its code again, outside the
-                // guard. It is left as it is, its bundle loaded, as a crashed copy is.
+        match made.finish(state, rate, max_block, instrument) {
+            Ok(()) => Ok(made),
+            // It crashed: letting go of what it holds would call its code again, outside the guard.
+            // It is left as it is, its bundle loaded, as a crashed copy is.
+            Err(error) if made.crash().is_some() => {
                 std::mem::forget(made);
-                return Err(error);
+                Err(error)
             }
+            Err(error) => Err(error),
         }
-        Ok(made)
+    }
+
+    /// The rest of setting up a new copy: connected, told where its edits go, in its state, set up
+    /// to play, and its parameters read.
+    fn finish(&mut self, state: &[u8], rate: f32, max_block: usize, instrument: bool) -> Result<(), String> {
+        self.connect()?;
+        if let Some(controller) = self.controller.clone() {
+            let handler = self._handler.as_com_ref::<IComponentHandler>().map_or(ptr::null_mut(), |h| h.as_ptr());
+            // SAFETY: the controller is told where its edits go.
+            self.call(|| unsafe { controller.setComponentHandler(handler) })?;
+        }
+        if !state.is_empty() && !self.load(state) {
+            log::warn!("{} did not take its saved state: it starts from its defaults", self.name);
+        } else if state.is_empty() {
+            self.sync_controller();
+        }
+        if let Some(code) = self.crash() {
+            return Err(format!("{} was stopped after {}", self.name, guard::describe(code)));
+        }
+        self.set_up(rate, max_block, instrument)?;
+        (self.params, self.values) = self.read_params()?.into_iter().unzip();
+        Ok(())
     }
 
     /// Its parameters, as its controller describes them: those it hides left out, in order of
@@ -930,35 +996,38 @@ impl Instance {
     fn read_params(&self) -> Result<Vec<(Param, ParamValue)>, String> {
         use ParameterInfo_::ParameterFlags_ as flag;
         let Some(controller) = self.controller.as_ref() else { return Ok(Vec::new()) };
-        // SAFETY: the controller's own answers, into plain structs it fills.
-        let mut params = self.call(|| unsafe {
-            (0..controller.getParameterCount().clamp(0, MOST_PARAMS))
-                .filter_map(|i| {
-                    let mut info: ParameterInfo = std::mem::zeroed();
-                    if controller.getParameterInfo(i, &mut info) != kResultOk || info.flags & flag::kIsHidden != 0 {
-                        return None;
-                    }
-                    let title: Vec<u16> = info.title.iter().take_while(|c| **c != 0).map(|c| u16::from_ne_bytes(c.to_ne_bytes())).collect();
-                    let plain = |normal: f64| controller.normalizedParamToPlain(info.id, normal.clamp(0.0, 1.0));
-                    let (min, max) = (plain(0.0), plain(1.0));
-                    let (min, max) = if min.is_finite() && max.is_finite() { (min.min(max), max.max(min)) } else { (0.0, 1.0) };
-                    let default = plain(info.defaultNormalizedValue);
-                    let now = controller.getParamNormalized(info.id);
-                    let param = Param {
-                        id: info.id,
-                        name: String::from_utf16_lossy(&title),
-                        min,
-                        max,
-                        default: if default.is_finite() { default.clamp(min, max) } else { min },
-                        // What the processor is handed is the controller's own 0..1, however it maps to the units.
-                        normal_default: if info.defaultNormalizedValue.is_finite() { info.defaultNormalizedValue.clamp(0.0, 1.0) } else { 0.0 },
-                        steps: u32::try_from(info.stepCount).unwrap_or(0),
-                        automatable: info.flags & flag::kCanAutomate != 0 && info.flags & flag::kIsReadOnly == 0,
-                    };
-                    Some((param, if now.is_finite() { now.clamp(0.0, 1.0) } else { 0.0 }))
-                })
-                .collect::<Vec<_>>()
-        })?;
+        // Each answer is a guarded call of its own, handing back plain values; the list and the
+        // names are made outside them (guard.rs).
+        // SAFETY: the controller's own count.
+        let count = self.call(|| unsafe { controller.getParameterCount() })?.clamp(0, MOST_PARAMS);
+        let mut params = Vec::new();
+        for i in 0..count {
+            // SAFETY: a plain struct the controller fills; read once the call returned.
+            let mut info: ParameterInfo = unsafe { std::mem::zeroed() };
+            // SAFETY: the controller's own answers, into `info` and plain numbers.
+            let answered = self.call(|| unsafe {
+                if controller.getParameterInfo(i, &mut info) != kResultOk || info.flags & flag::kIsHidden != 0 {
+                    return None;
+                }
+                let plain = |normal: f64| controller.normalizedParamToPlain(info.id, normal.clamp(0.0, 1.0));
+                Some((plain(0.0), plain(1.0), plain(info.defaultNormalizedValue), controller.getParamNormalized(info.id)))
+            })?;
+            let Some((min, max, default, now)) = answered else { continue };
+            let title: Vec<u16> = info.title.iter().take_while(|c| **c != 0).map(|c| u16::from_ne_bytes(c.to_ne_bytes())).collect();
+            let (min, max) = if min.is_finite() && max.is_finite() { (min.min(max), max.max(min)) } else { (0.0, 1.0) };
+            let param = Param {
+                id: info.id,
+                name: String::from_utf16_lossy(&title),
+                min,
+                max,
+                default: if default.is_finite() { default.clamp(min, max) } else { min },
+                // What the processor is handed is the controller's own 0..1, however it maps to the units.
+                normal_default: if info.defaultNormalizedValue.is_finite() { info.defaultNormalizedValue.clamp(0.0, 1.0) } else { 0.0 },
+                steps: u32::try_from(info.stepCount).unwrap_or(0),
+                automatable: info.flags & flag::kCanAutomate != 0 && info.flags & flag::kIsReadOnly == 0,
+            };
+            params.push((param, if now.is_finite() { now.clamp(0.0, 1.0) } else { 0.0 }));
+        }
         params.sort_by_key(|(p, _)| p.id);
         params.dedup_by_key(|(p, _)| p.id);
         Ok(params)
@@ -982,13 +1051,27 @@ impl Instance {
     }
 
     /// Connects a separate controller to its component, both ways.
-    fn connect(&mut self) {
-        let Some(controller) = self.controller.as_ref().filter(|_| self.separate) else { return };
-        let (Some(a), Some(b)) = (self.component.cast::<IConnectionPoint>(), controller.cast::<IConnectionPoint>()) else { return };
+    fn connect(&mut self) -> Result<(), String> {
+        let Some(controller) = self.controller.as_ref().filter(|_| self.separate) else { return Ok(()) };
+        let component = &self.component;
+        let a = self.call(|| component.cast::<IConnectionPoint>())?;
+        let b = match self.call(|| controller.cast::<IConnectionPoint>()) {
+            Ok(b) => b,
+            Err(error) => {
+                std::mem::forget(a);
+                return Err(error);
+            }
+        };
+        let (Some(a), Some(b)) = (a, b) else { return Ok(()) };
         // SAFETY: the two ends of the plugin's own connection, connected as VST3 says.
-        if self.call(|| unsafe { (a.connect(b.as_ptr()), b.connect(a.as_ptr())) }).is_ok() {
-            self.connected = Some((a, b));
+        match self.call(|| unsafe { (a.connect(b.as_ptr()), b.connect(a.as_ptr())) }) {
+            Ok(_) => self.connected = Some((a, b)),
+            Err(error) => {
+                std::mem::forget((a, b));
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     /// Hands a separate controller the component's state, so that the two agree.
@@ -1009,43 +1092,48 @@ impl Instance {
     /// Picks its buses (stereo where it can be), starts the ones played and makes it active at `rate`. Main thread.
     fn set_up(&mut self, rate: f32, max_block: usize, instrument: bool) -> Result<(), String> {
         let (component, processor) = (self.component.clone(), self.processor.clone());
-        let buses = |kind: i32, direction: i32| {
-            // SAFETY: the component's own answers, into plain structs.
-            unsafe {
-                let count = component.getBusCount(kind, direction).clamp(0, 16);
-                (0..count)
-                    .map(|i| {
+        // Each answer is a guarded call of its own; the lists are made outside them (guard.rs).
+        let buses = |kind: i32, direction: i32| -> Result<Vec<i32>, String> {
+            // SAFETY: the component's own count.
+            let count = self.call(|| unsafe { component.getBusCount(kind, direction) })?.clamp(0, 16);
+            (0..count)
+                .map(|i| {
+                    // SAFETY: the component's own answer, into a plain struct, read before the call returns.
+                    self.call(|| unsafe {
                         let mut info: BusInfo = std::mem::zeroed();
                         if component.getBusInfo(kind, direction, i, &mut info) == kResultOk { info.channelCount.clamp(0, 64) } else { 0 }
                     })
-                    .collect::<Vec<i32>>()
-            }
+                })
+                .collect()
         };
         #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
         let (audio, events) = (MediaTypes_::kAudio as i32, MediaTypes_::kEvent as i32);
         #[allow(clippy::unnecessary_cast)]
         let (input, output) = (BusDirections_::kInput as i32, BusDirections_::kOutput as i32);
-        let (mut ins, mut outs) = self.call(|| (buses(audio, input), buses(audio, output)))?;
+        let (mut ins, mut outs) = (buses(audio, input)?, buses(audio, output)?);
         // Stereo on the buses played, as each bus has it elsewhere.
-        let arrangement = |direction: i32, count: usize| -> Vec<SpeakerArrangement> {
+        let arrangement = |direction: i32, count: usize| -> Result<Vec<SpeakerArrangement>, String> {
             (0..count)
                 .map(|i| {
-                    let mut kept: SpeakerArrangement = 0;
                     // SAFETY: the processor's own answer, into a plain number.
-                    unsafe { processor.getBusArrangement(direction, i as i32, &mut kept) };
-                    if i == 0 { SpeakerArr::kStereo } else { kept }
+                    let kept = self.call(|| unsafe {
+                        let mut kept: SpeakerArrangement = 0;
+                        processor.getBusArrangement(direction, i as i32, &mut kept);
+                        kept
+                    })?;
+                    Ok(if i == 0 { SpeakerArr::kStereo } else { kept })
                 })
                 .collect()
         };
-        let (mut want_in, mut want_out) = (arrangement(input, ins.len()), arrangement(output, outs.len()));
+        let (mut want_in, mut want_out) = (arrangement(input, ins.len())?, arrangement(output, outs.len())?);
         // SAFETY: arrangements for every bus there is, as VST3 asks.
         let arranged =
             self.call(|| unsafe { processor.setBusArrangements(want_in.as_mut_ptr(), want_in.len() as i32, want_out.as_mut_ptr(), want_out.len() as i32) })?;
         if arranged != kResultOk {
             log::info!("{} kept its own bus layout", self.name);
         }
-        (ins, outs) = self.call(|| (buses(audio, input), buses(audio, output)))?;
-        let has_events = self.call(|| !buses(events, input).is_empty())?;
+        (ins, outs) = (buses(audio, input)?, buses(audio, output)?);
+        let has_events = !buses(events, input)?.is_empty();
         // SAFETY: the buses played are switched on, the rest left off; then the setup and activation, as VST3 orders them.
         let active = self.call(|| unsafe {
             if !ins.is_empty() && !instrument {

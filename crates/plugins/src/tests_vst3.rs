@@ -35,6 +35,16 @@ const CONTROLLER: TUID = [7; 16];
 /// listed: it is made by its id.
 const BROKEN_PARAMS: TUID = [11; 16];
 const CRASHING_CONTROLLER: TUID = [12; 16];
+/// Effects that crash as they start, and as their buses are arranged. Not listed either.
+const BROKEN_START: TUID = [13; 16];
+const BROKEN_BUSES: TUID = [14; 16];
+
+/// Where a stand-in crashes, if it does.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Start,
+    Buses,
+}
 
 thread_local! {
     /// The process context the last block played on this thread was handed, `None` for none.
@@ -51,6 +61,7 @@ struct Stand {
     noted: bool,
     /// The controller class it names, when not the synth's.
     controller: Option<TUID>,
+    fault: Option<Fault>,
 }
 
 impl Stand {
@@ -59,7 +70,7 @@ impl Stand {
     }
 
     fn naming(instrument: bool, noted: bool, controller: Option<TUID>) -> Stand {
-        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller }
+        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller, fault: None }
     }
 }
 
@@ -67,6 +78,15 @@ impl Stand {
 /// guard, after it crashed.
 #[cfg_attr(not(guarded), allow(dead_code))]
 static BROKEN_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many stand-ins that crashed as they started or as their buses were arranged were let go.
+#[cfg_attr(not(guarded), allow(dead_code))]
+static FAULTED_RELEASED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// An access violation, as a plugin with a bug makes one.
+fn fault() {
+    // SAFETY: none: it faults, as it is meant to, under the guard.
+    unsafe { (16 as *mut u8).write_volatile(1) };
+}
 
 impl Drop for Stand {
     fn drop(&mut self) {
@@ -75,6 +95,9 @@ impl Drop for Stand {
         }
         if self.controller == Some(CRASHING_CONTROLLER) {
             BROKEN_RELEASED.store(true, Ordering::SeqCst);
+        }
+        if self.fault.is_some() {
+            FAULTED_RELEASED.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -85,6 +108,9 @@ impl Class for Stand {
 
 impl IPluginBaseTrait for Stand {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        if self.fault == Some(Fault::Start) {
+            fault();
+        }
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
@@ -157,6 +183,9 @@ impl IAudioProcessorTrait for Stand {
         kResultOk
     }
     unsafe fn getBusArrangement(&self, _dir: BusDirection, _index: int32, arr: *mut SpeakerArrangement) -> tresult {
+        if self.fault == Some(Fault::Buses) {
+            fault();
+        }
         if let Some(arr) = unsafe { arr.as_mut() } {
             *arr = SpeakerArr::kStereo;
         }
@@ -527,9 +556,17 @@ impl IPluginFactoryTrait for Factory {
             w if w == SYNTH.map(byte) => (true, Some(CONTROLLER)),
             w if w == HALF.map(byte) => (false, None),
             w if w == BROKEN_PARAMS.map(byte) => (false, Some(CRASHING_CONTROLLER)),
+            w if w == BROKEN_START.map(byte) || w == BROKEN_BUSES.map(byte) => (false, None),
             _ => return kInvalidArgument,
         };
-        let stand = ComWrapper::new(Stand::naming(instrument, false, controller));
+        let fault = match wanted {
+            w if w == BROKEN_START.map(byte) => Some(Fault::Start),
+            w if w == BROKEN_BUSES.map(byte) => Some(Fault::Buses),
+            _ => None,
+        };
+        let mut stand = Stand::naming(instrument, false, controller);
+        stand.fault = fault;
+        let stand = ComWrapper::new(stand);
         let made: Option<*mut c_void> = if iid == IComponent::IID {
             stand.to_com_ptr::<IComponent>().map(|p| p.into_raw().cast())
         } else if iid == IPluginBase::IID {
@@ -752,4 +789,22 @@ fn a_plugin_whose_controller_crashes_telling_its_parameters_does_not_load() {
     assert!(error.contains("was stopped after"), "{error}");
     // The crashed copy is left as it is: nothing lets go of what it holds outside the guard.
     assert!(!BROKEN_RELEASED.load(Ordering::SeqCst));
+}
+
+#[test]
+#[cfg(guarded)]
+fn a_plugin_that_crashes_starting_or_arranging_its_buses_does_not_load_and_is_not_let_go() {
+    let _module = module();
+    for (cid, said) in [(BROKEN_START, "crashed as it started"), (BROKEN_BUSES, "was stopped after")] {
+        let made = load(Path::new("stand.vst3"), &hex(&cid.map(|b| b as std::ffi::c_char)), &[], 48000.0, 512);
+        let error = made.err().unwrap();
+        assert!(error.contains(said) && error.contains("access violation"), "{error}");
+    }
+    // Neither is let go: that would call its code again, outside the guard.
+    assert_eq!(FAULTED_RELEASED.load(Ordering::SeqCst), 0);
+    // And the host goes on: a healthy copy loads, plays and saves.
+    let mut synth = copy(&SYNTH, &[]);
+    let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    assert!(synth.save().is_some_and(|state| !state.is_empty()));
 }

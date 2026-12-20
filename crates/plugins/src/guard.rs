@@ -7,6 +7,14 @@
 //! calls are made directly.
 //! What no guard contains: faults the system ends a process for at once (heap corruption, a stack
 //! overflow, `abort`) and crashes on threads a plugin started itself.
+//!
+//! On macOS, Linux and FreeBSD a fault jumps straight back to [`call`] (`siglongjmp`), past
+//! whatever was running inside it, without anything there being cleaned up. Rust allows that only
+//! over frames with nothing to clean up, so a closure handed to [`call`] holds nothing that needs
+//! dropping while plugin code runs: it borrows what it needs (references, raw pointers, plain
+//! values), makes the call and hands back plain values, and anything owned (a `String`, a `Vec`, a
+//! `ComPtr`) is made only once the plugin has returned, or outside the closure. A loop over a
+//! plugin's answers makes each answer its own guarded call. [`load`] loads a library that way.
 
 #[cfg(guarded)]
 unsafe extern "C" {
@@ -38,6 +46,39 @@ pub fn call<R, F: FnOnce() -> R>(f: F) -> Result<R, u32> {
     }
     #[cfg(not(guarded))]
     Ok(f())
+}
+
+/// Loads the library at `path`, which runs its initialisers, under the guard: the crash code when
+/// it crashed, else whether it loaded. A library that crashed loading stays loaded, as the crash
+/// left it.
+pub fn load(path: &std::path::Path) -> Result<Result<libloading::Library, String>, u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // Made before the guarded call, which only borrows it.
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return Ok(Err(format!("{}: a path with a nul in it", path.display())));
+        };
+        // SAFETY: loading the library runs its initialisers, which is what loading it means; the
+        // flags are libloading's own for `Library::new`.
+        let handle = call(|| unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) })?;
+        if handle.is_null() {
+            // SAFETY: the system's text for the failure just now, when it has one.
+            let why = unsafe {
+                let why = libc::dlerror();
+                if why.is_null() { String::from("it did not load") } else { std::ffi::CStr::from_ptr(why).to_string_lossy().into_owned() }
+            };
+            return Ok(Err(why));
+        }
+        // SAFETY: a handle `dlopen` just handed us, closed once as the library drops.
+        Ok(Ok(unsafe { libloading::os::unix::Library::from_raw(handle) }.into()))
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: as above. Elsewhere libloading loads it under the guard, as before: the jump this
+        // module's rule is for is the Unix guard's.
+        call(|| unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string()))
+    }
 }
 
 /// What a crash code means, for the message that says a plugin was stopped.

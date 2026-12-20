@@ -7,9 +7,10 @@
 // handled the signal before, so the process ends with the system's own crash report as it did
 // without the guard, and Rust's stack overflow message still shows.
 //
-// The jump skips the frames between here and the fault without running what they would clean up:
-// the plugin's own state, and the caller's closure. The copy that crashed is never called again
-// and what it holds is kept as the crash left it (guard.rs), so nothing reads that state.
+// The jump skips the frames between here and the fault without running what they would clean up.
+// Rust allows that only over frames with nothing to clean up, so a guarded closure holds nothing
+// that needs dropping while plugin code runs (guard.rs). The copy that crashed is never called
+// again and what it holds is kept as the crash left it, so nothing reads the plugin's state.
 #include <setjmp.h>
 #include <signal.h>
 #include <string.h>
@@ -51,8 +52,12 @@ static void handler(int sig, siginfo_t *info, void *uc) {
             before->sa_handler(sig);
             return;
         }
-        // The system's own action: put it back, and the fault happens again as the handler returns.
+        // The system's own action: put it back and raise the signal again. It is held while this
+        // handler runs and delivered as it returns, so the process ends by it as it would have
+        // without the guard: a fault, and a signal sent with raise() or kill(), which has no
+        // instruction to fault again.
         sigaction(sig, before, NULL);
+        raise(sig);
         return;
     }
 }
