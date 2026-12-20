@@ -286,8 +286,8 @@ does not know are passed over.
 
 - This page describes the built-in instruments only. In the desktop app, instruments installed on
   your computer are added from the Add menu, under **Installed**, or from the plugin picker
-  (<kbd>F8</kbd>), under **Installed instruments**: CLAP instruments, and VST3 ones on Windows,
-  Linux and FreeBSD (a VST3 bundle does not load on macOS).
+  (<kbd>F8</kbd>), under **Installed instruments**: CLAP and VST3 instruments, on Windows, macOS,
+  Linux and FreeBSD.
 - The Drum Pads have no samples of their own: LoopCraft ships none. A pad's attack and decay are
   left behind when a kit is split into Sampler channels, and every pad plays through the kit's
   mixer track.

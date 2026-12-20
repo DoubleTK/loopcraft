@@ -116,3 +116,5 @@ pub fn stopped(handle: u64) -> Option<String> {
 mod tests;
 #[cfg(test)]
 mod tests_vst3;
+#[cfg(all(test, target_os = "macos"))]
+mod tests_vst3_mac;
