@@ -808,6 +808,32 @@ fn an_attribute_list_refuses_what_would_take_it_past_its_limits_and_keeps_what_i
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "fills tens of megabytes")]
+fn an_attribute_list_counts_the_slots_it_grows_against_its_limit() {
+    use vst3::Steinberg::Vst::IAttributeListTrait;
+    use vst3::Steinberg::kOutOfMemory;
+    let list = ComWrapper::new(crate::vst3::Attributes::default());
+    // One value takes nearly all of the list's room; small ones then fill it, slots and all, until
+    // the next would not fit.
+    let big = vec![0_u8; crate::vst3::LIST_BUDGET - 4096];
+    // SAFETY: the list's own calls, with C strings and a buffer that outlive them.
+    unsafe {
+        assert_eq!(list.setBinary(c"big".as_ptr(), big.as_ptr().cast(), big.len() as u32), kResultOk);
+        let mut refused = 0;
+        for i in 0..400 {
+            let key = std::ffi::CString::new(format!("n{i}")).unwrap();
+            if list.setInt(key.as_ptr(), i) == kOutOfMemory {
+                refused += 1;
+            }
+            assert!(list.retained() <= crate::vst3::LIST_BUDGET, "the list holds {} after value {i}", list.retained());
+        }
+        assert!(refused > 0, "the room ran out");
+        // A value set again needs no new slot.
+        assert_eq!(list.setInt(c"n0".as_ptr(), 7), kResultOk);
+    }
+}
+
+#[test]
 fn a_plugin_makes_messages_through_the_host_and_reads_back_what_it_put_in_them() {
     use std::mem::MaybeUninit;
     use vst3::Steinberg::Vst::{IAttributeList, IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait};

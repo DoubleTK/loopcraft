@@ -310,11 +310,12 @@ fn interface_id<I: Interface>() -> TUID {
     id
 }
 
-/// The most memory one attribute list keeps for a plugin, its ids and values together: a value that
-/// would take it past this is refused before anything is read or allocated for it.
-const LIST_BUDGET: usize = 64 << 20;
-/// What each value costs a list besides its id and its contents.
-const ENTRY_COST: usize = 64;
+/// The most memory one attribute list keeps for a plugin: its ids, its values and the slots that hold
+/// them, as allocated. A value that would take it past this is refused before anything is read or
+/// allocated for it.
+pub(crate) const LIST_BUDGET: usize = 64 << 20;
+/// What each slot of a list costs besides its id and its contents.
+const SLOT: usize = std::mem::size_of::<(Vec<u8>, Attribute)>();
 /// The longest id of an attribute or a message, in bytes: a longer one is refused.
 const MAX_ID_BYTES: usize = 1024;
 /// The longest text a plugin may keep under one id, in UTF-16 units without the nul.
@@ -344,23 +345,36 @@ enum Attribute {
 }
 
 impl Attribute {
-    /// The memory its contents take.
+    /// The memory its contents hold, as allocated.
     fn size(&self) -> usize {
         match self {
             Attribute::Int(_) | Attribute::Float(_) => 0,
-            Attribute::Text(text) => text.len() * 2,
-            Attribute::Bytes(bytes) => bytes.len(),
+            Attribute::Text(text) => text.capacity() * 2,
+            Attribute::Bytes(bytes) => bytes.capacity(),
         }
     }
 }
 
 /// An attribute list the host made for a plugin: values by id, kept as long as the list.
 #[derive(Default)]
-struct Attributes {
+pub(crate) struct Attributes {
     values: Mutex<Vec<(Vec<u8>, Attribute)>>,
 }
 
+/// The memory `values` holds, as allocated, leaving out the value in slot `skip`.
+fn retained(values: &[(Vec<u8>, Attribute)], capacity: usize, skip: Option<usize>) -> usize {
+    let held: usize = values.iter().enumerate().filter(|(i, _)| Some(*i) != skip).map(|(_, (k, v))| k.capacity() + v.size()).sum();
+    held.saturating_add(capacity.saturating_mul(SLOT))
+}
+
 impl Attributes {
+    /// The memory the list holds, as allocated.
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        retained(&values, values.capacity(), None)
+    }
+
     /// Keeps under `id` the value `make` builds, whose contents take `size` bytes. A value that
     /// would take the list past its budget, or that cannot be allocated, is refused, and the value
     /// the id held is kept. `make` runs only once the value fits, and may refuse it too.
@@ -368,8 +382,12 @@ impl Attributes {
         let Some(key) = bounded_id(id) else { return kInvalidArgument };
         let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
         let at = values.iter().position(|(k, _)| k.as_slice() == key);
-        let used: usize = values.iter().enumerate().filter(|(i, _)| Some(*i) != at).map(|(_, (k, v))| k.len() + v.size() + ENTRY_COST).sum();
-        if used.saturating_add(key.len()).saturating_add(size).saturating_add(ENTRY_COST) > LIST_BUDGET {
+        // A new id takes a slot, and its bytes: the slots are grown by exactly one when full.
+        let (key_cost, slots) = match at {
+            Some(_) => (0, values.capacity()),
+            None => (key.len(), values.capacity().max(values.len() + 1)),
+        };
+        if retained(&values, slots, at).saturating_add(key_cost).saturating_add(size) > LIST_BUDGET {
             return kOutOfMemory;
         }
         let value = match make() {
@@ -380,11 +398,18 @@ impl Attributes {
             Some((_, slot)) => *slot = value,
             None => {
                 let mut owned = Vec::new();
-                if owned.try_reserve_exact(key.len()).is_err() || values.try_reserve(1).is_err() {
+                if owned.try_reserve_exact(key.len()).is_err() || values.try_reserve_exact(1).is_err() {
                     return kOutOfMemory;
                 }
                 owned.extend_from_slice(key);
                 values.push((owned, value));
+                // The allocator may hand over more than was asked: what it holds past the budget is
+                // given back, with the new value.
+                if retained(&values, values.capacity(), None) > LIST_BUDGET {
+                    values.pop();
+                    values.shrink_to_fit();
+                    return kOutOfMemory;
+                }
             }
         }
         kResultOk
@@ -537,8 +562,15 @@ impl IMessageTrait for Message {
             None
         } else {
             let Some(bytes) = bounded_id(id) else { return };
-            // No nul inside: the bytes stop at the first one.
-            std::ffi::CString::new(bytes).ok()
+            // Allocated fallibly; when that fails, the message keeps the id it had.
+            let mut owned = Vec::new();
+            if owned.try_reserve_exact(bytes.len() + 1).is_err() {
+                return;
+            }
+            owned.extend_from_slice(bytes);
+            owned.push(0);
+            // One nul, at the end: the bytes stop at the first one.
+            std::ffi::CString::from_vec_with_nul(owned).ok()
         };
         *self.id.lock().unwrap_or_else(PoisonError::into_inner) = id;
     }
