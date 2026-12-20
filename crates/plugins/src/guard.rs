@@ -1,10 +1,10 @@
-//! Crash containment: every call into a plugin's code goes through [`call`]. On Windows MSVC
-//! builds a fault inside it (an access violation, an exception the plugin raised and did not
-//! handle) comes back as `Err(code)`, and the copy it happened in is stopped: it plays silence
-//! (an instrument) or passes its sound through (an effect) from then on, and is never called again.
-//!
-//! shortcut: elsewhere the calls are made directly, so a plugin that crashes on macOS or Linux
-//! still ends the process. Add a signal guard (sigsetjmp around the call) when a crash there is reported.
+//! Crash containment: every call into a plugin's code goes through [`call`]. A fault inside it
+//! comes back as `Err(code)`, and the copy it happened in is stopped: it plays silence (an
+//! instrument) or passes its sound through (an effect) from then on, and is never called again.
+//! On Windows MSVC builds a fault is an access violation or an exception the plugin raised and did
+//! not handle (structured exception handling, `guard.c`); on macOS, Linux and FreeBSD it is one of
+//! the signals a fault raises (`guard_unix.c`), and the code is the signal's number. Elsewhere the
+//! calls are made directly.
 //! What no guard contains: faults the system ends a process for at once (heap corruption, a stack
 //! overflow, `abort`) and crashes on threads a plugin started itself.
 
@@ -42,6 +42,18 @@ pub fn call<R, F: FnOnce() -> R>(f: F) -> Result<R, u32> {
 
 /// What a crash code means, for the message that says a plugin was stopped.
 pub fn describe(code: u32) -> String {
+    #[cfg(unix)]
+    {
+        let what = match i32::try_from(code) {
+            Ok(libc::SIGSEGV | libc::SIGBUS) => Some("an access violation"),
+            Ok(libc::SIGFPE) => Some("a division by zero"),
+            Ok(libc::SIGILL) => Some("an illegal instruction"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            return format!("{what} (signal {code})");
+        }
+    }
     let what = match code {
         0xC000_0005 => "an access violation",
         0xC000_0094 | 0xC000_008E => "a division by zero",
