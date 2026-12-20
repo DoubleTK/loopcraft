@@ -7,8 +7,7 @@
 //! the last block. Every call into the plugin's code runs under the crash guard.
 //!
 //! shortcut: VST3 bundles load on Windows and Linux; macOS needs the bundle as a `CFBundleRef`.
-//! Add that when a user on macOS asks. The host makes no messages for a plugin whose component
-//! and controller talk through the host (`IHostApplication::createInstance`): most do not.
+//! Add that when a user on macOS asks.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -21,11 +20,12 @@ use std::time::{Duration, Instant};
 use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Saver, Touch, Transport};
 use vst3::Steinberg::Linux::{FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait, ITimerHandler, ITimerHandlerTrait, TimerInterval};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, Event, Event_, Event__type0, FrameRate, IAudioProcessor, IAudioProcessorTrait,
-    IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait,
-    IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
-    MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue, ParameterInfo, ParameterInfo_, PolyPressureEvent, ProcessContext, ProcessContext_,
-    ProcessData, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement, String128, SymbolicSampleSizes_, ViewType,
+    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, Event, Event_, Event__type0, FrameRate, IAttributeList, IAttributeListTrait,
+    IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait,
+    IEditController, IEditControllerTrait, IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue,
+    IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue, ParameterInfo,
+    ParameterInfo_, PolyPressureEvent, ProcessContext, ProcessContext_, ProcessData, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement, String128,
+    SymbolicSampleSizes_, ViewType,
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory,
@@ -256,7 +256,7 @@ thread_local! {
 }
 
 /// The host as the plugin sees it.
-struct Host;
+pub(crate) struct Host;
 
 impl Class for Host {
     type Interfaces = (IHostApplication,);
@@ -273,12 +273,190 @@ impl IHostApplicationTrait for Host {
         kResultOk
     }
 
-    unsafe fn createInstance(&self, _cid: *mut TUID, _iid: *mut TUID, obj: *mut *mut c_void) -> tresult {
+    unsafe fn createInstance(&self, cid: *mut TUID, iid: *mut TUID, obj: *mut *mut c_void) -> tresult {
         // SAFETY: the plugin hands where to put the object.
-        if let Some(obj) = unsafe { obj.as_mut() } {
-            *obj = ptr::null_mut();
+        let Some(obj) = (unsafe { obj.as_mut() }) else { return kInvalidArgument };
+        *obj = ptr::null_mut();
+        // The two objects a host makes for a plugin: a message (how a separate controller and its
+        // component talk) and an attribute list. The class and the interface asked for are the same.
+        // SAFETY: each id, when given, is 16 bytes of the plugin's.
+        let asks = |want: &TUID| [cid, iid].iter().all(|id| !id.is_null() && unsafe { **id } == *want);
+        let made = if asks(&interface_id::<IMessage>()) {
+            ComWrapper::new(Message::default()).to_com_ptr::<IMessage>().map(|p| p.into_raw().cast())
+        } else if asks(&interface_id::<IAttributeList>()) {
+            ComWrapper::new(Attributes::default()).to_com_ptr::<IAttributeList>().map(|p| p.into_raw().cast())
+        } else {
+            None
+        };
+        match made {
+            Some(made) => {
+                *obj = made;
+                kResultOk
+            }
+            None => kNotImplemented,
         }
-        kNotImplemented
+    }
+}
+
+/// Interface `I`'s id, as a class id.
+fn interface_id<I: Interface>() -> TUID {
+    let mut id: TUID = [0; 16];
+    for (slot, byte) in id.iter_mut().zip(I::IID.iter()) {
+        *slot = *byte as std::ffi::c_char;
+    }
+    id
+}
+
+/// The text of an attribute's id.
+fn attribute_key(id: *const std::ffi::c_char) -> Option<Vec<u8>> {
+    // SAFETY: the plugin's id, a C string, when given.
+    (!id.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(id) }.to_bytes().to_vec())
+}
+
+/// A value in an attribute list.
+enum Attribute {
+    Int(i64),
+    Float(f64),
+    /// UTF-16, without its ending nul.
+    Text(Vec<u16>),
+    Bytes(Vec<u8>),
+}
+
+/// An attribute list the host made for a plugin: values by id, kept as long as the list.
+#[derive(Default)]
+struct Attributes {
+    values: Mutex<Vec<(Vec<u8>, Attribute)>>,
+}
+
+impl Attributes {
+    fn set(&self, id: *const std::ffi::c_char, value: Attribute) -> tresult {
+        let Some(key) = attribute_key(id) else { return kInvalidArgument };
+        let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        match values.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, slot)) => *slot = value,
+            None => values.push((key, value)),
+        }
+        kResultOk
+    }
+
+    /// What `read` makes of the value under `id`; `kResultFalse` when there is none it reads.
+    fn get(&self, id: *const std::ffi::c_char, read: impl FnOnce(&Attribute) -> bool) -> tresult {
+        let Some(key) = attribute_key(id) else { return kInvalidArgument };
+        let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        match values.iter().find(|(k, _)| *k == key) {
+            Some((_, value)) if read(value) => kResultOk,
+            _ => kResultFalse,
+        }
+    }
+}
+
+impl Class for Attributes {
+    type Interfaces = (IAttributeList,);
+}
+
+impl IAttributeListTrait for Attributes {
+    unsafe fn setInt(&self, id: *const std::ffi::c_char, value: int64) -> tresult {
+        self.set(id, Attribute::Int(value))
+    }
+
+    unsafe fn getInt(&self, id: *const std::ffi::c_char, value: *mut int64) -> tresult {
+        // SAFETY: the plugin hands where to put the value.
+        let Some(out) = (unsafe { value.as_mut() }) else { return kInvalidArgument };
+        self.get(id, |v| matches!(v, Attribute::Int(n) if { *out = *n; true }))
+    }
+
+    unsafe fn setFloat(&self, id: *const std::ffi::c_char, value: f64) -> tresult {
+        self.set(id, Attribute::Float(value))
+    }
+
+    unsafe fn getFloat(&self, id: *const std::ffi::c_char, value: *mut f64) -> tresult {
+        // SAFETY: the plugin hands where to put the value.
+        let Some(out) = (unsafe { value.as_mut() }) else { return kInvalidArgument };
+        self.get(id, |v| matches!(v, Attribute::Float(x) if { *out = *x; true }))
+    }
+
+    unsafe fn setString(&self, id: *const std::ffi::c_char, string: *const u16) -> tresult {
+        if string.is_null() {
+            return kInvalidArgument;
+        }
+        // SAFETY: the plugin's nul-ended UTF-16 text, read up to its nul (or a megabyte of it).
+        let text: Vec<u16> = (0..1 << 19).map(|i| unsafe { *string.add(i) }).take_while(|unit| *unit != 0).collect();
+        self.set(id, Attribute::Text(text))
+    }
+
+    unsafe fn getString(&self, id: *const std::ffi::c_char, string: *mut u16, size_in_bytes: u32) -> tresult {
+        let room = size_in_bytes as usize / 2;
+        if string.is_null() || room == 0 {
+            return kInvalidArgument;
+        }
+        self.get(id, |v| {
+            let Attribute::Text(text) = v else { return false };
+            let n = text.len().min(room - 1);
+            // SAFETY: `room` units are the plugin's to fill; `n` of them and the nul after fit.
+            unsafe {
+                ptr::copy_nonoverlapping(text.as_ptr(), string, n);
+                *string.add(n) = 0;
+            }
+            true
+        })
+    }
+
+    unsafe fn setBinary(&self, id: *const std::ffi::c_char, data: *const c_void, size_in_bytes: u32) -> tresult {
+        let bytes = if size_in_bytes == 0 {
+            Vec::new()
+        } else if data.is_null() {
+            return kInvalidArgument;
+        } else {
+            // SAFETY: the plugin's `size_in_bytes` bytes, copied.
+            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size_in_bytes as usize) }.to_vec()
+        };
+        self.set(id, Attribute::Bytes(bytes))
+    }
+
+    unsafe fn getBinary(&self, id: *const std::ffi::c_char, data: *mut *const c_void, size_in_bytes: *mut u32) -> tresult {
+        // SAFETY: the plugin hands where to put the bytes' place and size.
+        let (Some(data), Some(size)) = (unsafe { data.as_mut() }, unsafe { size_in_bytes.as_mut() }) else { return kInvalidArgument };
+        // The bytes stay where they are, in the list, until the value is set again or the list goes.
+        self.get(id, |v| {
+            let Attribute::Bytes(bytes) = v else { return false };
+            *data = bytes.as_ptr().cast();
+            *size = bytes.len().min(u32::MAX as usize) as u32;
+            true
+        })
+    }
+}
+
+/// A message the host made for a plugin: its id and its attribute list.
+struct Message {
+    id: Mutex<Option<std::ffi::CString>>,
+    attributes: ComWrapper<Attributes>,
+}
+
+impl Default for Message {
+    fn default() -> Message {
+        Message { id: Mutex::new(None), attributes: ComWrapper::new(Attributes::default()) }
+    }
+}
+
+impl Class for Message {
+    type Interfaces = (IMessage,);
+}
+
+impl IMessageTrait for Message {
+    unsafe fn getMessageID(&self) -> FIDString {
+        // The text stays where it is until the id is set again or the message goes.
+        self.id.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(ptr::null(), |id| id.as_ptr())
+    }
+
+    unsafe fn setMessageID(&self, id: FIDString) {
+        // SAFETY: the plugin's id, a C string, when given.
+        let id = (!id.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(id) }.to_owned());
+        *self.id.lock().unwrap_or_else(PoisonError::into_inner) = id;
+    }
+
+    unsafe fn getAttributes(&self) -> *mut IAttributeList {
+        // Lent, as VST3 has it: the message keeps the list.
+        self.attributes.as_com_ref::<IAttributeList>().map_or(ptr::null_mut(), |list| list.as_ptr())
     }
 }
 
