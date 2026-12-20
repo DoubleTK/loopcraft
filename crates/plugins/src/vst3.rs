@@ -310,14 +310,28 @@ fn interface_id<I: Interface>() -> TUID {
     id
 }
 
-/// The most bytes a plugin may keep under one id of an attribute list: a larger request is refused
-/// before its bytes are read.
-const MAX_ATTRIBUTE_BYTES: usize = 64 << 20;
+/// The most memory one attribute list keeps for a plugin, its ids and values together: a value that
+/// would take it past this is refused before anything is read or allocated for it.
+const LIST_BUDGET: usize = 64 << 20;
+/// What each value costs a list besides its id and its contents.
+const ENTRY_COST: usize = 64;
+/// The longest id of an attribute or a message, in bytes: a longer one is refused.
+const MAX_ID_BYTES: usize = 1024;
+/// The longest text a plugin may keep under one id, in UTF-16 units without the nul.
+const MAX_TEXT_UNITS: usize = 1 << 19;
 
-/// The text of an attribute's id.
-fn attribute_key(id: *const std::ffi::c_char) -> Option<Vec<u8>> {
-    // SAFETY: the plugin's id, a C string, when given.
-    (!id.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(id) }.to_bytes().to_vec())
+/// The bytes of the plugin's C string `id`, read no further than `MAX_ID_BYTES` and its nul; `None`
+/// when it is missing or longer.
+fn bounded_id<'a>(id: *const std::ffi::c_char) -> Option<&'a [u8]> {
+    if id.is_null() {
+        return None;
+    }
+    // SAFETY: the plugin's nul-ended id, read a byte at a time up to its nul or the limit, and lent
+    // only for the call it came with.
+    unsafe {
+        let len = (0..=MAX_ID_BYTES).find(|&i| *id.add(i) == 0)?;
+        Some(std::slice::from_raw_parts(id.cast::<u8>(), len))
+    }
 }
 
 /// A value in an attribute list.
@@ -329,6 +343,17 @@ enum Attribute {
     Bytes(Vec<u8>),
 }
 
+impl Attribute {
+    /// The memory its contents take.
+    fn size(&self) -> usize {
+        match self {
+            Attribute::Int(_) | Attribute::Float(_) => 0,
+            Attribute::Text(text) => text.len() * 2,
+            Attribute::Bytes(bytes) => bytes.len(),
+        }
+    }
+}
+
 /// An attribute list the host made for a plugin: values by id, kept as long as the list.
 #[derive(Default)]
 struct Attributes {
@@ -336,21 +361,40 @@ struct Attributes {
 }
 
 impl Attributes {
-    fn set(&self, id: *const std::ffi::c_char, value: Attribute) -> tresult {
-        let Some(key) = attribute_key(id) else { return kInvalidArgument };
+    /// Keeps under `id` the value `make` builds, whose contents take `size` bytes. A value that
+    /// would take the list past its budget, or that cannot be allocated, is refused, and the value
+    /// the id held is kept. `make` runs only once the value fits, and may refuse it too.
+    fn set(&self, id: *const std::ffi::c_char, size: usize, make: impl FnOnce() -> Result<Attribute, tresult>) -> tresult {
+        let Some(key) = bounded_id(id) else { return kInvalidArgument };
         let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
-        match values.iter_mut().find(|(k, _)| *k == key) {
+        let at = values.iter().position(|(k, _)| k.as_slice() == key);
+        let used: usize = values.iter().enumerate().filter(|(i, _)| Some(*i) != at).map(|(_, (k, v))| k.len() + v.size() + ENTRY_COST).sum();
+        if used.saturating_add(key.len()).saturating_add(size).saturating_add(ENTRY_COST) > LIST_BUDGET {
+            return kOutOfMemory;
+        }
+        let value = match make() {
+            Ok(value) => value,
+            Err(refused) => return refused,
+        };
+        match at.and_then(|i| values.get_mut(i)) {
             Some((_, slot)) => *slot = value,
-            None => values.push((key, value)),
+            None => {
+                let mut owned = Vec::new();
+                if owned.try_reserve_exact(key.len()).is_err() || values.try_reserve(1).is_err() {
+                    return kOutOfMemory;
+                }
+                owned.extend_from_slice(key);
+                values.push((owned, value));
+            }
         }
         kResultOk
     }
 
     /// What `read` makes of the value under `id`; `kResultFalse` when there is none it reads.
     fn get(&self, id: *const std::ffi::c_char, read: impl FnOnce(&Attribute) -> bool) -> tresult {
-        let Some(key) = attribute_key(id) else { return kInvalidArgument };
+        let Some(key) = bounded_id(id) else { return kInvalidArgument };
         let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
-        match values.iter().find(|(k, _)| *k == key) {
+        match values.iter().find(|(k, _)| k.as_slice() == key) {
             Some((_, value)) if read(value) => kResultOk,
             _ => kResultFalse,
         }
@@ -363,7 +407,7 @@ impl Class for Attributes {
 
 impl IAttributeListTrait for Attributes {
     unsafe fn setInt(&self, id: *const std::ffi::c_char, value: int64) -> tresult {
-        self.set(id, Attribute::Int(value))
+        self.set(id, 0, || Ok(Attribute::Int(value)))
     }
 
     unsafe fn getInt(&self, id: *const std::ffi::c_char, value: *mut int64) -> tresult {
@@ -379,7 +423,7 @@ impl IAttributeListTrait for Attributes {
     }
 
     unsafe fn setFloat(&self, id: *const std::ffi::c_char, value: f64) -> tresult {
-        self.set(id, Attribute::Float(value))
+        self.set(id, 0, || Ok(Attribute::Float(value)))
     }
 
     unsafe fn getFloat(&self, id: *const std::ffi::c_char, value: *mut f64) -> tresult {
@@ -398,9 +442,16 @@ impl IAttributeListTrait for Attributes {
         if string.is_null() {
             return kInvalidArgument;
         }
-        // SAFETY: the plugin's nul-ended UTF-16 text, read up to its nul (or a megabyte of it).
-        let text: Vec<u16> = (0..1 << 19).map(|i| unsafe { *string.add(i) }).take_while(|unit| *unit != 0).collect();
-        self.set(id, Attribute::Text(text))
+        // SAFETY: the plugin's nul-ended UTF-16 text, read a unit at a time up to its nul or one past
+        // the limit. Text with no nul within the limit is refused whole, never kept cut.
+        let Some(len) = (0..=MAX_TEXT_UNITS).find(|&i| unsafe { *string.add(i) } == 0) else { return kOutOfMemory };
+        self.set(id, len * 2, || {
+            let mut text = Vec::new();
+            text.try_reserve_exact(len).map_err(|_| kOutOfMemory)?;
+            // SAFETY: the `len` units before the nul just found.
+            text.extend_from_slice(unsafe { std::slice::from_raw_parts(string, len) });
+            Ok(Attribute::Text(text))
+        })
     }
 
     unsafe fn getString(&self, id: *const std::ffi::c_char, string: *mut u16, size_in_bytes: u32) -> tresult {
@@ -426,21 +477,18 @@ impl IAttributeListTrait for Attributes {
 
     unsafe fn setBinary(&self, id: *const std::ffi::c_char, data: *const c_void, size_in_bytes: u32) -> tresult {
         let size = size_in_bytes as usize;
-        if size > MAX_ATTRIBUTE_BYTES {
-            return kOutOfMemory;
-        }
         if size > 0 && data.is_null() {
             return kInvalidArgument;
         }
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(size).is_err() {
-            return kOutOfMemory;
-        }
-        if size > 0 {
-            // SAFETY: the plugin's `size_in_bytes` bytes, copied.
-            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) });
-        }
-        self.set(id, Attribute::Bytes(bytes))
+        self.set(id, size, || {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| kOutOfMemory)?;
+            if size > 0 {
+                // SAFETY: the plugin's `size_in_bytes` bytes, copied once they fit the list.
+                bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) });
+            }
+            Ok(Attribute::Bytes(bytes))
+        })
     }
 
     unsafe fn getBinary(&self, id: *const std::ffi::c_char, data: *mut *const c_void, size_in_bytes: *mut u32) -> tresult {
@@ -451,7 +499,7 @@ impl IAttributeListTrait for Attributes {
         self.get(id, |v| {
             let Attribute::Bytes(bytes) = v else { return false };
             // SAFETY: where the plugin wants the bytes' place and size, which may hold nothing yet:
-            // written, not read. The list holds no more than `MAX_ATTRIBUTE_BYTES` under an id.
+            // written, not read. The list holds no more than `LIST_BUDGET`, so the size fits.
             unsafe {
                 data.write(bytes.as_ptr().cast());
                 size_in_bytes.write(bytes.len() as u32);
@@ -484,8 +532,14 @@ impl IMessageTrait for Message {
     }
 
     unsafe fn setMessageID(&self, id: FIDString) {
-        // SAFETY: the plugin's id, a C string, when given.
-        let id = (!id.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(id) }.to_owned());
+        // An id longer than `MAX_ID_BYTES` is not taken: the message keeps the one it had.
+        let id = if id.is_null() {
+            None
+        } else {
+            let Some(bytes) = bounded_id(id) else { return };
+            // No nul inside: the bytes stop at the first one.
+            std::ffi::CString::new(bytes).ok()
+        };
         *self.id.lock().unwrap_or_else(PoisonError::into_inner) = id;
     }
 
