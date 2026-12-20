@@ -6,9 +6,8 @@
 //! through [`Vst3`] on the audio thread, handing it its notes and the edits its editor made since
 //! the last block. Every call into the plugin's code runs under the crash guard.
 //!
-//! shortcut: VST3 bundles load on Windows and Linux; macOS needs the bundle as a `CFBundleRef`.
-//! Add that when a user on macOS asks. The host makes no messages for a plugin whose component
-//! and controller talk through the host (`IHostApplication::createInstance`): most do not.
+//! shortcut: the host makes no messages for a plugin whose component and controller talk through
+//! the host (`IHostApplication::createInstance`): most do not.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -30,7 +29,7 @@ use vst3::Steinberg::Vst::{
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory,
     IPluginFactory2, IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented,
-    kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
+    kPlatformTypeHWND, kPlatformTypeNSView, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -123,10 +122,146 @@ fn binary(path: &Path) -> Result<PathBuf, String> {
         path.join("Contents").join(if cfg!(target_arch = "aarch64") { "arm64-win" } else { "x86_64-win" }).join(path.file_name().unwrap_or_default())
     } else if cfg!(target_os = "linux") || cfg!(target_os = "freebsd") {
         path.join("Contents").join(format!("{}-linux", std::env::consts::ARCH)).join(name).with_extension("so")
+    } else if cfg!(target_os = "macos") {
+        path.join("Contents").join("MacOS").join(name)
     } else {
-        return Err(format!("{}: VST3 plugins load on Windows and Linux", path.display()));
+        return Err(format!("{}: VST3 plugins load on Windows, macOS and Linux", path.display()));
     };
     if found.is_file() { Ok(found) } else { Err(format!("{} has no binary for this system", path.display())) }
+}
+
+/// A macOS VST3 binary is started with its bundle (`bundleEntry`), which it holds until it is told
+/// it goes (`bundleExit`).
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(allocator: *const c_void, buffer: *const u8, length: isize, is_directory: u8) -> *const c_void;
+        fn CFBundleCreate(allocator: *const c_void, url: *const c_void) -> *mut c_void;
+        fn CFRelease(object: *const c_void);
+    }
+
+    /// A `CFBundleRef`, released when dropped.
+    struct Bundle(*mut c_void);
+
+    impl Bundle {
+        /// The bundle at `path`, or `None` when it is no bundle macOS can read.
+        fn open(path: &Path) -> Option<Bundle> {
+            let bytes = path.as_os_str().as_bytes();
+            let length = isize::try_from(bytes.len()).ok()?;
+            // SAFETY: plain CoreFoundation constructors given a byte buffer that outlives the call;
+            // the URL is released once the bundle is made from it.
+            unsafe {
+                let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), length, 1);
+                if url.is_null() {
+                    return None;
+                }
+                let bundle = CFBundleCreate(std::ptr::null(), url);
+                CFRelease(url);
+                (!bundle.is_null()).then_some(Bundle(bundle))
+            }
+        }
+    }
+
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            // SAFETY: the reference `CFBundleCreate` handed us, released once.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    /// A started macOS binary and the bundle it was handed. The library closes before the bundle
+    /// is released (fields drop in order).
+    pub struct Started {
+        library: libloading::Library,
+        _bundle: Bundle,
+    }
+
+    // SAFETY: the bundle object is only released, once, as `Started` drops; the library is `Send`
+    // and `Sync` already.
+    unsafe impl Send for Started {}
+    // SAFETY: as above.
+    unsafe impl Sync for Started {}
+
+    impl Started {
+        /// Starts `library`, loaded from the bundle at `path`, handing it the bundle.
+        ///
+        /// # Safety
+        /// Runs the plugin's entry function: call it under the crash guard.
+        pub unsafe fn start(library: libloading::Library, path: &Path) -> Result<Started, String> {
+            let bundle = Bundle::open(path).ok_or_else(|| format!("{} is no bundle macOS can read", path.display()))?;
+            // SAFETY: the entry function every macOS VST3 binary exports, given its own bundle.
+            unsafe {
+                let entry = library
+                    .get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"bundleEntry\0")
+                    .map_err(|_| format!("{} is no VST3 plugin for macOS", path.display()))?;
+                if !entry(bundle.0) {
+                    return Err(format!("{} would not start", path.display()));
+                }
+            }
+            Ok(Started { library, _bundle: bundle })
+        }
+
+        pub fn library(&self) -> &libloading::Library {
+            &self.library
+        }
+    }
+
+    impl super::Binary for Started {
+        fn exit(&self) {
+            // SAFETY: the bundle's own exit function, by the name every macOS VST3 binary exports it under.
+            unsafe {
+                if let Ok(exit) = self.library.get::<unsafe extern "C" fn() -> bool>(b"bundleExit\0") {
+                    exit();
+                }
+            }
+        }
+    }
+}
+
+/// The function a VST3 binary hands its factory out by.
+type GetFactory = unsafe extern "system" fn() -> *mut IPluginFactory;
+
+/// Starts `library`, loaded from the bundle at `path`, by its system's entry function, and finds
+/// its factory.
+///
+/// # Safety
+/// Runs the plugin's entry function: call it under the crash guard.
+#[cfg(target_os = "macos")]
+unsafe fn start(library: libloading::Library, path: &Path) -> Result<(Box<dyn Binary>, GetFactory), String> {
+    // SAFETY: as this function's.
+    let started = unsafe { mac::Started::start(library, path)? };
+    // SAFETY: the factory function every VST3 binary exports; the pointer is used only while
+    // `started` keeps the library loaded.
+    let get = unsafe { *started.library().get::<GetFactory>(b"GetPluginFactory\0").map_err(|_| format!("{} is no VST3 plugin", path.display()))? };
+    Ok((Box::new(started), get))
+}
+
+/// As the macOS version, by the entry functions of Windows and Linux.
+///
+/// # Safety
+/// Runs the plugin's entry function: call it under the crash guard.
+#[cfg(not(target_os = "macos"))]
+unsafe fn start(library: libloading::Library, path: &Path) -> Result<(Box<dyn Binary>, GetFactory), String> {
+    // SAFETY: the entry and factory functions every VST3 binary exports, by the names of this system;
+    // the factory pointer is used only while the returned binary keeps the library loaded.
+    unsafe {
+        if cfg!(windows) {
+            if let Ok(init) = library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
+                init();
+            }
+        } else if let Ok(entry) = library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0")
+            && !entry(ptr::null_mut())
+        {
+            return Err(format!("{} would not start", path.display()));
+        }
+        let get = *library.get::<GetFactory>(b"GetPluginFactory\0").map_err(|_| format!("{} is no VST3 plugin", path.display()))?;
+        Ok((Box::new(library), get))
+    }
 }
 
 impl Module {
@@ -142,20 +277,9 @@ impl Module {
         // every VST3 binary exports them under; all of it under the guard.
         let module = guard::call(|| unsafe {
             let library = libloading::Library::new(&file).map_err(|e| format!("{}: {e}", path.display()))?;
-            if cfg!(windows) {
-                if let Ok(init) = library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
-                    init();
-                }
-            } else if let Ok(entry) = library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0")
-                && !entry(ptr::null_mut())
-            {
-                return Err(format!("{} would not start", path.display()));
-            }
-            let get = library
-                .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
-                .map_err(|_| format!("{} is no VST3 plugin", path.display()))?;
+            let (binary, get) = start(library, path)?;
             let factory = ComPtr::from_raw(get()).ok_or_else(|| format!("{} offers no plugins", path.display()))?;
-            Module::with_factory(factory, path, Some(Box::new(library)))
+            Module::with_factory(factory, path, Some(binary))
         })
         .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))??;
         open.push((path.to_path_buf(), Arc::downgrade(&module)));
@@ -623,7 +747,13 @@ impl IParameterChangesTrait for Changes {
 }
 
 /// The kind of window VST3 editors are embedded in here.
-const PLATFORM: FIDString = if cfg!(windows) { kPlatformTypeHWND } else { kPlatformTypeX11EmbedWindowID };
+const PLATFORM: FIDString = if cfg!(windows) {
+    kPlatformTypeHWND
+} else if cfg!(target_os = "macos") {
+    kPlatformTypeNSView
+} else {
+    kPlatformTypeX11EmbedWindowID
+};
 
 /// A timer an editor asked for on Linux: what it calls, how often, and when next.
 struct Timer {

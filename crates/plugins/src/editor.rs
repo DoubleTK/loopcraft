@@ -46,8 +46,8 @@ impl Ready {
     }
 }
 
-/// Whether VST3 editors are embedded in windows of ours here (VST3 bundles do not load on macOS).
-pub const WINDOWS: bool = cfg!(any(windows, all(unix, not(target_os = "macos"))));
+/// Whether VST3 editors are embedded in windows of ours here.
+pub const WINDOWS: bool = cfg!(any(windows, unix));
 
 #[cfg(windows)]
 mod win32 {
